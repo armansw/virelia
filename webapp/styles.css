@@ -1757,8 +1757,8 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .switch input:focus-visible + .switch-track { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 /* Forms */
-.field { display: flex; flex-direction: column; gap: 6px; font-size: 0.84rem; font-weight: 500; color: var(--muted); }
-.field-grow { flex: 1; min-width: 220px; }
+.field { display: flex; flex-direction: column; gap: 6px; font-size: 0.84rem; font-weight: 500; color: var(--muted); min-width: 0; }
+.field-grow { flex: 1; min-width: 0; }
 .field input,
 .field select,
 .text-area-field {
@@ -1769,6 +1769,10 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   background: var(--bg);
   color: var(--ink);
   font-size: 0.92rem;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   transition: border-color 150ms var(--ease);
 }
 .field input:focus,
@@ -2355,7 +2359,9 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 }
 .composer-foot-left {
   flex-wrap: wrap;
+  flex-shrink: 0;
   min-width: 0;
+  max-width: 100%;
   gap: 5px;
 }
 .composer-foot-right {
@@ -2459,21 +2465,71 @@ html.is-maximized .win-btn .ico-restore { display: block; }
   .composer-shell {
     padding: 8px 10px max(10px, env(safe-area-inset-bottom));
   }
+  .composer-wrap {
+    padding: 4px 10px max(10px, env(safe-area-inset-bottom));
+  }
+  .composer-card {
+    border-radius: 20px;
+    padding: 12px 12px 10px;
+    gap: 10px;
+  }
   .composer-box {
     border-radius: 18px;
     padding: 10px 11px 8px;
   }
   .composer-foot {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .composer-foot-left {
+    width: 100%;
+    flex-wrap: wrap;
     gap: 6px;
   }
-  .composer-tool-pill {
-    padding: 5px 8px;
-    font-size: 12px;
-    min-height: 32px;
+  .composer-foot-right {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+    gap: 6px;
   }
-  .composer-model-pill {
-    max-width: 155px;
-    min-height: 32px;
+  .composer-foot-right .composer-model-pill {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: calc(100% - 92px);
+    min-height: 36px;
+  }
+  .composer-circle-btn {
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+  }
+  .composer-tool-pill {
+    padding: 5px 9px;
+    font-size: 12px;
+    min-height: 34px;
+  }
+  .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .input-with-btn {
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .input-with-btn input {
+    flex: 1 1 160px;
+    min-width: 0;
+  }
+  .input-with-btn .btn {
+    flex-shrink: 0;
+  }
+  .panel-section,
+  .api-form,
+  .conn-card {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
   }
   .claude-pop,
   .claude-model-pop {

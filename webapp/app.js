@@ -1397,6 +1397,8 @@ async function switchView(view, opts = {}) {
 }
 
 function openDrawer() {
+  $('sidebar').classList.remove('is-collapsed');
+  if ($('btn-expand-sidebar')) $('btn-expand-sidebar').hidden = true;
   $('sidebar').classList.add('is-open');
   $('drawer-backdrop').hidden = false;
 }
@@ -3464,7 +3466,13 @@ function bindEvents() {
     if ($('btn-expand-sidebar')) $('btn-expand-sidebar').hidden = !collapsed;
     localStorage.setItem('virelia_sidebar_collapsed', collapsed ? '1' : '0');
   }
-  $('btn-collapse-sidebar')?.addEventListener('click', () => setSidebarCollapsed(true));
+  $('btn-collapse-sidebar')?.addEventListener('click', () => {
+    if (window.innerWidth <= 920 || $('sidebar')?.classList.contains('is-open')) {
+      closeDrawer();
+      return;
+    }
+    setSidebarCollapsed(true);
+  });
   $('btn-expand-sidebar')?.addEventListener('click', () => setSidebarCollapsed(false));
   if (localStorage.getItem('virelia_sidebar_collapsed') === '1' && window.innerWidth > 840) {
     setSidebarCollapsed(true);
