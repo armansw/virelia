@@ -1886,6 +1886,12 @@ function openQuickPalette() {
       inp.addEventListener('input', () => {
         listEl.innerHTML = renderItems(inp.value);
       });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          $('picker-dialog').close();
+        }
+      });
     }
   }, 20);
 }
