@@ -905,7 +905,7 @@ export function startWebAppServer(deps) {
             }
             toolDocs.push('- `[READ_FILE: /path/to/file]` — read a file from the workspace or filesystem');
             if (canWriteTools) {
-              toolDocs.push('- `[BASH: shell command]` — run a shell command in `' + (session.cwd || DEFAULT_CWD) + '`');
+              toolDocs.push('- `[BASH: single-line command]` or `[BASH]\\nmultiline shell/python script\\n[/BASH]` — run a shell command in `' + (session.cwd || DEFAULT_CWD) + '`');
               toolDocs.push('- `[WRITE_FILE: /path/to/file]\\nfile contents\\n[/WRITE_FILE]` — create or overwrite a file');
             }
             sysParts.push(
@@ -973,7 +973,9 @@ export function startWebAppServer(deps) {
             const mRead = rawOut.match(/\[READ_FILE:\s*([^\]]+)\]/i);
             const mWrite = canWriteTools ? rawOut.match(/\[WRITE_FILE:\s*([^\]]+)\]\s*\n([\s\S]*?)\[\/WRITE_FILE\]/i) : null;
             const mBash = canWriteTools
-              ? (rawOut.match(/\[BASH\]\s*\r?\n([\s\S]*?)\[\/BASH\]/i) || rawOut.match(/\[BASH:\s*([^\r\n]+)\]/i))
+              ? (rawOut.match(/\[BASH\]\s*\r?\n([\s\S]*?)\[\/BASH\]/i)
+                  || rawOut.match(/\[BASH:\s*([\s\S]+)\]\s*$/i)
+                  || rawOut.match(/\[BASH:\s*([^\r\n]+)\]/i))
               : null;
             if (!mWeb && !mRead && !mWrite && !mBash) break;
 
