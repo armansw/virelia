@@ -327,12 +327,12 @@ const RUNNERS = {
   },
   grok: {
     bin: process.env.GROK_BIN || 'grok',
-    args: (prompt, cwd, { sessionId, readOnly, model, effort } = {}) => [
+    args: (prompt, cwd, { sessionId, readOnly, model, effort, dangerFullAccess } = {}) => [
       ...(model ? ['-m', model] : []),
       ...(effort ? ['--reasoning-effort', effort] : []),
       ...(sessionId ? ['-r', sessionId] : []),
       '--permission-mode',
-      readOnly ? 'plan' : 'acceptEdits',
+      readOnly ? 'plan' : dangerFullAccess ? 'bypassPermissions' : 'acceptEdits',
       '-p',
       prompt,
       '--cwd',

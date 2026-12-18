@@ -1271,8 +1271,8 @@ export function startWebAppServer(deps) {
             // Preserve the approval card / permission prompt cleanly
             assistantMsg.status = 'waiting_approval';
           } else if (
-            modeConn.kind === 'cli' &&
-            (modeConn.cliAgent === 'codex' || modeConn.cliAgent === 'claude') &&
+            ((modeConn.kind === 'cli' && (modeConn.cliAgent === 'codex' || modeConn.cliAgent === 'claude' || modeConn.cliAgent === 'grok')) ||
+              modeConn.provider === 'antigravity') &&
             !session.readOnly &&
             !abortCtrl.signal.aborted &&
             detectApprovalBlocked(res.output)
