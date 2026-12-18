@@ -1,3 +1,4 @@
+import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ export const DEFAULT_CWD = process.env.AGENT_HUB_CWD || '/root';
 const TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || 600_000);
 const MAX_BUFFER = 10 * 1024 * 1024;
 const EXTRA_PATHS = [
+  ...(process.env.VIRELIA_VIOLET === '1' ? ['/usr/lib/chatgpt/resources'] : []),
   '/root/.npm-global/bin',
   '/root/.local/bin',
   '/root/.grok/bin',
@@ -39,6 +41,11 @@ export const MODEL_TIERS = {
     deep: { model: 'opus', effort: 'high' },
   },
 };
+
+if (process.env.VIRELIA_VIOLET === '1') {
+  for (const cli of ['codex','grok'])
+    for (const spec of Object.values(MODEL_TIERS[cli])) spec.model = 'CLI default';
+}
 
 export function resolveTierModel(cliAgent, tier = 'balanced', budgetProfile = 'eco') {
   const table = MODEL_TIERS[cliAgent];
@@ -165,7 +172,7 @@ const RUNNERS = {
       ...(sessionId ? ['-r', sessionId] : []),
       ...(readOnly
         ? ['--permission-mode', 'plan']
-        : ['--permission-mode', 'acceptEdits', '--allowedTools', 'Edit', 'Write', 'Bash', 'Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch']),
+        : ['--permission-mode', 'acceptEdits']),
       '-p',
       prompt,
       '--output-format',
@@ -179,6 +186,7 @@ const RUNNERS = {
     bin: process.env.CODEX_BIN || 'codex',
     args: (prompt, cwd, { sessionId, readOnly, model, effort } = {}) => {
       const globalFlags = [
+        '-s', readOnly ? 'read-only' : 'workspace-write',
         ...(model ? ['-m', model] : []),
         ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
       ];
@@ -191,7 +199,6 @@ const RUNNERS = {
             prompt,
             '--json',
             '--skip-git-repo-check',
-            ...(readOnly ? [] : ['--dangerously-bypass-approvals-and-sandbox']),
           ]
         : [
             ...globalFlags,
@@ -201,7 +208,6 @@ const RUNNERS = {
             cwd,
             '--json',
             '--skip-git-repo-check',
-            ...(readOnly ? ['-s', 'read-only'] : ['--dangerously-bypass-approvals-and-sandbox']),
           ];
     },
     parser: 'codex',
@@ -213,7 +219,7 @@ const RUNNERS = {
       ...(effort ? ['--reasoning-effort', effort] : []),
       ...(sessionId ? ['-r', sessionId] : []),
       '--permission-mode',
-      readOnly ? 'plan' : 'bypassPermissions',
+      readOnly ? 'plan' : 'acceptEdits',
       '-p',
       prompt,
       '--cwd',
@@ -595,7 +601,8 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
   if (!isRemote && !existsSync(cwd)) mkdirSync(cwd, { recursive: true });
 
   const resolved = !model && !effort ? resolveTierModel(name, tier || 'balanced', 'eco') : { model, effort, tier: tier || 'balanced' };
-  const cliArgs = runner.args(prompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort });
+  if (resolved.model === 'CLI default') resolved.model = undefined;
+  const cliArgs = runner.args(prompt.startsWith('-') ? ' ' + prompt : prompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort });
 
   return new Promise((resolve) => {
     const startedAt = Date.now();
@@ -645,7 +652,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
       tokens: { ...streamAcc.tokens },
     });
 
-    const finish = (ok, extra = '') => {
+    const finish = (ok, extra = '', aborted = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -655,9 +662,18 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
       if (lineParser) {
         if (lineBuf.trim()) lineParser(lineBuf.trim(), streamAcc);
         for (const b of streamAcc.blocks) {
-          if (b.status === 'running') b.status = ok ? 'done' : 'error';
+          if (b.status === 'running') {
+            b.status = ok || aborted ? 'done' : 'error';
+            if (b.type === 'thinking' && b.startedAt && !b.durationMs) {
+              b.durationMs = Math.max(0, Date.now() - b.startedAt);
+            }
+          }
         }
-        const output = (streamAcc.final || streamAcc.text || extra || '(no output)').trim();
+        const partial = (streamAcc.final || streamAcc.text || '').trim();
+        const hasThinking = streamAcc.blocks.some((b) => b.type === 'thinking' && String(b.text || '').trim());
+        const output = aborted
+          ? (partial || (hasThinking ? '' : 'Stopped before output.'))
+          : (partial || extra || '(no output)').trim();
         const trace = (streamAcc.trace || stderr || output).trim();
         resolve({
           ok,
@@ -673,7 +689,10 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
         });
         return;
       }
-      const output = (stdout || combined || extra || '(no output)').trim();
+      const partial = (stdout || combined || '').trim();
+      const output = aborted
+        ? (partial || 'Stopped before output.')
+        : (partial || extra || '(no output)').trim();
       const trace = combined.trim();
       resolve({
         ok,
@@ -682,7 +701,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
         cwd,
         output,
         trace,
-        blocks: [{ type: 'text', text: output }],
+        blocks: output ? [{ type: 'text', text: output }] : [],
         tokens: { input: 0, output: 0, cached: 0 },
         elapsedSec,
         sessionId: null,
@@ -720,7 +739,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
 
     const onAbort = () => {
       child.kill('SIGTERM');
-      finish(false, 'AbortError: Cancelled by user');
+      finish(false, '', true);
     };
     if (signal) {
       if (signal.aborted) return onAbort();
@@ -874,6 +893,7 @@ export async function orchestrate(goal, cwd = DEFAULT_CWD, { signal, onStep, onP
   let results = [];
   if (plan.strategy === 'parallel' && plan.steps.length > 1) {
     if (onStep) await onStep('orchestrator', `Running ${plan.steps.length} agents in parallel (${plan.steps.map((s) => s.agent).join(' + ')})...`, null);
+    let gpu = Promise.resolve();
     results = await Promise.all(
       plan.steps.map((s) =>
         runAgent(s.agent, s.task, cwd, {
@@ -949,21 +969,21 @@ export function checkCliAuthStatus(cliAgent, cliHome = '/root') {
   const home = cliHome || '/root';
   if (cliAgent === 'grok') {
     const ok = existsSync(join(home, '.grok', 'auth.json'));
-    return { connected: ok, detail: ok ? 'Grok subscription OAuth active' : 'Not signed in' };
+    return { connected: ok, detail: ok ? 'Grok subscription sign-in found' : 'Not signed in' };
   }
   if (cliAgent === 'codex') {
     const ok = existsSync(join(home, '.codex', 'auth.json'));
-    return { connected: ok, detail: ok ? 'ChatGPT / Codex OAuth active' : 'Not signed in' };
+    return { connected: ok, detail: ok ? 'ChatGPT / Codex sign-in found' : 'Not signed in' };
   }
   if (cliAgent === 'claude') {
     const ok = existsSync(join(home, '.claude', '.credentials.json'));
-    return { connected: ok, detail: ok ? 'Claude subscription OAuth active' : 'Not signed in' };
+    return { connected: ok, detail: ok ? 'Claude subscription sign-in found' : 'Not signed in' };
   }
   return { connected: false, detail: 'Unknown CLI agent' };
 }
 
 export function disconnectCliAuth(cliAgent, cliHome) {
-  if (!cliHome || cliHome === '/root') {
+  if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME) {
     return { ok: false, error: 'Refusing to clear root server credentials from UI; disable the connection toggle instead.' };
   }
   if (cliAgent === 'grok') rmSync(join(cliHome, '.grok', 'auth.json'), { force: true });
@@ -1073,11 +1093,16 @@ export function getCliDeviceLoginState(userId, cliAgent, cliHome) {
   };
 }
 
-export async function runApiProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '' } = {}) {
+export async function runApiProvider(conn, prompt, options = {}) {
+  if (conn.provider !== 'violet') return streamProvider(conn, prompt, options);
+  return withViolet(conn, options.signal, () => streamProvider(conn, prompt, options));
+}
+
+async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [] } = {}) {
   const startedAt = Date.now();
   const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
   const model = conn.model || 'gpt-4.1';
-  const blocks = [];
+  const blocks = Array.isArray(initialBlocks) ? initialBlocks.map((b) => ({ ...b })) : [];
   const tokens = { input: 0, output: 0, cached: 0 };
   let fullText = '';
   let thinkingIdx = -1;
@@ -1176,7 +1201,9 @@ export async function runApiProvider(conn, prompt, { signal, onProgress, history
       const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
       const messages = [];
       if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      messages.push(...compactApiHistory(history));
+      const violet = conn.provider === 'violet';
+      messages.push(...(violet ? history.filter(m => ['user','assistant'].includes(m.role) && m.text)
+        .map(m => ({role:m.role, content:String(m.text)})) : compactApiHistory(history)));
       messages.push({ role: 'user', content: prompt });
 
       const headers = { 'Content-Type': 'application/json' };
@@ -1186,13 +1213,32 @@ export async function runApiProvider(conn, prompt, { signal, onProgress, history
         headers['X-Title'] = 'Virelia';
       }
 
+      if (violet) headers['X-Violet-Model'] = model;
+      const violetEffort = (() => {
+        if (!violet) return undefined;
+        const t = String(thinking || 'auto').toLowerCase();
+        if (t === 'auto' || t === '') return undefined;
+        if (model.startsWith('deepseek')) {
+          const map = { none: 0, off: 0, low: 25, medium: 60, high: 100 };
+          return t in map ? map[t] : undefined;
+        }
+        return t === 'off' ? 'none' : ['none', 'low', 'medium', 'high'].includes(t) ? t : undefined;
+      })();
       const res = await fetch(url, {
+        redirect: 'error',
         method: 'POST',
         headers,
         signal,
         body: JSON.stringify({
           model,
           stream: true,
+          ...(violet
+            ? {
+                violet_compact: true,
+                stream_options: { include_usage: true },
+                ...(violetEffort !== undefined ? { reasoning_effort: violetEffort } : {}),
+              }
+            : {}),
           messages,
         }),
       });
@@ -1221,6 +1267,8 @@ export async function runApiProvider(conn, prompt, { signal, onProgress, history
             continue;
           }
           if (ev.usage) {
+            tokens.cached = Number(ev.usage.prompt_tokens_details?.cached_tokens || 0);
+            if (ev.usage.compacted_turns) tokens.compactedTurns = ev.usage.compacted_turns;
             tokens.input = Number(ev.usage.prompt_tokens || tokens.input);
             tokens.output = Number(ev.usage.completion_tokens || tokens.output);
           }
@@ -1269,15 +1317,25 @@ export async function runApiProvider(conn, prompt, { signal, onProgress, history
       sessionId: null,
     };
   } catch (err) {
+    if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
+      blocks[thinkingIdx].status = 'done';
+      blocks[thinkingIdx].durationMs = Math.max(0, Date.now() - (blocks[thinkingIdx].startedAt || Date.now()));
+    }
     const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const aborted = err.name === 'AbortError' || Boolean(signal?.aborted);
+    const partial = fullText.trim();
+    const hasThinking = blocks.some((b) => b.type === 'thinking' && String(b.text || '').trim());
+    const output = aborted
+      ? (partial || (hasThinking ? '' : 'Stopped before output.'))
+      : (partial || err.message);
     return {
       ok: false,
       agent: conn.id,
       label: conn.label,
       model,
       cwd: '',
-      output: err.name === 'AbortError' ? 'Cancelled by user.' : err.message,
-      trace: err.message,
+      output,
+      trace: partial || err.message,
       blocks,
       tokens,
       elapsedSec,
@@ -1293,6 +1351,9 @@ export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) 
   if (conn.kind === 'cli') {
     const fullPrompt = opts.systemPrompt ? `[Instructions]\n${opts.systemPrompt}\n\n[User Request]\n${prompt}` : prompt;
     const spec = resolveTierModel(conn.cliAgent, tier, budgetProfile);
+    const cliEffort = ['low', 'medium', 'high'].includes(String(opts.thinking || '').toLowerCase())
+      ? String(opts.thinking).toLowerCase()
+      : (opts.effort || spec.effort);
     const res = await runAgent(conn.cliAgent, fullPrompt, cwd, {
       signal: opts.signal,
       readOnly: opts.readOnly,
@@ -1300,11 +1361,11 @@ export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) 
       cliHome: opts.cliHome,
       server: opts.server,
       model: opts.model || spec.model,
-      effort: opts.effort || spec.effort,
+      effort: cliEffort,
       tier: spec.tier,
       onProgress: opts.onProgress,
     });
-    return { ...res, connId: conn.id, label: conn.label, tier: spec.tier, effort: spec.effort, model: res.model || spec.model };
+    return { ...res, connId: conn.id, label: conn.label, tier: spec.tier, effort: cliEffort, model: res.model || spec.model };
   }
   const effectiveConn =
     tier === 'fast' && conn.fastModel
@@ -1323,10 +1384,18 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '' } = {
   const headers = {};
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
+  if (raw === VIOLET_URL && ['violet', 'llamacpp'].includes(provider)) {
+    try {
+      const models = await violetCatalog();
+      return {ok:true, models, endpoint:raw, latencyMs:Date.now()-t0};
+    } catch (err) {
+      if (provider === 'violet') return {ok:false, models:[], error:err.message};
+    }
+  }
   // 1) Try standard OpenAI-compatible /models endpoint
   const modelsUrl = raw.endsWith('/models') ? raw : `${raw}/models`;
   try {
-    const res = await fetch(modelsUrl, { headers, signal: AbortSignal.timeout(3000) });
+    const res = await fetch(modelsUrl, { redirect:"error", headers, signal: AbortSignal.timeout(3000) });
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
       const list = Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : [];
@@ -1392,6 +1461,7 @@ export async function scanLocalRuntimes() {
   const results = await Promise.all(
     candidates.map(async (c) => {
       const r = await discoverModels({ baseUrl: c.baseUrl, provider: c.provider });
+      if (r.models?.[0]?.ownedBy === 'VIOLET') return {...c,...r,provider:'violet',label:'On this computer'};
       return { ...c, ...r };
     }),
   );
@@ -1401,6 +1471,16 @@ export async function scanLocalRuntimes() {
 export async function testConnection(conn, cliHome = '/root') {
   const t0 = Date.now();
   if (!conn) return { ok: false, error: 'Connection not found' };
+  if (conn.provider === 'antigravity') {
+    const result = await discoverModels(conn);
+    const ok = result.ok && result.models.some(m => m.id === conn.model);
+    return {ok, latencyMs:Date.now()-t0, ...(ok ? {detail:'Subscription model listed'} : {error:result.error || 'Model unavailable'})};
+  }
+  if (conn.provider === 'violet') {
+    const result = await discoverModels(conn);
+    const ok = result.ok && result.models.some(m => m.id === conn.model);
+    return {ok, latencyMs:Date.now()-t0, ...(ok ? {detail:'Local profile available'} : {error:result.error || 'Profile unavailable'})};
+  }
   if (conn.kind === 'cli') {
     const auth = checkCliAuthStatus(conn.cliAgent, cliHome);
     if (!auth.connected) {
@@ -1537,7 +1617,10 @@ export async function orchestrateDynamic(
 
   const byId = new Map(enabled.map((c) => [c.id, c]));
   const workers = (orchestrator.workerIds || []).map((id) => byId.get(id)).filter(Boolean);
+  if (Array.isArray(orchestrator.workerIds) && !workers.length)
+    throw Error('Select at least one available worker in Settings to use Auto.');
   const activeWorkers = workers.length ? workers : enabled;
+  const workerById = new Map(activeWorkers.map(c => [c.id,c]));
   const planner = byId.get(orchestrator.plannerId) || activeWorkers[0];
   const configuredFallbacks = (orchestrator.fallbackIds || []).map((id) => byId.get(id)).filter(Boolean);
   // Universal failover: configured fallbacks first, then any other healthy active worker
@@ -1596,7 +1679,7 @@ export async function orchestrateDynamic(
   };
 
   let plan;
-  const stickyConn = lastWorkerId ? byId.get(lastWorkerId) : null;
+  const stickyConn = lastWorkerId ? workerById.get(lastWorkerId) : null;
 
   if (orchestrator.strategy === 'parallel' && activeWorkers.length > 1) {
     plan = {
@@ -1606,7 +1689,7 @@ export async function orchestrateDynamic(
       steps: activeWorkers.slice(0, 4).map((w) => ({ agent: w.id, label: w.label, tier: classification.tier, task: goal })),
     };
   } else if (orchestrator.strategy === 'pipeline') {
-    const pipeWorkers = (orchestrator.pipelineIds || []).map((id) => byId.get(id)).filter(Boolean);
+    const pipeWorkers = (orchestrator.pipelineIds || []).map((id) => workerById.get(id)).filter(Boolean);
     const chosen = pipeWorkers.length ? pipeWorkers : activeWorkers.slice(0, 2);
     plan = {
       strategy: 'pipeline',
@@ -1692,10 +1775,14 @@ export async function orchestrateDynamic(
 
   let results = [];
   if (plan.strategy === 'parallel' && plan.steps.length > 1) {
+    let gpu = Promise.resolve();
     results = await Promise.all(
       plan.steps.map((s) => {
         const conn = byId.get(s.agent) || activeWorkers[0];
-        return runWithFallback(conn, s.task, s.tier);
+        const run = () => runWithFallback(conn, s.task, s.tier);
+        if (conn.provider !== 'violet') return run();
+        gpu = gpu.then(run);
+        return gpu;
       }),
     );
   } else {

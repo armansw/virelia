@@ -1,3 +1,4 @@
+import { violetConnections, VIOLET_URL } from './violet.mjs';
 import { execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -80,6 +81,8 @@ export const PROVIDER_PRESETS = [
 ];
 
 export const LOCAL_MODEL_PRESETS = [
+  {provider:'violet', category:'local', kind:'openai_compat', label:'On this computer',
+   baseUrl:VIOLET_URL, defaultModel:'deepseek-v41-turbo', role:'general', keyPlaceholder:'No key required'},
   {
     provider: 'ollama',
     category: 'local',
@@ -132,7 +135,7 @@ export const LOCAL_MODEL_PRESETS = [
   },
 ];
 
-export const LOCAL_PROVIDERS = new Set(['ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom', 'local']);
+export const LOCAL_PROVIDERS = new Set(['violet', 'ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom', 'local']);
 
 function deriveKey(secret) {
   return scryptSync(String(secret || 'agent-hub-default-secret'), 'agent-hub-vault-salt-v1', 32);
@@ -199,7 +202,7 @@ export function defaultServersForUser(user) {
     {
       id: 'local',
       type: 'local',
-      label: isAdmin ? 'Primary VPS (Local)' : 'Workspace (Local)',
+      label: process.env.VIRELIA_VIOLET === '1' ? 'This computer' : isAdmin ? 'Primary VPS (Local)' : 'Workspace (Local)',
       host: 'localhost',
       port: 22,
       username: isAdmin ? 'root' : 'member',
@@ -322,8 +325,8 @@ export function createVaultManager({ hubDir, adminUserId, secret }) {
         username: 'admin',
         role: 'admin',
         status: 'active',
-        workspaceDir: '/root',
-        cliHome: '/root',
+        workspaceDir: process.env.AGENT_HUB_CWD || '/root',
+        cliHome: process.env.AGENT_HUB_CWD || '/root',
         allowShell: true,
         createdAt: new Date().toISOString(),
       };
@@ -346,6 +349,8 @@ export function createVaultManager({ hubDir, adminUserId, secret }) {
   function getUser(userId) {
     const u = registry.users[String(userId)] || null;
     if (u) ensureUserDirs(u);
+    if (u?.role === 'admin' && u.id === 'local-admin' && process.env.VIRELIA_VIOLET === '1' && process.env.HOME)
+      return {...u, cliHome: process.env.HOME};
     return u;
   }
 
@@ -480,7 +485,8 @@ export function createVaultManager({ hubDir, adminUserId, secret }) {
         // fall back to fresh defaults
       }
     }
-    const connections = defaultConnectionsForRole(isAdmin);
+    const local = isAdmin && process.env.VIRELIA_VIOLET === '1';
+    const connections = local ? [...violetConnections(), ...defaultConnectionsForRole(false)] : defaultConnectionsForRole(isAdmin);
     const profile = {
       connections,
       orchestrator: defaultOrchestratorConfig(connections),

@@ -394,8 +394,10 @@ function mainMenu(ctx) {
 }
 
 function listProjects() {
-  const dirs = ['/root'];
-  for (const base of ['/srv/agents/repos', '/root']) {
+  const desktop = process.env.VIRELIA_VIOLET === '1';
+  const dirs = desktop ? [DEFAULT_CWD, process.cwd()] : ['/root'];
+  const home = process.env.HOME || '/root';
+  for (const base of desktop ? [home,join(home,'Documents'),join(home,'Projects')] : ['/srv/agents/repos', '/root']) {
     if (!existsSync(base)) continue;
     for (const entry of readdirSync(base, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
@@ -1232,6 +1234,7 @@ async function poll() {
     console.log('============================================================');
     console.log('  Virelia — Standalone Web/PWA Mode (No Telegram required)');
     console.log(`  App URL:        ${baseUrl}`);
+    if (process.env.VIRELIA_VIOLET === '1') return;
     console.log(`  1-Click Login:  ${baseUrl}/#token=${encodeURIComponent(loginTok)}`);
     console.log(`  Passphrase:     ${adminPassword}`);
     console.log('============================================================');

@@ -93,7 +93,9 @@ function relTime(iso) {
 function fmtTokens(t) {
   if (!t || (!t.input && !t.output)) return '';
   const fmt = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
-  return `${fmt(t.input)} in · ${fmt(t.output)} out`;
+  return [`${fmt(t.input)} in · ${fmt(t.output)} out`,
+    t.cached ? `${fmt(t.cached)} reused` : '',
+    t.compactedTurns ? `${t.compactedTurns} turns compacted` : ''].filter(Boolean).join(' · ');
 }
 
 function shortDir(p) {
@@ -129,6 +131,7 @@ function modeDisplayLabel(modeId) {
   if (!modeId || modeId === 'auto') return 'Auto';
   if (modeId === 'team') return 'Team';
   const conn = appState.connections.find((c) => c.id === modeId || (c.kind === 'cli' && c.cliAgent === modeId));
+  if (conn?.provider === 'violet') return conn.label;
   if (conn) return conn.label.replace(/\s*\(.*?\)\s*/g, '').slice(0, 18);
   return modeId;
 }
@@ -138,12 +141,12 @@ function isSubscriptionConn(c) {
 }
 
 function isLocalConn(c) {
-  return Boolean(c && !isSubscriptionConn(c) && (c.category === 'local' || ['ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom', 'local'].includes(c.provider)));
+  return Boolean(c && !isSubscriptionConn(c) && (c.category === 'local' || ['violet', 'ollama', 'vllm', 'llamacpp', 'local_custom', 'local'].includes(c.provider)));
 }
 
 function getServerById(id) {
   const sid = id || 'local';
-  return appState.servers.find((s) => s.id === sid) || appState.servers[0] || { id: 'local', type: 'local', label: 'Local VPS', defaultCwd: '/root' };
+  return appState.servers.find((s) => s.id === sid) || appState.servers[0] || { id: 'local', type: 'local', label: 'This computer', defaultCwd: '/root' };
 }
 
 function serverAuthorizeCmd(srv) {
@@ -204,7 +207,10 @@ function renderMarkdown(md) {
     blocks.push(
       `<div class="code-card">` +
         `<div class="code-card-head"><span class="mono">${esc(cleanLang)}</span>` +
-        `<button class="copy-mini" type="button" data-copy-code="${id}">Copy code</button></div>` +
+        `<div class="code-card-actions">` +
+          `<button class="copy-mini" type="button" data-open-artifact="${esc(cleanLang)}">Open Artifact</button>` +
+          `<button class="copy-mini" type="button" data-copy-code="${id}">Copy</button>` +
+        `</div></div>` +
         `<pre><code data-raw-code="${id}">${highlighted}</code></pre></div>`,
     );
     return `\n\u0000B${id}\u0000\n`;
@@ -352,6 +358,29 @@ function renderBlockHtml(msgId, idx, b) {
   if (b.type === 'step') {
     return `<div class="step-divider"><span>${b.ok ? '✓' : '!'} ${esc(b.agent)}${b.model && b.model !== b.agent ? ` (${esc(b.model)})` : ''} · ${esc(b.elapsedSec)}s</span></div>`;
   }
+  if (b.type === 'sources') {
+    const isRunning = b.status === 'running';
+    const items = Array.isArray(b.items) ? b.items : [];
+    if (isRunning) {
+      return (
+        `<div class="sources-block">` +
+          `<div class="sources-summary"><span class="pulse-dot"></span><span>Searching the web…</span></div>` +
+        `</div>`
+      );
+    }
+    if (!items.length) return '';
+    return (
+      `<details class="sources-block" data-detail-key="${esc(detailKey)}"${isOpen}>` +
+        `<summary class="sources-summary">` +
+          `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>` +
+          `<span>Searched the web · ${items.length} source${items.length === 1 ? '' : 's'}</span>` +
+        `</summary>` +
+        `<div class="sources-grid">${items
+          .map((h) => `<a class="source-pill" href="${esc(h.url)}" target="_blank" rel="noopener noreferrer" title="${esc(h.title || h.domain)}"><span class="source-idx">${esc(h.index)}</span><span class="truncate">${esc(h.domain || h.title)}</span></a>`)
+          .join('')}</div>` +
+      `</details>`
+    );
+  }
   if (b.type === 'thinking') {
     const isRunning = b.status === 'running';
     const sec = b.durationMs ? `${(b.durationMs / 1000).toFixed(1)}s` : '';
@@ -471,18 +500,20 @@ function renderMessageHtml(msg) {
     : '';
 
   const tokStr = fmtTokens(msg.tokens);
+  const isStopped = msg.status === 'cancelled';
   const footerParts = [];
-  if (msg.elapsedSec && Number(msg.elapsedSec) > 0) footerParts.push(`<span>${esc(msg.elapsedSec)}s</span>`);
-  if (tokStr) footerParts.push(`<span class="mono">${esc(tokStr)}</span>`);
-  if (msg.jobId) footerParts.push(`<button class="meta-btn" type="button" data-open-job="${esc(msg.jobId)}">#${esc(msg.jobId)}</button>`);
-  if (msg.sessionId) {
-    footerParts.push(`<button class="meta-btn" type="button" data-copy-text="${esc(msg.sessionId)}" title="Copy native CLI session ID">sess ${esc(msg.sessionId.slice(0, 8))}</button>`);
-  }
-  if (displayText && !isRunning) {
+  if (isStopped) footerParts.push(`<span class="stopped-badge">Stopped</span>`);
+  if (!isRunning && msg.elapsedSec && Number(msg.elapsedSec) > 0) footerParts.push(`<span>${esc(msg.elapsedSec)}s</span>`);
+  if (!isRunning && tokStr) footerParts.push(`<span class="mono">${esc(tokStr)}</span>`);
+  if (!isRunning && displayText) {
     footerParts.push(`<button class="meta-btn" type="button" data-copy-msg="${esc(msg.id)}">Copy</button>`);
     if (msg.tier !== 'deep' && msg.agent !== 'shell') {
-      footerParts.push(`<button class="meta-btn" type="button" data-retry-deep="${esc(msg.id)}" title="Re-run this prompt using the Deep model tier">↑ Retry Deep</button>`);
+      footerParts.push(`<button class="meta-btn" type="button" data-retry-deep="${esc(msg.id)}" title="Re-run this prompt using the Deep model tier">Regenerate</button>`);
     }
+  }
+  if (!isRunning && msg.jobId) footerParts.push(`<button class="meta-btn" type="button" data-open-job="${esc(msg.jobId)}" title="Inspect raw execution log">Log</button>`);
+  if (!isRunning && msg.sessionId) {
+    footerParts.push(`<button class="meta-btn" type="button" data-copy-text="${esc(msg.sessionId)}" title="Copy native CLI session ID">sess ${esc(msg.sessionId.slice(0, 8))}</button>`);
   }
 
   return (
@@ -490,8 +521,7 @@ function renderMessageHtml(msg) {
       `<div class="turn-head">` +
         `<span class="agent-tag"><span class="agent-badge-dot ${meta.dot}"></span>${esc(msg.agent || meta.label)}</span>` +
         (msg.model && msg.model !== msg.agent ? `<span class="model-sub">${esc(msg.model)}</span>` : '') +
-        (msg.tier ? `<span class="step-chip">${esc(msg.tier)}</span>` : '') +
-        (isRunning ? `<span class="live-badge"><span class="pulse-dot"></span>Streaming</span>` : '') +
+        (isRunning ? `<span class="live-badge"><span class="pulse-dot"></span>Thinking &amp; streaming</span>` : '') +
       `</div>` +
       planHtml +
       blocksHtml +
@@ -552,7 +582,7 @@ function syncNavAndKind() {
   }
   const promptInput = $('prompt-input');
   if (promptInput && !appState.shellMode) {
-    promptInput.placeholder = kind === 'session' ? 'Message session' : 'Message Virelia';
+    promptInput.placeholder = kind === 'session' ? 'Message session' : 'Message Virelia or type /help';
   }
   const activeNav = appState.view === 'chat' && kind === 'session' ? 'code' : appState.view;
   document.querySelectorAll('.side-nav-item, .dock-btn').forEach((btn) => {
@@ -634,7 +664,7 @@ function renderCodeComposerControls() {
   const srvBtn = $('btn-code-server');
   if (srvBtn) {
     srvBtn.classList.toggle('is-remote', srv.type === 'ssh');
-    $('code-server-label').textContent = srv.type === 'ssh' ? srv.label : 'Local VPS';
+    $('code-server-label').textContent = srv.type === 'ssh' ? srv.label : 'This computer';
   }
   if ($('code-dir-label')) $('code-dir-label').textContent = shortDir(cwd);
   if ($('code-mode-label')) $('code-mode-label').textContent = modeDisplayLabel(appState.codeMode);
@@ -721,7 +751,7 @@ function renderCodeView() {
           (cleanPrev ? `<div class="code-session-preview">${esc(cleanPrev)}</div>` : '') +
           `<div class="code-session-meta">` +
             `<div class="session-card-pills">` +
-              `<span class="step-chip" style="${isRemote ? 'border-color:var(--primary);color:var(--primary)' : ''}">${esc(isRemote ? srv.label : 'Local VPS')}</span>` +
+              `<span class="step-chip" style="${isRemote ? 'border-color:var(--primary);color:var(--primary)' : ''}">${esc(isRemote ? srv.label : 'This computer')}</span>` +
               `<span class="step-chip">${esc(s.cwd || '/root')}</span>` +
               `<span class="step-chip">${esc(modeDisplayLabel(s.mode))}</span>` +
               (s.readOnly ? `<span class="step-chip" style="color:var(--accent);border-color:var(--accent)">Read-Only</span>` : '') +
@@ -765,8 +795,8 @@ function renderTopbar() {
   if (srvBtn) {
     const isRemote = srv.type === 'ssh';
     srvBtn.classList.toggle('is-remote', isRemote);
-    $('server-label').textContent = isRemote ? srv.label : 'Local VPS';
-    srvBtn.title = isRemote ? `Remote SSH: ${srv.username}@${srv.host}:${srv.port}` : 'Primary VPS (Local)';
+    $('server-label').textContent = isRemote ? srv.label : 'This computer';
+    srvBtn.title = isRemote ? `Remote SSH: ${srv.username}@${srv.host}:${srv.port}` : 'This computer';
   }
   if (appState.user) {
     $('btn-shell-toggle').hidden = appState.user.role !== 'admin' && !appState.user.allowShell && srv.type !== 'ssh';
@@ -795,11 +825,14 @@ function renderMessages(forceScroll = false) {
   const s = appState.activeSession;
   const activeCount = appState.connections.filter((c) => c.enabled && c.connected).length;
 
-  if (!s || !(s.messages || []).length) {
-    const emblem =
-      `<span class="empty-mark" aria-hidden="true">` +
-      `<svg width="46" height="46" viewBox="0 0 24 24" fill="none"><path d="M3.2 4.5 11.4 19.8 14.3 14.4 8.7 4.5H3.2Z" fill="currentColor"/><path d="M11.6 4.5 15.6 11.8 19.6 4.5H16.6L15.6 6.4 14.6 4.5H11.6Z" fill="currentColor" opacity="0.65"/><path d="M16.1 13.4 20.8 4.5H18.1L14.7 10.9 16.1 13.4Z" fill="currentColor"/></svg>` +
-      `</span>`;
+  const viewChat = $('view-chat');
+  const startersEl = $('welcome-starters');
+  const isEmpty = !s || !(s.messages || []).length;
+  if (viewChat) viewChat.classList.toggle('is-empty', isEmpty);
+  if (startersEl) startersEl.hidden = !isEmpty || !activeCount || threadKind(s) === 'session';
+
+  if (isEmpty) {
+    const emblem = `<span class="empty-mark" aria-hidden="true"></span>`;
     if (!activeCount) {
       container.innerHTML =
         `<div class="empty-session">` +
@@ -813,20 +846,23 @@ function renderMessages(forceScroll = false) {
 
     const isSess = threadKind(s) === 'session';
     const srv = getServerById(s?.serverId);
+    const activeLabel = $('mode-label')?.textContent || 'Virelia Auto';
     container.innerHTML = isSess
       ? `<div class="empty-session">` +
           emblem +
           `<h1>Session ready</h1>` +
-          `<p>${esc(srv.type === 'ssh' ? srv.label : 'Local VPS')} · <code class="mono">${esc(s?.cwd || '/root')}</code></p>` +
+          `<p class="empty-sub">${esc(srv.type === 'ssh' ? srv.label : 'This computer')} · <code class="mono">${esc(s?.cwd || '/root')}</code></p>` +
         `</div>`
       : `<div class="empty-session">` +
           emblem +
           `<h1>${esc(timeGreeting())}</h1>` +
+          `<p class="empty-sub">${esc(activeLabel)} · ${activeCount} local &amp; cloud models ready</p>` +
         `</div>`;
     return;
   }
 
   container.innerHTML = s.messages.map(renderMessageHtml).join('');
+  if (typeof refreshArtifactsFromSession === 'function') refreshArtifactsFromSession();
   if (forceScroll || nearBottom) {
     requestAnimationFrame(() => {
       scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -875,7 +911,7 @@ function renderServersSection() {
           : 'Ready';
 
       const metaParts = [
-        isRemote ? `<code class="mono">${esc(s.username)}@${esc(s.host)}:${esc(s.port)}</code>` : '<span>Built-in host VPS</span>',
+        isRemote ? `<code class="mono">${esc(s.username)}@${esc(s.host)}:${esc(s.port)}</code>` : '<span>This computer</span>',
         `<span>·</span><span>Dir: <code class="mono">${esc(s.defaultCwd)}</code></span>`,
       ];
       if (p?.ok && p.os) metaParts.push(`<span>·</span><span>${esc(p.os)}</span>`);
@@ -966,9 +1002,9 @@ function renderConnectionsView() {
                 `</div>`
               : '') +
             `<div class="conn-card-actions">` +
-              `<button class="btn btn-primary btn-sm" type="button" data-cli-login="${esc(c.id)}">${c.connected ? 'Reconnect OAuth' : 'Connect subscription'}</button>` +
+              (c.sharedLogin ? `<span>Managed by installed CLI</span>` : `<button class="btn btn-primary btn-sm" type="button" data-cli-login="${esc(c.id)}">${c.connected ? 'Reconnect OAuth' : 'Connect subscription'}</button>`) +
               `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test</button>` +
-              (c.connected && appState.user?.cliHome !== '/root'
+              (c.connected && !c.sharedLogin && appState.user?.cliHome !== '/root'
                 ? `<button class="btn btn-secondary btn-sm" type="button" data-cli-logout="${esc(c.id)}">Disconnect</button>`
                 : '') +
             `</div>` +
@@ -1371,9 +1407,49 @@ function closeDrawer() {
 }
 
 // ---------- Data Loading & SSE ----------
+async function importChats() {
+  const frame = document.createElement('iframe');
+  const origin = 'http://127.0.0.1:8080';
+  frame.hidden = true;
+  frame.src = origin + '/?import';
+  const controller = new AbortController();
+  const button = $('import-chats');
+  button.disabled = true;
+  let count = 0;
+  let timer;
+  try {
+    const chats = await new Promise((resolve,reject) => {
+      timer = setTimeout(() => reject(Error('Could not read saved chats')),15000);
+      window.addEventListener('message', e => {
+        if (e.origin !== origin || e.source !== frame.contentWindow) return;
+        if (!Array.isArray(e.data?.chats)) reject(Error('Browser storage unavailable'));
+        else resolve(e.data.chats);
+      },{signal:controller.signal});
+      frame.onload = () => frame.contentWindow.postMessage('import-chats',origin);
+      document.body.append(frame);
+    });
+    for (const chat of chats) {
+      const result = await api('/api/import-chat',{method:'POST',json:chat});
+      if (result.imported) count++;
+    }
+    showToast(count ? `Imported ${count} chats` : 'No new chats found in this browser');
+  } catch (err) { showToast(err.message); }
+  finally {
+    clearTimeout(timer);
+    controller.abort();
+    frame.remove();
+    button.disabled = false;
+    await refreshSessions(false);
+  }
+}
+
 async function refreshConnections() {
   const data = await api('/api/connections');
   appState.connections = data.connections || [];
+  if (location.origin === 'http://127.0.0.1:8788' && appState.user?.id === 'local-admin') {
+    $('import-chats').hidden = false;
+    $('import-chats').onclick = importChats;
+  }
   if (Array.isArray(data.servers)) appState.servers = data.servers;
   appState.orchestrator = data.orchestrator || null;
   if (data.presets) appState.presets = data.presets;
@@ -1404,13 +1480,16 @@ async function refreshSessions(selectFirstIfEmpty = false) {
   appState.sessions = data.sessions || [];
   renderSidebar();
   if ((selectFirstIfEmpty || !appState.activeSessionId) && appState.sessions.length) {
-    await selectSession(appState.sessions[0].id);
+    const last = sessionStorage.getItem('virelia-active-session');
+    await selectSession(appState.sessions.find(s => s.id === last)?.id || appState.sessions[0].id);
   }
 }
 
 async function selectSession(id, { openView = true } = {}) {
   appState.activeSessionId = id;
+  sessionStorage.setItem("virelia-active-session", id);
   const data = await api(`/api/sessions/${encodeURIComponent(id)}`);
+  if (appState.activeSessionId !== id) return;
   appState.activeSession = data.session;
   appState.sideFilter = threadKind(data.session);
   renderSidebar();
@@ -1441,6 +1520,10 @@ function connectSSE() {
   appState.eventSource = es;
 
   es.addEventListener('connected', () => {
+    const reconnect = pill.classList.contains('is-offline');
+    if (reconnect) refreshConnections().catch(err => showToast(err.message));
+    if ((reconnect || appState.activeSession?.running) && appState.activeSessionId)
+      selectSession(appState.activeSessionId,{openView:false}).catch(err => showToast(err.message));
     pill.classList.remove('is-offline');
     pill.querySelector('.conn-label').textContent = 'Live';
   });
@@ -1499,6 +1582,24 @@ function connectSSE() {
 }
 
 // ---------- Actions ----------
+function handleCommand(input, target) {
+  const actions = new Map([
+    ['/model', () => openModePicker(target)],
+    ['/agents', () => switchView('connections')],
+    ['/settings', () => {appState.settingsTab = 'orchestrator'; return switchView('settings');}],
+    ['/code', () => switchView('code')],
+    ['/project', () => openDirPicker(target)],
+    ['/diff', () => target === 'code' ? openGitDiffModal(appState.codeCwd,appState.codeServerId) : openGitDiffModal()],
+    ['/new', async () => {await createNewSession('chat'); await switchView('chat',{keepActiveThread:true});}],
+    ['/help', () => openPicker('Virelia commands',Array.from(actions.keys()).map(x => `<div class="list-card"><code>${x}</code></div>`).join(''))]
+  ]);
+  const action = actions.get(input.value.trim());
+  if (!action) return false;
+  input.value = '';
+  Promise.resolve().then(action).catch(err => showToast(err.message));
+  return true;
+}
+
 async function sendPrompt() {
   if (!appState.activeSession) return;
   if (appState.activeSession.running) {
@@ -1509,6 +1610,7 @@ async function sendPrompt() {
   }
   const input = $('prompt-input');
   const text = input.value.trim();
+  if (!appState.shellMode && !appState.attachments.length && handleCommand(input,'active')) return;
   if (!text && !appState.attachments.length) return;
 
   haptic('light');
@@ -1524,14 +1626,18 @@ async function sendPrompt() {
     renderTopbar();
   }
 
+  const thinking = localStorage.getItem('virelia_thinking') || 'auto';
+  const webSearch = localStorage.getItem('virelia_web_search') || 'auto';
   try {
     await api(`/api/sessions/${appState.activeSession.id}/messages`, {
       method: 'POST',
-      json: { text, isShell, attachments, forceTier },
+      json: { text, isShell, attachments, forceTier, thinking, webSearch },
     });
   } catch (err) {
     showToast(err.message);
-    input.value = text;
+    if (!input.value) input.value = text;
+    appState.attachments.push(...attachments);
+    renderAttachments();
   }
 }
 
@@ -1543,8 +1649,8 @@ async function createNewSession(kind = 'chat', customOpts = {}) {
   const cwd = isSess
     ? (customOpts.cwd || srv.defaultCwd || appState.user?.workspaceDir || '/root')
     : (appState.user?.workspaceDir || '/root');
-  const mode = customOpts.mode || appState.activeSession?.mode || 'auto';
-  const readOnly = isSess ? Boolean(customOpts.readOnly) : false;
+  const mode = customOpts.mode || 'auto';
+  const readOnly = Boolean(customOpts.readOnly);
   const title = customOpts.title || (isSess ? `Session · ${shortDir(cwd)}` : 'New chat');
   const { session } = await api('/api/sessions', {
     method: 'POST',
@@ -1585,22 +1691,21 @@ function openModePicker(target = 'active') {
       `</div>` +
     `</div>`;
 
-  const items = [
-    {
-      id: 'auto',
-      label: 'Auto (Virelia Orchestrator)',
-      desc: `Routes across your active subscriptions · ${appState.orchestrator?.strategy || 'auto'}`,
-    },
-    ...appState.connections
-      .filter((c) => c.enabled)
-      .map((c) => ({
-        id: c.id,
-        label: c.label,
-        desc: `${isSubscriptionConn(c) ? 'Subscription' : 'API'} · ${c.model || c.cliAgent || ''}${c.connected ? '' : ' · Not connected'}`,
-      })),
-  ];
-  if (appState.user?.role === 'admin') {
-    items.push({ id: 'team', label: 'Team Pipeline', desc: 'Grok research -> Claude/Codex build -> Review' });
+  const available = appState.connections.filter(c => c.enabled && c.connected);
+  const workers = appState.orchestrator?.workerIds || [];
+  const items = [{id:'auto', label:'Virelia · Auto',
+    desc: available.filter(c => workers.includes(c.id)).map(c => c.label).join(' · ') || 'Choose workers in Settings'}];
+  for (const [group, matches] of [
+    ['Local models', c => isLocalConn(c)],
+    ['Subscriptions', isSubscriptionConn],
+    ['API connections', c => !isLocalConn(c) && !isSubscriptionConn(c)]
+  ]) {
+    available.filter(matches).forEach((c,i) => items.push({
+      group:i === 0 ? group : '', id:c.id, label:c.label.replace(' (Subscription)',''),
+      desc:c.provider === 'violet'
+        ? `${c.model.startsWith('deepseek') ? '1M' : '500K'} context (experimental) · Text only`
+        : c.kind === 'cli' ? 'Coding agent · Uses your signed-in account' : c.model
+    }));
   }
 
   const html =
@@ -1609,6 +1714,7 @@ function openModePicker(target = 'active') {
     items
       .map(
         (m) =>
+          (m.group ? `<h4 style="margin:12px 0 4px">${esc(m.group)}</h4>` : '') +
           `<button class="picker-option${m.id === cur ? ' is-selected' : ''}" type="button" data-pick-mode="${esc(m.id)}">` +
             `<div><div class="picker-option-title">${esc(m.label)}</div><div class="picker-option-sub">${esc(m.desc)}</div></div>` +
             `<span class="mono">${m.id === cur ? 'Active' : ''}</span>` +
@@ -1658,7 +1764,7 @@ function openServerPicker(target = 'active') {
         const isRemote = s.type === 'ssh';
         const sub = isRemote
           ? `${s.username}@${s.host}:${s.port} · ${s.defaultCwd}${s.lastProbe?.ok ? ` · Online (${s.lastProbe.latencyMs}ms)` : ''}`
-          : `Built-in host VPS · ${s.defaultCwd}`;
+          : `This computer · ${s.defaultCwd}`;
         return (
           `<button class="picker-option${s.id === curId ? ' is-selected' : ''}" type="button" data-pick-server="${esc(s.id)}">` +
             `<div><div class="picker-option-title">${esc(s.label)}</div><div class="picker-option-sub">${esc(sub)}</div></div>` +
@@ -1673,7 +1779,7 @@ function openServerPicker(target = 'active') {
 
 function openAntigravityBridgeModal(conn) {
   const html =
-    `<p class="panel-sub" style="margin:0 0 6px">Antigravity runs via your local <code>agy</code> subscription tunnel so Virelia can orchestrate Gemini 4 models with zero API billing.</p>` +
+    `<p class="panel-sub" style="margin:0 0 6px">Antigravity runs via your local <code>agy</code> subscription tunnel so Virelia can orchestrate Gemini 4 models through your subscription.</p>` +
     `<form id="agy-bridge-form" class="conn-form" data-agy-id="${esc(conn.id)}">` +
       `<label class="field"><span>Bridge URL</span><input id="agy-baseurl" class="mono" type="url" value="${esc(conn.baseUrl || 'http://127.0.0.1:11435/v1')}" required /></label>` +
       `<label class="field"><span>Default Model</span><input id="agy-model" class="mono" type="text" value="${esc(conn.model || 'gemini-4-carbon-medium')}" required /></label>` +
@@ -1838,7 +1944,7 @@ async function bootAuthorizedSession() {
     switchView('connections');
     showToast('Welcome! Connect a subscription or add an API key to begin.');
   } else {
-    await switchView('chat');
+    await switchView('chat',{keepActiveThread:true});
   }
 }
 
@@ -1920,6 +2026,7 @@ function bindEvents() {
   $('code-composer-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const input = $('code-prompt-input');
+    if (handleCommand(input,'code')) return;
     const text = input.value.trim();
     if (!text) return;
     haptic('light');
@@ -2068,7 +2175,11 @@ function bindEvents() {
     showToast('Title saved');
   });
 
-  $('btn-mode').addEventListener('click', () => openModePicker('active'));
+  $('btn-mode').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (typeof toggleModelPopover === 'function') toggleModelPopover($('btn-mode'));
+    else openModePicker('active');
+  });
   $('btn-server')?.addEventListener('click', () => openServerPicker('active'));
   $('btn-dir').addEventListener('click', () => openDirPicker('active'));
   $('btn-session-info').addEventListener('click', openSessionInfo);
@@ -3192,7 +3303,7 @@ function bindEvents() {
     appState.shellMode = !appState.shellMode;
     $('btn-shell-toggle').classList.toggle('is-active', appState.shellMode);
     $('prompt-input').placeholder = appState.shellMode
-      ? 'Run a bash command directly on the VPS (destructive commands require approval)...'
+      ? 'Run a bash command on the selected machine (destructive commands require approval)...'
       : 'Ask your connected agents or orchestrator...';
     $('prompt-input').focus();
   });
@@ -3229,6 +3340,319 @@ function bindEvents() {
 
   $('btn-voice').addEventListener('click', toggleVoiceRecording);
   $('btn-send').addEventListener('click', sendPrompt);
+
+  // Claude Desktop Extended Thinking & Web Search Popovers
+  const THINKING_OPTS = [
+    { id: 'auto', label: 'Auto', short: 'Thinking: Auto', sub: 'Adapts reasoning depth to your prompt' },
+    { id: 'none', label: 'Off', short: 'Thinking: Off', sub: 'Fastest direct replies, no thinking block' },
+    { id: 'low', label: 'Low', short: 'Thinking: Low', sub: 'Brief reasoning check before answering' },
+    { id: 'medium', label: 'Medium', short: 'Thinking: Medium', sub: 'Balanced multi-step analysis' },
+    { id: 'high', label: 'High', short: 'Thinking: High', sub: 'Deep reasoning for hard math & code' },
+  ];
+  const WEB_OPTS = [
+    { id: 'auto', label: 'Auto', short: 'Web: Auto', sub: 'Searches automatically when live info helps' },
+    { id: 'on', label: 'Always on', short: 'Web: On', sub: 'Searches the web on every local message' },
+    { id: 'off', label: 'Off', short: 'Web: Off', sub: '100% private offline local inference' },
+  ];
+  let thinkingPref = localStorage.getItem('virelia_thinking') || 'auto';
+  if (!THINKING_OPTS.some((o) => o.id === thinkingPref)) thinkingPref = 'auto';
+  let webPref = localStorage.getItem('virelia_web_search') || 'auto';
+  if (!WEB_OPTS.some((o) => o.id === webPref)) webPref = 'auto';
+
+  function closeComposerPopovers() {
+    for (const [popId, btnId] of [
+      ['model-popover', 'btn-mode'],
+      ['thinking-popover', 'btn-thinking'],
+      ['web-popover', 'btn-web'],
+    ]) {
+      const p = $(popId), b = $(btnId);
+      if (p) p.hidden = true;
+      if (b) b.setAttribute('aria-expanded', 'false');
+    }
+  }
+  function positionPopover(pop, anchor) {
+    const r = anchor.getBoundingClientRect();
+    const w = pop.offsetWidth || 300;
+    const h = pop.offsetHeight || 240;
+    let left = anchor === $('btn-mode') ? r.right - w : r.left;
+    if (left + w > window.innerWidth - 12) left = window.innerWidth - w - 12;
+    if (left < 12) left = 12;
+    let top = r.top - h - 8;
+    if (top < 12) top = r.bottom + 8;
+    if (top + h > window.innerHeight - 12) top = Math.max(12, window.innerHeight - h - 12);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+  window.toggleModelPopover = function toggleModelPopover(anchor) {
+    const pop = $('model-popover');
+    const list = $('model-popover-list');
+    if (!pop || !list) return openModePicker('active');
+    const wasOpen = !pop.hidden;
+    closeComposerPopovers();
+    if (wasOpen) return;
+    const cur = appState.activeSession?.mode || 'auto';
+    const available = appState.connections.filter((c) => c.enabled && c.connected);
+    const workers = appState.orchestrator?.workerIds || [];
+    const groups = [
+      {
+        title: 'Orchestrator',
+        items: [{
+          id: 'auto',
+          label: 'Virelia · Auto',
+          badge: 'Smart',
+          sub: available.filter((c) => workers.includes(c.id)).map((c) => c.label.replace(' (Subscription)', '')).join(' · ') || 'Routes to best enabled model',
+        }],
+      },
+      {
+        title: 'Local Models · RTX 4050',
+        items: available.filter((c) => isLocalConn(c)).map((c) => ({
+          id: c.id,
+          label: c.label,
+          badge: c.model?.startsWith('deepseek') ? '1M ctx' : '500K ctx',
+          sub: c.model?.startsWith('deepseek') ? '749B MoE + Engram · Uncensored' : c.model?.startsWith('qwen') ? '35B MoE + MTP · Coding & math' : '26.4B · Fastest local chat',
+        })),
+      },
+      {
+        title: 'Connected Subscriptions',
+        items: available.filter((c) => isSubscriptionConn(c)).map((c) => ({
+          id: c.id,
+          label: c.label.replace(' (Subscription)', ''),
+          badge: 'Cloud',
+          sub: 'Signed-in subscription CLI / bridge',
+        })),
+      },
+    ];
+    let html = '';
+    for (const g of groups) {
+      if (!g.items.length) continue;
+      html += `<div class="claude-pop-group">${esc(g.title)}</div>`;
+      for (const item of g.items) {
+        const active = item.id === cur;
+        html +=
+          `<button class="claude-pop-item${active ? ' active' : ''}" type="button" role="option" aria-selected="${active}" data-quick-mode="${esc(item.id)}">` +
+            `<div><div class="claude-pop-title">${esc(item.label)}<span class="claude-pop-badge">${esc(item.badge)}</span></div><div class="claude-pop-sub">${esc(item.sub)}</div></div>` +
+            `<span class="claude-pop-check">${active ? '✓' : ''}</span>` +
+          `</button>`;
+      }
+    }
+    html += `<div class="claude-pop-foot"><button class="claude-pop-item" type="button" id="pop-manage-conns"><div><div class="claude-pop-title">Manage connections &amp; tiers…</div><div class="claude-pop-sub">Configure local models, subscriptions, and Write/Read-Only</div></div></button></div>`;
+    list.innerHTML = html;
+    list.querySelectorAll('[data-quick-mode]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const mode = btn.dataset.quickMode;
+        closeComposerPopovers();
+        if (!appState.activeSession) return;
+        await api(`/api/sessions/${appState.activeSession.id}`, { method: 'PATCH', json: { mode } });
+        appState.activeSession.mode = mode;
+        renderTopbar();
+        renderMessages(false);
+        showToast(`Switched to ${btn.querySelector('.claude-pop-title')?.firstChild?.textContent || mode}`);
+      });
+    });
+    $('pop-manage-conns')?.addEventListener('click', () => {
+      closeComposerPopovers();
+      openModePicker('active');
+    });
+    pop.hidden = false;
+    anchor.setAttribute('aria-expanded', 'true');
+    positionPopover(pop, anchor);
+  };
+
+  // Collapsible Claude Desktop Sidebar
+  function setSidebarCollapsed(collapsed) {
+    $('sidebar')?.classList.toggle('is-collapsed', collapsed);
+    if ($('btn-expand-sidebar')) $('btn-expand-sidebar').hidden = !collapsed;
+    localStorage.setItem('virelia_sidebar_collapsed', collapsed ? '1' : '0');
+  }
+  $('btn-collapse-sidebar')?.addEventListener('click', () => setSidebarCollapsed(true));
+  $('btn-expand-sidebar')?.addEventListener('click', () => setSidebarCollapsed(false));
+  if (localStorage.getItem('virelia_sidebar_collapsed') === '1' && window.innerWidth > 840) {
+    setSidebarCollapsed(true);
+  }
+
+  // Starter Prompt Cards
+  $('welcome-starters')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-starter]');
+    if (!btn) return;
+    const inp = $('prompt-input');
+    inp.value = btn.dataset.starter;
+    autoResizeTextarea();
+    sendPrompt();
+  });
+
+  // Claude Desktop Artifacts & Live Preview Side Panel
+  let sessionArtifacts = [];
+  let activeArtifactIdx = 0;
+  let artifactViewMode = 'code';
+  const EXT_MAP = { html: 'html', htm: 'html', svg: 'svg', js: 'js', javascript: 'js', ts: 'ts', py: 'py', python: 'py', css: 'css', json: 'json', md: 'md', markdown: 'md', bash: 'sh', sh: 'sh', rs: 'rs', sql: 'sql' };
+
+  function renderArtifactPane() {
+    const pane = $('artifact-pane');
+    if (!pane || pane.hidden) return;
+    const tabsEl = $('artifact-tabs');
+    const emptyEl = $('artifact-empty');
+    const codeWrap = $('artifact-code-wrap');
+    const frame = $('artifact-frame');
+    const seg = $('artifact-view-seg');
+    const prevBtn = $('art-preview-btn');
+    const codeBtn = $('art-code-btn');
+    if (!sessionArtifacts.length) {
+      tabsEl.hidden = true;
+      emptyEl.hidden = false;
+      codeWrap.hidden = true;
+      frame.hidden = true;
+      seg.hidden = true;
+      $('artifact-label').textContent = 'Artifacts';
+      return;
+    }
+    if (activeArtifactIdx >= sessionArtifacts.length) activeArtifactIdx = sessionArtifacts.length - 1;
+    const art = sessionArtifacts[activeArtifactIdx];
+    $('artifact-label').textContent = art.title;
+    tabsEl.hidden = sessionArtifacts.length <= 1;
+    tabsEl.innerHTML = sessionArtifacts
+      .map((a, idx) => `<button class="artifact-tab${idx === activeArtifactIdx ? ' is-active' : ''}" type="button" data-art-idx="${idx}">${esc(a.title)}</button>`)
+      .join('');
+    emptyEl.hidden = true;
+    const canPreview = ['html', 'htm', 'svg'].includes(art.lang);
+    seg.hidden = false;
+    prevBtn.hidden = !canPreview;
+    if (!canPreview && artifactViewMode === 'preview') artifactViewMode = 'code';
+    prevBtn.classList.toggle('is-active', artifactViewMode === 'preview');
+    codeBtn.classList.toggle('is-active', artifactViewMode === 'code');
+    if (artifactViewMode === 'preview' && canPreview) {
+      codeWrap.hidden = true;
+      frame.hidden = false;
+      frame.srcdoc = art.lang === 'svg'
+        ? `<!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#110d19">${art.code}</body></html>`
+        : art.code;
+    } else {
+      frame.hidden = true;
+      codeWrap.hidden = false;
+      const lines = art.code.split('\n');
+      $('artifact-gutter').textContent = lines.map((_, i) => i + 1).join('\n');
+      $('artifact-code').innerHTML = highlightCode(art.code, art.lang);
+    }
+  }
+
+  window.refreshArtifactsFromSession = function refreshArtifactsFromSession() {
+    const s = appState.activeSession;
+    const found = [];
+    const rx = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
+    for (const m of s?.messages || []) {
+      if (m.role !== 'assistant') continue;
+      const txt = m.text || (m.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n\n');
+      let match;
+      while ((match = rx.exec(txt)) !== null) {
+        const lang = (match[1] || 'text').trim().toLowerCase();
+        const code = match[2].replace(/\n$/, '');
+        if (!code.trim()) continue;
+        const ext = EXT_MAP[lang] || 'txt';
+        found.push({ title: `artifact-${found.length + 1}.${ext}`, lang, code });
+      }
+    }
+    sessionArtifacts = found;
+    renderArtifactPane();
+  };
+
+  $('btn-artifacts')?.addEventListener('click', () => {
+    const pane = $('artifact-pane');
+    if (!pane) return;
+    pane.hidden = !pane.hidden;
+    if (!pane.hidden) refreshArtifactsFromSession();
+  });
+  $('art-close-btn')?.addEventListener('click', () => { if ($('artifact-pane')) $('artifact-pane').hidden = true; });
+  $('art-preview-btn')?.addEventListener('click', () => { artifactViewMode = 'preview'; renderArtifactPane(); });
+  $('art-code-btn')?.addEventListener('click', () => { artifactViewMode = 'code'; renderArtifactPane(); });
+  $('artifact-tabs')?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-art-idx]');
+    if (!b) return;
+    activeArtifactIdx = Number(b.dataset.artIdx);
+    renderArtifactPane();
+  });
+  $('art-copy-btn')?.addEventListener('click', async () => {
+    const art = sessionArtifacts[activeArtifactIdx];
+    if (!art) return;
+    await navigator.clipboard.writeText(art.code);
+    showToast(`Copied ${art.title}`);
+  });
+  $('art-dl-btn')?.addEventListener('click', () => {
+    const art = sessionArtifacts[activeArtifactIdx];
+    if (!art) return;
+    const blob = new Blob([art.code], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = art.title;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+  $('messages-inner')?.addEventListener('click', (e) => {
+    const openBtn = e.target.closest('[data-open-artifact]');
+    if (!openBtn) return;
+    const card = openBtn.closest('.code-card');
+    const rawCode = card?.querySelector('code')?.textContent || '';
+    refreshArtifactsFromSession();
+    const matchIdx = sessionArtifacts.findIndex((a) => a.code === rawCode);
+    if (matchIdx >= 0) activeArtifactIdx = matchIdx;
+    const lang = (openBtn.dataset.openArtifact || '').toLowerCase();
+    artifactViewMode = ['html', 'htm', 'svg'].includes(lang) ? 'preview' : 'code';
+    if ($('artifact-pane')) $('artifact-pane').hidden = false;
+    renderArtifactPane();
+  });
+  function syncThinkingWebPills() {
+    const tCur = THINKING_OPTS.find((o) => o.id === thinkingPref) || THINKING_OPTS[0];
+    const wCur = WEB_OPTS.find((o) => o.id === webPref) || WEB_OPTS[0];
+    if ($('thinking-label')) $('thinking-label').textContent = tCur.short;
+    if ($('btn-thinking')) $('btn-thinking').classList.toggle('is-active', thinkingPref !== 'none');
+    if ($('web-label')) $('web-label').textContent = wCur.short;
+    if ($('btn-web')) $('btn-web').classList.toggle('is-active', webPref !== 'off');
+  }
+  function openMenuPopover(popId, listId, btnId, opts, current, onPick) {
+    const pop = $(popId), list = $(listId), btn = $(btnId);
+    if (!pop || !list || !btn) return;
+    const wasOpen = !pop.hidden;
+    closeComposerPopovers();
+    if (wasOpen) return;
+    list.innerHTML = opts
+      .map((o) => `<button class="claude-pop-item${o.id === current ? ' active' : ''}" type="button" role="option" aria-selected="${o.id === current}" data-opt="${esc(o.id)}"><div><div class="claude-pop-title">${esc(o.label)}</div><div class="claude-pop-sub">${esc(o.sub)}</div></div><span class="claude-pop-check">${o.id === current ? '✓' : ''}</span></button>`)
+      .join('');
+    list.querySelectorAll('[data-opt]').forEach((el) => {
+      el.addEventListener('click', () => {
+        onPick(el.dataset.opt);
+        closeComposerPopovers();
+      });
+    });
+    pop.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+    positionPopover(pop, btn);
+  }
+  $('btn-thinking')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openMenuPopover('thinking-popover', 'thinking-popover-list', 'btn-thinking', THINKING_OPTS, thinkingPref, (val) => {
+      thinkingPref = val;
+      localStorage.setItem('virelia_thinking', val);
+      syncThinkingWebPills();
+    });
+  });
+  $('btn-web')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openMenuPopover('web-popover', 'web-popover-list', 'btn-web', WEB_OPTS, webPref, (val) => {
+      webPref = val;
+      localStorage.setItem('virelia_web_search', val);
+      syncThinkingWebPills();
+    });
+  });
+  document.addEventListener('click', (e) => {
+    const inside = ['model-popover', 'thinking-popover', 'web-popover', 'btn-mode', 'btn-thinking', 'btn-web'].some((id) => $(id)?.contains(e.target));
+    if (!inside) closeComposerPopovers();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeComposerPopovers();
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
+      e.preventDefault();
+      createNewSession('chat');
+    }
+  });
+  syncThinkingWebPills();
   $('prompt-input').addEventListener('input', autoResizeTextarea);
   $('prompt-input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && window.innerWidth > 840) {
@@ -3281,6 +3705,35 @@ if (tg) {
   tg.ready();
   tg.expand();
 }
+
+// Native frameless Desktop App bridge (GTK3 + WebKit2)
+(function initDesktopWindowBridge() {
+  const handler = window.webkit?.messageHandlers?.vireliaWin;
+  if (!handler) return;
+  document.documentElement.classList.add('is-desktop-app');
+  const post = (msg) => {
+    try { handler.postMessage(msg); } catch { /* ignore */ }
+  };
+  $('btn-win-min')?.addEventListener('click', (e) => { e.stopPropagation(); post({ action: 'minimize' }); });
+  $('btn-win-max')?.addEventListener('click', (e) => { e.stopPropagation(); post({ action: 'maximize' }); });
+  $('btn-win-close')?.addEventListener('click', (e) => { e.stopPropagation(); post({ action: 'close' }); });
+
+  let lastDrag = false;
+  const setDrag = (val) => {
+    if (val === lastDrag) return;
+    lastDrag = val;
+    post({ action: 'drag_zone', value: val });
+  };
+  document.addEventListener('pointermove', (e) => {
+    const el = e.target instanceof Element ? e.target : null;
+    if (!el) return setDrag(false);
+    const inHeader = Boolean(el.closest('.topbar, .sidebar-head'));
+    const onControl = Boolean(el.closest('button, input, a, select, textarea, [role="button"], .topbar-capsule, .win-controls, .dir-chip'));
+    setDrag(inHeader && !onControl);
+  }, { passive: true });
+  document.addEventListener('pointerleave', () => setDrag(false));
+})();
+
 const savedTheme = localStorage.getItem('agent_hub_theme') || 'dark';
 applyTheme(savedTheme);
 bindEvents();

@@ -13,7 +13,7 @@ import {
 import { createServer } from 'node:http';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { parseEnv, promisify } from 'node:util';
 import {
   bootstrapServer,
   checkCliAuthStatus,
@@ -249,6 +249,33 @@ export function startWebAppServer(deps) {
     secret: process.env.HUB_VAULT_SECRET || signingSecret,
   });
 
+  const personal = user => process.env.VIRELIA_VIOLET === '1' && user?.id === 'local-admin' && user.role === 'admin';
+  function bridgeKey(c) {
+    if (c.id !== 'antigravity-local' || c.provider !== 'antigravity' || c.kind !== 'openai_compat' ||
+        c.baseUrl !== 'http://127.0.0.1:11435/v1') return '';
+    try {
+      return parseEnv(readFileSync(join(process.env.HOME,'.config/virelia/agy-bridge.env'),'utf8')).AGY_BRIDGE_TOKEN || '';
+    } catch { return ''; }
+  }
+  function runtimeProfile(user) {
+    const profile = vault.getUserProfile(user.id);
+    if (personal(user)) {
+      profile.connections = profile.connections.map(c => ({...c, apiKey:c.apiKey || bridgeKey(c)}));
+    }
+    return profile;
+  }
+  const owner = vault.getUser(effectiveAdminId);
+  if (personal(owner)) {
+    const p = vault.getUserProfile(owner.id);
+    if (!p.orchestrator.desktopAccountsImported) {
+      for (const c of p.connections) {
+        if (c.kind === 'cli' ? checkCliAuthStatus(c.cliAgent,owner.cliHome).connected : bridgeKey(c)) c.enabled = true;
+      }
+      p.orchestrator.desktopAccountsImported = true;
+      vault.saveUserProfile(owner.id,p);
+    }
+  }
+
   // Migrate legacy single-user sessions.json into admin's per-user folder once
   const legacySessionsFile = join(hubDir, 'sessions.json');
   const adminSessionsFile = vault.userSessionsFile(effectiveAdminId);
@@ -266,7 +293,16 @@ export function startWebAppServer(deps) {
   function getUserStore(uid) {
     const key = String(uid);
     if (!userStores.has(key)) {
-      userStores.set(key, loadSessionsStore(vault.userSessionsFile(key)));
+      const store = loadSessionsStore(vault.userSessionsFile(key));
+      for (const session of store.sessions) {
+        for (const msg of session.messages || []) {
+          if (msg.role === 'assistant' && msg.status === 'running') {
+            msg.status = 'error';
+            msg.text = (msg.text || '') + '\n\nThe service restarted before the reply finished.';
+          }
+        }
+      }
+      userStores.set(key,store);
     }
     return userStores.get(key);
   }
@@ -381,7 +417,7 @@ export function startWebAppServer(deps) {
       messages: [],
     };
     store.sessions.unshift(session);
-    store.sessions = store.sessions.slice(0, 80);
+
     persistUserStore(user.id);
     broadcast(user.id, 'session_updated', summarizeSession(user.id, session));
     return session;
@@ -415,13 +451,14 @@ export function startWebAppServer(deps) {
   }
 
   function enrichedConnections(user) {
-    const profile = vault.getUserProfile(user.id);
+    const profile = runtimeProfile(user);
     return profile.connections.map((c) => {
       const safe = vault.sanitizeConnectionForClient(c);
+      if (personal(user) && bridgeKey(c)) safe.apiKeyMasked = '';
       if (c.kind === 'cli') {
         const auth = checkCliAuthStatus(c.cliAgent, user.cliHome);
         const login = getCliDeviceLoginState(user.id, c.cliAgent, user.cliHome);
-        return { ...safe, connected: auth.connected, statusDetail: auth.detail, login };
+        return { ...safe, sharedLogin:personal(user), connected: auth.connected, statusDetail: auth.detail, login };
       }
       const noKeyNeeded = c.category === 'local' || LOCAL_PROVIDERS.has(c.provider) || c.provider === 'custom';
       return {
@@ -490,8 +527,43 @@ export function startWebAppServer(deps) {
     return { ok: true, approved, cmdOk, output };
   }
 
-  async function runSessionTurn(user, session, promptText, { isShell = false, attachments = [], forceTier = null } = {}) {
-    const profile = vault.getUserProfile(user.id);
+  function shouldSearchLocalWeb(prompt, mode) {
+    if (mode === 'on') return true;
+    if (mode === 'off') return false;
+    const q = String(prompt || '').trim();
+    const low = q.toLowerCase();
+    if (q.length < 6) return false;
+    if (/\b(search|google|look up|lookup|find online|web search|browse|latest news|current price|weather|stock price)\b/i.test(low)) return true;
+    if (/^(hi|hello|hey|yo|sup|thanks|thank you|ok|okay|yes|no|good (morning|afternoon|evening))\b[!?. ]*$/i.test(low)) return false;
+    if (/\b(today|tonight|yesterday|this week|this month|this year|current|currently|right now|nowadays|situation|state of|latest|newest|recent|recently|news|price|cost|weather|score|released|release date|version|changelog|benchmark|ceo|president|who won|who is|what happened|update|trend|2025|2026|2027|bitcoin|btc|eth|crypto|market)\b/i.test(low)) return true;
+    return false;
+  }
+
+  async function runLocalWebSearch(query, signal) {
+    const sRes = await fetch('http://127.0.0.1:8080/api/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: String(query || '').slice(0, 240), max_results: 5, fetch_pages: 3 }),
+      signal,
+    });
+    if (!sRes.ok) return null;
+    const sData = await sRes.json();
+    const hits = Array.isArray(sData.results) ? sData.results : [];
+    if (!hits.length) return null;
+    const items = hits.map((h) => ({ index: h.index, title: h.title, url: h.url, domain: h.domain }));
+    const ctxBlocks = hits.map((h) => {
+      const body = h.excerpt ? `${h.snippet}\nExcerpt: ${h.excerpt}` : h.snippet;
+      return `[${h.index}] ${h.title} (${h.url})\n${body}`;
+    }).join('\n\n');
+    return {
+      date: sData.date || new Date().toISOString().slice(0, 10),
+      items,
+      ctxBlocks,
+    };
+  }
+
+  async function runSessionTurn(user, session, promptText, { isShell = false, attachments = [], forceTier = null, thinking = 'auto', webSearch = 'auto' } = {}) {
+    const profile = runtimeProfile(user);
     const targetServer = resolveServerForUser(user, session.serverId || 'local');
     const isRemoteServer = targetServer && targetServer.type === 'ssh';
     if (isShell && !isRemoteServer && !user.allowShell && user.role !== 'admin') {
@@ -520,7 +592,7 @@ export function startWebAppServer(deps) {
       createdAt: nowIso,
     };
     session.messages.push(userMsg);
-    if (session.title === 'New session' && promptText.trim()) {
+    if (['New session','New chat'].includes(session.title) && promptText.trim()) {
       session.title = autoTitle(promptText);
     }
     session.updatedAt = nowIso;
@@ -594,15 +666,22 @@ export function startWebAppServer(deps) {
     broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
     broadcast(user.id, 'job_started', { jobId, sessionId: session.id, agent: assistantMsg.agent, cwd: session.cwd });
 
-    const historyForApi = session.messages.slice(0, -2).map((m) => ({ role: m.role, text: m.text }));
+    const historyForApi = session.messages.slice(0, -2)
+      .filter((m,i,all) => (modeConn?.provider !== 'violet' && session.mode !== 'auto') ||
+        (m.role === 'assistant' ? m.status === 'done' : all[i+1]?.status === 'done'))
+      .map((m) => ({ role: m.role, text: m.text }));
 
     (async () => {
       const startedAt = Date.now();
-      let lastPush = 0;
+      let lastPush = 0, lastSave = startedAt;
       const pushDelta = (force = false) => {
         const now = Date.now();
         if (!force && now - lastPush < 140) return;
         lastPush = now;
+        if (now - lastSave > 15000) {
+          lastSave = now;
+          persistUserStore(user.id);
+        }
         assistantMsg.elapsedSec = ((now - startedAt) / 1000).toFixed(1);
         broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
       };
@@ -641,18 +720,39 @@ export function startWebAppServer(deps) {
         }
 
         const attachNote = attachments.length
-          ? `\n\nAttached files saved on VPS:\n${attachments.map((a) => `- ${a.path} (${a.name})`).join('\n')}`
+          ? `\n\nAttached files saved on the host:\n${attachments.map((a) => `- ${a.path} (${a.name})`).join('\n')}`
           : '';
         const fullPrompt = `${promptText}${attachNote}`;
 
-        if (session.mode === 'auto') {
+        if (session.mode === 'auto' || (personal(user) && session.mode === 'team')) {
+          const orchCfg = { ...(profile.orchestrator || {}) };
+          const orchBlocks = [];
+          if (shouldSearchLocalWeb(promptText, webSearch)) {
+            assistantMsg.blocks = [{ type: 'sources', status: 'running', items: [] }];
+            pushDelta(true);
+            try {
+              const found = await runLocalWebSearch(promptText, abortCtrl.signal);
+              if (found) {
+                orchBlocks.push({ type: 'sources', status: 'done', items: found.items });
+                assistantMsg.blocks = orchBlocks.map((b) => ({ ...b }));
+                pushDelta(true);
+                orchCfg.systemPrompt = [
+                  orchCfg.systemPrompt || '',
+                  `Today's date is ${found.date}. Live web search results are attached below; use them directly, cite inline as [1], [2], and never claim you lack web access.\n\nWeb Search Results:\n${found.ctxBlocks}`,
+                ].filter(Boolean).join('\n\n');
+              }
+            } catch {
+              // Proceed without web context if search fails
+            }
+          }
           const { plan, results, final, sessions, lastWorkerId } = await orchestrateDynamic(fullPrompt, session.cwd, {
             connections: profile.connections,
-            orchestrator: profile.orchestrator,
+            orchestrator: orchCfg,
             history: historyForApi,
             sessions: session.agentSessions || {},
             lastWorkerId: session.lastWorkerId || null,
             forceTier,
+            thinking,
             server: targetServer,
             readOnly: session.readOnly,
             cliHome: user.cliHome,
@@ -665,7 +765,7 @@ export function startWebAppServer(deps) {
               assistantMsg.agent = stepLabel;
               if (snap) {
                 assistantMsg.model = snap.model || stepLabel;
-                assistantMsg.blocks = snap.blocks || [];
+                assistantMsg.blocks = [...orchBlocks, ...(snap.blocks || [])];
                 assistantMsg.text = snap.text || assistantMsg.text;
                 if (snap.tokens) assistantMsg.tokens = snap.tokens;
                 if (snap.sessionId) assistantMsg.sessionId = snap.sessionId;
@@ -680,12 +780,15 @@ export function startWebAppServer(deps) {
           assistantMsg.tier = results[results.length - 1]?.tier || plan.tier || 'balanced';
           assistantMsg.agent = results.map((r) => r.label || r.agent).join(' + ') || 'Orchestrator';
           assistantMsg.model = results[results.length - 1]?.model || assistantMsg.agent;
-          assistantMsg.text = final;
-          assistantMsg.blocks = results.flatMap((r) =>
-            results.length > 1
-              ? [{ type: 'step', agent: r.label || r.agent, model: r.model, ok: r.ok, elapsedSec: r.elapsedSec }, ...(r.blocks || [])]
-              : r.blocks || [],
-          );
+          assistantMsg.text = abortCtrl.signal.aborted ? (final || assistantMsg.text || '') : final;
+          assistantMsg.blocks = [
+            ...orchBlocks,
+            ...results.flatMap((r) =>
+              results.length > 1
+                ? [{ type: 'step', agent: r.label || r.agent, model: r.model, ok: r.ok, elapsedSec: r.elapsedSec }, ...(r.blocks || [])]
+                : r.blocks || [],
+            ),
+          ];
           assistantMsg.tokens = results.reduce(
             (acc, r) => ({
               input: acc.input + Number(r.tokens?.input || 0),
@@ -753,32 +856,189 @@ export function startWebAppServer(deps) {
           assistantMsg.media = mediaPaths.map(makeMediaEntry);
           recordJob({ id: jobId, uid: user.id, agent: 'team', ok: results.every((r) => r.ok), elapsedSec: ((Date.now() - startedAt) / 1000).toFixed(1), cwd: session.cwd, at: new Date().toISOString(), logFile });
         } else {
+          if (modeConn && !modeConn.enabled) throw Error("Enable this connection or choose another model.");
           if (!modeConn) throw new Error(`Connection "${session.mode}" not found. Open Connections to configure.`);
           const sessKey = modeConn.kind === 'cli' ? modeConn.cliAgent : modeConn.id;
           const budgetProfile = forceTier === 'fast' ? 'always_fast' : forceTier === 'deep' ? 'deep' : profile.orchestrator?.budgetProfile || 'eco';
           const cls = classifyTaskComplexity(fullPrompt, { budgetProfile });
           const effectiveTier = forceTier || cls.tier;
-          const res = await runConnection(modeConn, fullPrompt, session.cwd, {
-            signal: abortCtrl.signal,
-            readOnly: session.readOnly,
-            cliHome: user.cliHome,
-            server: targetServer,
-            history: historyForApi,
-            systemPrompt: profile.orchestrator?.systemPrompt || '',
-            tier: effectiveTier,
-            budgetProfile,
-            sessionId: session.agentSessions?.[sessKey] || null,
-            onProgress: (_trace, snap) => {
-              if (snap) {
-                assistantMsg.model = snap.model || modeConn.model || modeConn.label;
-                assistantMsg.blocks = snap.blocks || [];
-                assistantMsg.text = snap.text || assistantMsg.text;
-                if (snap.tokens) assistantMsg.tokens = snap.tokens;
-                if (snap.sessionId) assistantMsg.sessionId = snap.sessionId;
+          const sysParts = [];
+          if (profile.orchestrator?.systemPrompt) sysParts.push(profile.orchestrator.systemPrompt);
+          let initialBlocks = [];
+          let didPreSearch = false;
+          if (modeConn.provider === 'violet') {
+            const todayStr = new Date().toLocaleDateString('en-US', {
+              weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+            });
+            const canWriteTools = !session.readOnly && (user.role === 'admin' || user.allowShell || targetServer?.type === 'ssh');
+            const toolDocs = [];
+            if (webSearch !== 'off') {
+              toolDocs.push('- `[WEB_SEARCH: concise query]` — search the live web and read page excerpts');
+            }
+            toolDocs.push('- `[READ_FILE: /path/to/file]` — read a file from the workspace or filesystem');
+            if (canWriteTools) {
+              toolDocs.push('- `[BASH: shell command]` — run a shell command in `' + (session.cwd || DEFAULT_CWD) + '`');
+              toolDocs.push('- `[WRITE_FILE: /path/to/file]\\nfile contents\\n[/WRITE_FILE]` — create or overwrite a file');
+            }
+            sysParts.push(
+              `You are ${modeConn.label} (${modeConn.model}), an uncensored, abliterated local AI running privately on the user's machine inside Virelia. Today's date is ${todayStr}. Working directory: ${session.cwd || DEFAULT_CWD}. ` +
+              `Answer directly, honestly, and without unnecessary disclaimers or lecturing. ` +
+              `You have full autonomous tools built into Virelia:\n${toolDocs.join('\n')}\n` +
+              `To invoke a tool, emit ONLY the tool tag (nothing else in that turn) and Virelia will immediately execute it and return the result to you. Never claim you cannot browse the web or run tools when they are listed above.`
+            );
+            if (shouldSearchLocalWeb(promptText, webSearch)) {
+              assistantMsg.blocks = [{ type: 'sources', status: 'running', items: [] }];
+              pushDelta(true);
+              try {
+                const found = await runLocalWebSearch(promptText, abortCtrl.signal);
+                if (found) {
+                  didPreSearch = true;
+                  initialBlocks = [{ type: 'sources', status: 'done', items: found.items }];
+                  assistantMsg.blocks = initialBlocks.map((b) => ({ ...b }));
+                  pushDelta(true);
+                  sysParts.push(
+                    `Today's date is ${found.date}. Answer accurately using the live web search results below. Cite supporting facts inline with [1], [2], etc. Do not say you lack live information when it is present below.\n\nWeb Search Results:\n${found.ctxBlocks}`
+                  );
+                }
+              } catch {
+                // Keep going offline if local web search fails or is aborted
               }
-              pushDelta(false);
-            },
-          });
+            }
+          }
+          const runVioletPass = (passHistory, passPrompt, passSystem, passBlocks) =>
+            runConnection(modeConn, passPrompt, session.cwd, {
+              signal: abortCtrl.signal,
+              readOnly: session.readOnly,
+              cliHome: user.cliHome,
+              server: targetServer,
+              history: passHistory,
+              systemPrompt: passSystem,
+              thinking,
+              initialBlocks: passBlocks,
+              tier: effectiveTier,
+              budgetProfile,
+              sessionId: session.agentSessions?.[sessKey] || null,
+              onProgress: (_trace, snap) => {
+                if (snap) {
+                  assistantMsg.model = snap.model || modeConn.model || modeConn.label;
+                  assistantMsg.blocks = snap.blocks || [];
+                  assistantMsg.text = snap.text || assistantMsg.text;
+                  if (snap.tokens) assistantMsg.tokens = snap.tokens;
+                  if (snap.sessionId) assistantMsg.sessionId = snap.sessionId;
+                }
+                pushDelta(false);
+              },
+            });
+
+          let loopHistory = historyForApi;
+          let loopPrompt = fullPrompt;
+          let loopSys = sysParts.join('\n\n');
+          let accBlocks = [...initialBlocks];
+          let res = await runVioletPass(loopHistory, loopPrompt, loopSys, accBlocks);
+
+          // Autonomous multi-step local agent loop (Web Search, Read, Write, Bash)
+          const canWriteTools = !session.readOnly && (user.role === 'admin' || user.allowShell || targetServer?.type === 'ssh');
+          for (let step = 0; step < 6 && modeConn.provider === 'violet' && !abortCtrl.signal.aborted; step++) {
+            const rawOut = String(res.output || '').trim();
+            const mWeb = webSearch !== 'off' ? rawOut.match(/\[WEB_SEARCH:\s*([^\]]+)\]/i) : null;
+            const mRead = rawOut.match(/\[READ_FILE:\s*([^\]]+)\]/i);
+            const mWrite = canWriteTools ? rawOut.match(/\[WRITE_FILE:\s*([^\]]+)\]\s*\n([\s\S]*?)\[\/WRITE_FILE\]/i) : null;
+            const mBash = canWriteTools
+              ? (rawOut.match(/\[BASH\]\s*\r?\n([\s\S]*?)\[\/BASH\]/i) || rawOut.match(/\[BASH:\s*([^\r\n]+)\]/i))
+              : null;
+            if (!mWeb && !mRead && !mWrite && !mBash) break;
+
+            let toolFeedback = '';
+            if (mWeb) {
+              const q = mWeb[1].trim();
+              const block = { type: 'sources', status: 'running', items: [] };
+              accBlocks = [...accBlocks, block];
+              assistantMsg.text = '';
+              assistantMsg.blocks = accBlocks.map((b) => ({ ...b }));
+              pushDelta(true);
+              try {
+                const found = await runLocalWebSearch(q, abortCtrl.signal);
+                if (found) {
+                  block.status = 'done';
+                  block.items = found.items;
+                  toolFeedback = `Web Search Results for "${q}" (${found.date}):\n${found.ctxBlocks}\n\nNow answer the user directly and cite sources as [1], [2], etc.`;
+                } else {
+                  block.status = 'done';
+                  toolFeedback = `Web Search for "${q}" returned no results. Answer using your best knowledge.`;
+                }
+              } catch (e) {
+                block.status = 'done';
+                toolFeedback = `Web Search failed: ${e.message}`;
+              }
+            } else if (mRead) {
+              const p = resolve(session.cwd || DEFAULT_CWD, mRead[1].trim());
+              const block = { type: 'tool', id: `rd-${step}`, name: 'read_file', input: { path: p }, output: '', isError: false, status: 'running' };
+              accBlocks = [...accBlocks, block];
+              assistantMsg.text = '';
+              assistantMsg.blocks = accBlocks.map((b) => ({ ...b }));
+              pushDelta(true);
+              try {
+                const content = readFileSync(p, 'utf8').slice(0, 16_000);
+                block.output = content;
+                block.status = 'done';
+                toolFeedback = `Contents of ${p}:\n\`\`\`\n${content}\n\`\`\``;
+              } catch (e) {
+                block.output = e.message;
+                block.isError = true;
+                block.status = 'error';
+                toolFeedback = `Failed to read ${p}: ${e.message}`;
+              }
+            } else if (mWrite) {
+              const p = resolve(session.cwd || DEFAULT_CWD, mWrite[1].trim());
+              const content = mWrite[2];
+              const block = { type: 'tool', id: `wr-${step}`, name: 'write_file', input: { path: p }, output: '', isError: false, status: 'running' };
+              accBlocks = [...accBlocks, block];
+              assistantMsg.text = '';
+              assistantMsg.blocks = accBlocks.map((b) => ({ ...b }));
+              pushDelta(true);
+              try {
+                mkdirSync(dirname(p), { recursive: true });
+                writeFileSync(p, content, 'utf8');
+                block.output = `Wrote ${content.length} bytes to ${p}`;
+                block.status = 'done';
+                toolFeedback = `Successfully wrote ${content.length} bytes to ${p}. Continue or summarize what you did.`;
+              } catch (e) {
+                block.output = e.message;
+                block.isError = true;
+                block.status = 'error';
+                toolFeedback = `Failed to write ${p}: ${e.message}`;
+              }
+            } else if (mBash) {
+              const cmd = mBash[1].trim();
+              const block = { type: 'tool', id: `sh-${step}`, name: 'bash', input: { command: cmd }, output: '', isError: false, status: 'running' };
+              accBlocks = [...accBlocks, block];
+              assistantMsg.text = '';
+              assistantMsg.blocks = accBlocks.map((b) => ({ ...b }));
+              pushDelta(true);
+              try {
+                const { stdout, stderr } = await execOnServer(targetServer, cmd, session.cwd || DEFAULT_CWD, {
+                  timeoutMs: 60_000,
+                  signal: abortCtrl.signal,
+                });
+                const combined = [stdout, stderr].filter(Boolean).join('\n').trim() || '(no output)';
+                block.output = combined.slice(0, 16_000);
+                block.status = 'done';
+                toolFeedback = `Command \`${cmd}\` output:\n\`\`\`\n${combined.slice(0, 12_000)}\n\`\`\``;
+              } catch (e) {
+                const combined = [e.stdout, e.stderr, e.message].filter(Boolean).join('\n').trim();
+                block.output = combined.slice(0, 16_000);
+                block.isError = true;
+                block.status = 'error';
+                toolFeedback = `Command \`${cmd}\` failed:\n\`\`\`\n${combined.slice(0, 8_000)}\n\`\`\``;
+              }
+            }
+            if (abortCtrl.signal.aborted) break;
+            assistantMsg.blocks = accBlocks.map((b) => ({ ...b }));
+            pushDelta(true);
+            loopHistory = [...loopHistory, { role: 'user', text: loopPrompt }, { role: 'assistant', text: rawOut }];
+            loopPrompt = toolFeedback;
+            res = await runVioletPass(loopHistory, loopPrompt, loopSys, accBlocks);
+          }
           if (res.sessionId) {
             session.agentSessions = { ...(session.agentSessions || {}), [sessKey]: res.sessionId };
           }
@@ -786,8 +1046,18 @@ export function startWebAppServer(deps) {
           assistantMsg.agent = modeConn.label;
           assistantMsg.tier = res.tier || effectiveTier;
           assistantMsg.model = res.model || modeConn.model || modeConn.label;
-          assistantMsg.text = res.output;
-          assistantMsg.blocks = res.blocks || [];
+          if (abortCtrl.signal.aborted) {
+            const preservedText = (res.output && res.output !== 'Stopped before output.' ? res.output : '') || assistantMsg.text || '';
+            const preservedBlocks = res.blocks?.length ? res.blocks : assistantMsg.blocks;
+            const hasThink = (preservedBlocks || []).some((b) => b.type === 'thinking' && String(b.text || '').trim());
+            assistantMsg.text = preservedText || (hasThink ? '' : 'Stopped before output.');
+            assistantMsg.blocks = (preservedBlocks || []).map((b) =>
+              b.status === 'running' ? { ...b, status: 'done' } : b
+            );
+          } else {
+            assistantMsg.text = res.output;
+            assistantMsg.blocks = res.blocks || [];
+          }
           assistantMsg.tokens = res.tokens || { input: 0, output: 0, cached: 0 };
           assistantMsg.sessionId = res.sessionId || null;
           assistantMsg.status = abortCtrl.signal.aborted ? 'cancelled' : res.ok ? 'done' : 'error';
@@ -802,8 +1072,18 @@ export function startWebAppServer(deps) {
           recordJob({ id: jobId, uid: user.id, agent: modeConn.label, ok: res.ok, elapsedSec: res.elapsedSec, cwd: session.cwd, at: new Date().toISOString(), logFile });
         }
       } catch (err) {
-        assistantMsg.status = 'error';
-        assistantMsg.text = `Execution error: ${err.message}`;
+        if (abortCtrl.signal.aborted) {
+          assistantMsg.status = 'cancelled';
+          assistantMsg.blocks = (assistantMsg.blocks || []).map((b) =>
+            b.status === 'running' ? { ...b, status: 'done' } : b
+          );
+          if (!String(assistantMsg.text || '').trim() && !(assistantMsg.blocks || []).some((b) => b.type === 'thinking' && String(b.text || '').trim())) {
+            assistantMsg.text = 'Stopped before output.';
+          }
+        } else {
+          assistantMsg.status = 'error';
+          assistantMsg.text = assistantMsg.text ? `${assistantMsg.text}\n\n[Error: ${err.message}]` : `Execution error: ${err.message}`;
+        }
       } finally {
         const elapsedMs = Date.now() - startedAt;
         assistantMsg.elapsedSec = (elapsedMs / 1000).toFixed(1);
@@ -855,6 +1135,10 @@ export function startWebAppServer(deps) {
             'Cache-Control': rel === 'index.html' ? 'no-cache' : 'public, max-age=300',
           });
           if (req.method === 'HEAD') return res.end();
+          if (rel === 'index.html' && process.env.VIRELIA_VIOLET === '1') {
+            return res.end(readFileSync(full, 'utf8').split('\n').filter(line =>
+              !line.includes('https://fonts.') && !line.includes('https://telegram.org/js/')).join('\n'));
+          }
           createReadStream(full).pipe(res);
           return;
         }
@@ -1147,7 +1431,7 @@ export function startWebAppServer(deps) {
       const connActionMatch = pathname.match(/^\/api\/connections\/([a-zA-Z0-9_-]+)\/(test|login|logout)$/);
       if (connActionMatch) {
         const [, connId, action] = connActionMatch;
-        const profile = vault.getUserProfile(user.id);
+        const profile = runtimeProfile(user);
         const conn = profile.connections.find((c) => c.id === connId);
         if (!conn) return sendJson(res, 404, { error: 'Connection not found' });
 
@@ -1155,6 +1439,7 @@ export function startWebAppServer(deps) {
           const result = await testConnection(conn, user.cliHome);
           return sendJson(res, 200, result);
         }
+        if (personal(user)) return sendJson(res, 403, {error:'Manage account sign-in through the installed CLI.'});
         if (action === 'login') {
           if (conn.kind !== 'cli') return sendJson(res, 400, { error: 'Only CLI subscriptions use device login' });
           if (req.method === 'POST') {
@@ -1229,6 +1514,28 @@ export function startWebAppServer(deps) {
           const token = issueAppToken(sandboxUser.id, signingSecret, 3600);
           return sendJson(res, 200, { ok: true, token, user: vault.getUser(sandboxUser.id) });
         }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/import-chat' && personal(user)) {
+        const body = await readJsonBody(req);
+        if (!body.id || !Array.isArray(body.turns)) return sendJson(res,400,{error:'Invalid saved chat'});
+        const store = getUserStore(user.id);
+        const key = String(body.id).slice(0,128);
+        const turns = body.turns.filter(t => typeof t?.prompt === 'string' && t.prompt);
+        if (!turns.length || store.sessions.some(s=>s.importKey === key))
+          return sendJson(res,200,{imported:false});
+        const messages = [];
+        for (const t of turns) {
+          const createdAt = new Date(Number.isSafeInteger(t.startedAt) && t.startedAt > 0 && t.startedAt < Date.now() ? t.startedAt : Date.now()).toISOString();
+          messages.push({id:randomBytes(8).toString('hex'),role:'user',text:t.prompt,createdAt,status:'done'});
+          messages.push({id:randomBytes(8).toString('hex'),role:'assistant',agent:'Virelia',createdAt,
+            text:String(t.answer || 'No saved reply'),status:t.answer && t.state === 'complete' ? 'done' : 'error'});
+        }
+        const session = createSessionForUser(user,{kind:'chat',title:String(body.title || 'Imported chat').slice(0,80)});
+        Object.assign(session,{importKey:key,messages,createdAt:messages[0].createdAt,updatedAt:messages.at(-1).createdAt});
+        persistUserStore(user.id);
+        broadcast(user.id,'session_updated',summarizeSession(user.id,session));
+        return sendJson(res,200,{imported:true});
       }
 
       // Sessions & Chats CRUD (per-user isolated)
@@ -1314,11 +1621,15 @@ export function startWebAppServer(deps) {
         const text = String(body.text || '').trim();
         if (!text && !(body.attachments || []).length) return sendJson(res, 400, { error: 'Empty message' });
         const forceTier = ['fast', 'balanced', 'deep'].includes(body.forceTier) ? body.forceTier : null;
+        const thinking = ['auto', 'none', 'low', 'medium', 'high'].includes(body.thinking) ? body.thinking : 'auto';
+        const webSearch = ['auto', 'on', 'off'].includes(body.webSearch) ? body.webSearch : 'auto';
         try {
           const { userMsg, assistantMsg } = await runSessionTurn(user, s, text || 'Analyze the attached file(s).', {
             isShell: Boolean(body.isShell),
             attachments: Array.isArray(body.attachments) ? body.attachments : [],
             forceTier,
+            thinking,
+            webSearch,
           });
           return sendJson(res, 202, { ok: true, userMsg, assistantMsg });
         } catch (err) {

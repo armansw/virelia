@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>Virelia</title>
+<p>Open Virelia from the applications menu to start the service.</p>
+<script>
+const originApp = 'http://127.0.0.1:8788';
+if (window === top) {
+  location.replace(originApp + '/');
+} else if (location.search === '?import') {
+  window.addEventListener('message', async e => {
+    if (e.source !== parent || e.origin !== originApp || e.data !== 'import-chats') return;
+    try {
+      const key = 'lamq-threads-v1';
+      const saved = localStorage.getItem(key);
+      const threads = saved === 'indexedDB' ? await new Promise((resolve,reject) => {
+        const db = indexedDB.open('violet-history',1);
+        db.onerror = reject;
+        db.onsuccess = () => {
+          try {
+            const q = db.result.transaction('history').objectStore('history').get(key);
+            q.onsuccess = () => resolve(q.result);
+            q.onerror = reject;
+          } catch (error) { reject(error); }
+        };
+      }) : JSON.parse(saved || '[]');
+      parent.postMessage({chats:threads.map(t=>({id:t.id,title:t.title,turns:t.turns.map(
+        ({prompt,answer,state,startedAt})=>({prompt,answer,state,startedAt}))}))},originApp);
+    } catch { parent.postMessage({error:true},originApp); }
+  });
+}
+</script>

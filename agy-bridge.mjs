@@ -1,10 +1,13 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 const PORT = Number(process.env.AGY_BRIDGE_PORT || 11435);
 const HOST = process.env.AGY_BRIDGE_HOST || '127.0.0.1';
 const TOKEN = process.env.AGY_BRIDGE_TOKEN || '';
-const AGY_BIN = process.env.AGY_BIN || '/home/dell/.local/bin/agy';
+const LOCAL_BIN = join(homedir(), '.local', 'bin');
+const AGY_BIN = process.env.AGY_BIN || join(LOCAL_BIN, 'agy');
 const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || 'gemini-4-carbon-medium';
 const DEFAULT_CWD = process.env.AGY_BRIDGE_CWD || '/tmp';
 
@@ -104,7 +107,7 @@ const server = createServer(async (req, res) => {
 
       const child = spawn(AGY_BIN, args, {
         cwd: DEFAULT_CWD,
-        env: { ...process.env, PATH: `/home/dell/.local/bin:${process.env.PATH || ''}` },
+        env: { ...process.env, PATH: `${LOCAL_BIN}:${process.env.PATH || ''}` },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
