@@ -2371,35 +2371,36 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   max-width: 100%;
   gap: 5px;
 }
+#btn-shell-toggle { display: none !important; }
 @media (min-width: 841px) {
   .composer-foot {
     flex-wrap: nowrap;
-    gap: 8px;
+    gap: 12px;
   }
   .composer-foot-left {
     flex-wrap: nowrap;
     flex: 1 1 auto;
     min-width: 0;
-    gap: 5px;
+    gap: 8px;
   }
   .composer-foot-right {
     flex-wrap: nowrap;
     flex: 0 1 auto;
     min-width: 0;
-    gap: 6px;
+    gap: 8px;
   }
   .composer-foot-left .composer-pill,
   .composer-foot-left #btn-thinking,
   .composer-foot-left #btn-web,
   .composer-foot-left #btn-safety {
-    padding: 0 10px;
+    padding: 0 11px;
     font-size: 12.5px;
     white-space: nowrap;
     flex-shrink: 0;
   }
   .composer-foot-right #btn-mode {
     min-width: 0;
-    max-width: 245px;
+    max-width: 220px;
     flex: 0 1 auto;
     overflow: hidden;
   }

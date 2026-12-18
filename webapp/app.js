@@ -552,8 +552,8 @@ function renderUserFooter() {
   if (avatar) avatar.textContent = (u.firstName || 'U').slice(0, 1).toUpperCase();
   if ($('stab-admin')) $('stab-admin').hidden = u.role !== 'admin';
   $('btn-exit-sandbox').hidden = !appState.adminSavedToken;
-  const activeSrv = getServerById(appState.activeSession?.serverId);
-  $('btn-shell-toggle').hidden = u.role !== 'admin' && !u.allowShell && activeSrv?.type !== 'ssh';
+  // Bash quick-toggle button removed from composer bar to keep layout spacious (use !cmd or ask AI directly)
+  if ($('btn-shell-toggle')) $('btn-shell-toggle').hidden = true;
 
   const footerSrv = getServerById(currentServerId());
   const activeConns = appState.connections.filter((c) => isConnAvailableOnServer(c, footerSrv));
