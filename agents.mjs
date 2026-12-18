@@ -707,6 +707,36 @@ function envForCliHome(cliHome) {
   };
 }
 
+export function hasRepetitionLoop(text) {
+  const s = String(text || '');
+  if (s.length < 260) return false;
+  const tail = s.slice(-1400).replace(/\s+/g, ' ').trim();
+  if (tail.length < 220) return false;
+
+  // Catch repeated exact or alternating loops (e.g. A/B/C cycles sharing a core phrase).
+  const win = 32;
+  const counts = new Map();
+  for (let i = 0; i <= tail.length - win; i += 1) {
+    const chunk = tail.slice(i, i + win);
+    if (/^[\s\-=_#*`|.:,;(){}\[\]]+$/.test(chunk)) continue;
+    const n = (counts.get(chunk) || 0) + 1;
+    if (n >= 5) return true;
+    counts.set(chunk, n);
+  }
+
+  // Catch identical repeated lines/sentences in the tail.
+  const parts = s.slice(-1800).split(/[\n]+/).map((p) => p.trim()).filter((p) => p.length >= 22);
+  if (parts.length >= 5) {
+    const lineCounts = new Map();
+    for (const p of parts.slice(-20)) {
+      const n = (lineCounts.get(p) || 0) + 1;
+      if (n >= 5) return true;
+      lineCounts.set(p, n);
+    }
+  }
+  return false;
+}
+
 export function detectApprovalBlocked(text) {
   const s = String(text || '');
   if (!s) return false;
@@ -1374,7 +1404,9 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
-      while (true) {
+      let loopStopped = false;
+      let lastLoopCheckLen = 0;
+      while (!loopStopped) {
         const { done, value } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
@@ -1417,7 +1449,42 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
             fullText += delta.content;
             pushSnap();
           }
+          const curLen = fullText.length + (thinkingIdx >= 0 ? blocks[thinkingIdx].text.length : 0);
+          if (violet && curLen - lastLoopCheckLen >= 80) {
+            lastLoopCheckLen = curLen;
+            const thinkLoop = thinkingIdx >= 0 && hasRepetitionLoop(blocks[thinkingIdx].text);
+            const textLoop = hasRepetitionLoop(fullText);
+            if (thinkLoop || textLoop) {
+              loopStopped = true;
+              const note = '\n\n[Loop guard stopped this turn because the model began repeating itself. Start a fresh chat or rephrase for a clean answer.]';
+              fullText = (fullText.trimEnd() + note).trimStart();
+              if (textIdx >= 0) blocks[textIdx].text = fullText;
+              else textIdx = blocks.push({ type: 'text', text: fullText }) - 1;
+              if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
+                blocks[thinkingIdx].status = 'done';
+                blocks[thinkingIdx].durationMs = Date.now() - blocks[thinkingIdx].startedAt;
+              }
+              try { reader.cancel?.(); } catch {}
+              pushSnap();
+              break;
+            }
+          }
         }
+      }
+      if (loopStopped) {
+        return {
+          ok: false,
+          loopStopped: true,
+          agent: conn.label,
+          tier,
+          model,
+          output: fullText,
+          trace: fullText,
+          blocks,
+          tokens,
+          elapsedSec: ((Date.now() - startedAt) / 1000).toFixed(1),
+          sessionId: null,
+        };
       }
     }
 

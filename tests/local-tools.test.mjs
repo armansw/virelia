@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseLocalToolCall } from '../webapp-server.mjs';
-import { detectApprovalBlocked } from '../agents.mjs';
+import { detectApprovalBlocked, hasRepetitionLoop } from '../agents.mjs';
 
 test('parseLocalToolCall handles multiline [BASH: ...] with Python heredoc and inner brackets', () => {
   const raw = `[BASH: python3 - <<'EOF'
@@ -45,4 +45,34 @@ test('detectApprovalBlocked catches headless Codex/Claude approval rejections', 
   assert.equal(detectApprovalBlocked('The website deployment is still blocked. Automatic approval rejected the production upload and server configuration change.'), true);
   assert.equal(detectApprovalBlocked('This action requires explicit user approval before modifying /etc/caddy/Caddyfile.'), true);
   assert.equal(detectApprovalBlocked('Deployment completed cleanly and all checks passed.'), false);
+});
+
+test('hasRepetitionLoop catches DeepSeek alternating think loops without false positives on normal text', () => {
+  const thinkLoop = [
+    "Wait I emitted `[BASH: python3 - <<'EOF']? Let's scroll:",
+    "The transcript says I emitted `[BASH: python3 - <<'EOF']?",
+    "Actually I emitted `[BASH: python3 - <<'EOF']? Let's scroll:",
+    "Wait I emitted `[BASH: python3 - <<'EOF']? The transcript says:",
+    "The transcript says I emitted `[BASH: python3 - <<'EOF']?",
+    "Wait I emitted `[BASH: python3 - <<'EOF']? Let's scroll:",
+  ].join(' ');
+  assert.equal(hasRepetitionLoop(thinkLoop), true);
+
+  const lineLoop = Array(6).fill('Let me double-check the exact file path before editing.').join('\n');
+  assert.equal(hasRepetitionLoop(lineLoop), true);
+
+  const normalCode = `
+function fibonacci(n) {
+  if (n <= 1) return n;
+  let a = 0, b = 1;
+  for (let i = 2; i <= n; i++) {
+    const next = a + b;
+    a = b;
+    b = next;
+  }
+  return b;
+}
+console.log(fibonacci(10), fibonacci(15), fibonacci(20));
+`.repeat(1);
+  assert.equal(hasRepetitionLoop(normalCode), false);
 });
