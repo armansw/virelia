@@ -1217,11 +1217,11 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       const violetEffort = (() => {
         if (!violet) return undefined;
         const t = String(thinking || 'auto').toLowerCase();
-        if (t === 'auto' || t === '') return undefined;
         if (model.startsWith('deepseek')) {
-          const map = { none: 0, off: 0, low: 25, medium: 60, high: 100 };
-          return t in map ? map[t] : undefined;
+          const map = { auto: 35, '': 35, none: 0, off: 0, low: 20, medium: 60, high: 100 };
+          return t in map ? map[t] : 35;
         }
+        if (t === 'auto' || t === '') return undefined;
         return t === 'off' ? 'none' : ['none', 'low', 'medium', 'high'].includes(t) ? t : undefined;
       })();
       const res = await fetch(url, {
@@ -1234,6 +1234,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
           stream: true,
           ...(violet
             ? {
+                max_tokens: 16384,
                 violet_compact: true,
                 stream_options: { include_usage: true },
                 ...(violetEffort !== undefined ? { reasoning_effort: violetEffort } : {}),
