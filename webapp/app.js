@@ -565,15 +565,20 @@ function renderUserFooter() {
   renderSidebarServerSwitcher();
 }
 
+function currentServerId() {
+  const servers = (appState.servers || []).filter((s) => s.enabled !== false);
+  const saved = appState.preferredServerId || localStorage.getItem('virelia_active_server') || 'local';
+  if (!servers.length) return saved || 'local';
+  return servers.some((s) => s.id === saved) ? saved : servers[0].id;
+}
+
 function renderSidebarServerSwitcher() {
   const sel = $('sidebar-server-select');
   const dot = $('sidebar-server-dot');
   if (!sel) return;
   const servers = (appState.servers || []).filter((s) => s.enabled !== false);
-  const preferred = appState.preferredServerId || localStorage.getItem('virelia_active_server') || 'local';
-  const curId = appState.activeSession?.serverId || preferred || 'local';
-  const activeSrv = servers.find((s) => s.id === curId) || servers[0] || null;
-  const effectiveId = activeSrv?.id || 'local';
+  const effectiveId = currentServerId();
+  const activeSrv = servers.find((s) => s.id === effectiveId) || servers[0] || null;
 
   const sig = servers.map((s) => `${s.id}:${s.label}`).join('|');
   if (sel.dataset.sig !== sig) {
@@ -600,27 +605,22 @@ function renderSidebarServerSwitcher() {
         dot.classList.toggle('is-ssh', srv?.type === 'ssh' && srv?.lastProbe?.ok !== false);
         dot.classList.toggle('is-warn', srv?.type === 'ssh' && srv?.lastProbe?.ok === false);
       }
-      if (appState.activeSession && (appState.activeSession.serverId || 'local') !== nextId) {
-        try {
-          const updated = await api(`/api/sessions/${appState.activeSession.id}`, {
-            method: 'PATCH',
-            json: { serverId: nextId },
-          });
-          if (updated?.session) {
-            appState.activeSession = updated.session;
-          } else {
-            appState.activeSession.serverId = nextId;
-          }
-          await refreshSessions(false);
-          renderTopbar();
-          renderSidebar();
-          showToast(`Server switched → ${srv?.label || nextId}`);
-        } catch (err) {
-          showToast(`Could not switch server: ${err.message}`);
-        }
+      // Strict per-server isolation: never move/mix chats or code sessions between servers.
+      const kind = appState.sideFilter === 'session' ? 'session' : 'chat';
+      const scoped = (appState.sessions || []).filter((s) => (s.serverId || 'local') === nextId);
+      const nextThread =
+        scoped.find((s) => threadKind(s) === kind) ||
+        scoped[0] ||
+        null;
+      renderSidebar();
+      if (appState.view === 'code') renderSessionsDashboard();
+      if (nextThread) {
+        await selectSession(nextThread.id);
       } else {
-        showToast(`Default server → ${srv?.label || nextId}`);
+        await createNewSession(kind, { serverId: nextId, forceNew: true });
       }
+      renderTopbar();
+      showToast(`Switched to ${srv?.label || nextId} (isolated workspace)`);
     });
   }
 }
@@ -672,7 +672,9 @@ function syncNavAndKind() {
 function renderSidebar() {
   const list = $('session-list');
   const q = appState.searchQuery.toLowerCase().trim();
-  const allSessions = appState.sessions.filter((s) => threadKind(s) === 'session');
+  const srvId = currentServerId();
+  const scopedSessions = appState.sessions.filter((s) => (s.serverId || 'local') === srvId);
+  const allSessions = scopedSessions.filter((s) => threadKind(s) === 'session');
   const runningCount = allSessions.filter((s) => s.running).length;
   const navSessBadge = $('nav-sessions-badge');
   if (navSessBadge) {
@@ -683,7 +685,7 @@ function renderSidebar() {
     dockDot.hidden = runningCount === 0 && allSessions.length === 0;
   }
 
-  const byKind = appState.sessions.filter((s) => threadKind(s) === appState.sideFilter);
+  const byKind = scopedSessions.filter((s) => threadKind(s) === appState.sideFilter);
   const filtered = byKind.filter(
     (s) => !q || s.title.toLowerCase().includes(q) || s.cwd.toLowerCase().includes(q) || (s.preview || '').toLowerCase().includes(q),
   );
@@ -754,7 +756,8 @@ function renderCodeView() {
   const listEl = $('sessions-dashboard-list');
   if (!listEl) return;
 
-  const allWorkspace = appState.sessions.filter((s) => threadKind(s) === 'session');
+  const srvId = currentServerId();
+  const allWorkspace = appState.sessions.filter((s) => threadKind(s) === 'session' && (s.serverId || 'local') === srvId);
   const runningCount = allWorkspace.filter((s) => s.running).length;
 
   if (filterBar) {
@@ -1740,7 +1743,8 @@ async function createNewSession(kind = 'chat', customOpts = {}) {
       active &&
       (active.kind || 'chat') === targetKind &&
       (active.messages?.length || 0) === 0 &&
-      (!isSess || ((active.serverId || 'local') === serverId && active.cwd === cwd));
+      (active.serverId || 'local') === serverId &&
+      (!isSess || active.cwd === cwd);
     if (activeIsEmpty) {
       if (appState.view !== 'chat') setView('chat');
       $('prompt-input').focus();
@@ -1750,7 +1754,8 @@ async function createNewSession(kind = 'chat', customOpts = {}) {
       (s) =>
         (s.kind || 'chat') === targetKind &&
         Number(s.messageCount || 0) === 0 &&
-        (!isSess || ((s.serverId || 'local') === serverId && s.cwd === cwd))
+        (s.serverId || 'local') === serverId &&
+        (!isSess || s.cwd === cwd)
     );
     if (existingEmpty) {
       await selectSession(existingEmpty.id);
