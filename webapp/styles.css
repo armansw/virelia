@@ -2359,17 +2359,55 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   .welcome-starters { grid-template-columns: 1fr; }
 }
 
-/* Responsive composer wrapping when Artifacts panel narrows chat column + wider topbar title */
+/* Keep composer toolbar on one crisp horizontal row on desktop (Claude Desktop style) */
 .composer-foot {
   flex-wrap: wrap;
   row-gap: 6px;
 }
 .composer-foot-left {
   flex-wrap: wrap;
-  flex-shrink: 0;
+  flex-shrink: 1;
   min-width: 0;
   max-width: 100%;
   gap: 5px;
+}
+@media (min-width: 841px) {
+  .composer-foot {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+  .composer-foot-left {
+    flex-wrap: nowrap;
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 5px;
+  }
+  .composer-foot-right {
+    flex-wrap: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 6px;
+  }
+  .composer-foot-left .composer-pill,
+  .composer-foot-left #btn-thinking,
+  .composer-foot-left #btn-web,
+  .composer-foot-left #btn-safety {
+    padding: 0 10px;
+    font-size: 12.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .composer-foot-right #btn-mode {
+    min-width: 0;
+    max-width: 245px;
+    flex: 0 1 auto;
+    overflow: hidden;
+  }
+  .composer-foot-right #btn-mode span:not(.model-pill-dot):not(.provider-dot) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 .composer-foot-right {
   margin-left: auto;
