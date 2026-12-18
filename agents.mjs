@@ -1,0 +1,1649 @@
+import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export const DEFAULT_CWD = process.env.AGENT_HUB_CWD || '/root';
+const TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || 600_000);
+const MAX_BUFFER = 10 * 1024 * 1024;
+const EXTRA_PATHS = [
+  '/root/.npm-global/bin',
+  '/root/.local/bin',
+  '/root/.grok/bin',
+  `${process.env.HOME || ''}/.npm-global/bin`,
+  `${process.env.HOME || ''}/.local/bin`,
+  `${process.env.HOME || ''}/.grok/bin`,
+].filter(Boolean);
+export const AGENT_ENV = {
+  ...process.env,
+  PATH: [...EXTRA_PATHS, process.env.PATH || ''].filter(Boolean).join(':'),
+};
+
+export const MODEL_TIERS = {
+  grok: {
+    fast: { model: 'grok-4.7-build-fast', effort: 'low' },
+    balanced: { model: 'grok-4.7-build-fast', effort: 'medium' },
+    deep: { model: 'grok-4.7', effort: 'high' },
+  },
+  codex: {
+    fast: { model: 'gpt-6-luna', effort: 'low' },
+    balanced: { model: 'gpt-6.2-sol', effort: 'medium' },
+    deep: { model: 'gpt-6.3-astra', effort: 'high' },
+  },
+  claude: {
+    fast: { model: 'haiku', effort: 'low' },
+    balanced: { model: 'sonnet', effort: 'medium' },
+    deep: { model: 'opus', effort: 'high' },
+  },
+};
+
+export function resolveTierModel(cliAgent, tier = 'balanced', budgetProfile = 'eco') {
+  const table = MODEL_TIERS[cliAgent];
+  if (!table) return { model: null, effort: null, tier };
+  let effectiveTier = tier;
+  if (budgetProfile === 'always_fast') effectiveTier = 'fast';
+  else if (budgetProfile === 'balanced' && effectiveTier === 'fast') effectiveTier = 'balanced';
+  else if (budgetProfile === 'deep') effectiveTier = 'deep';
+  const spec = table[effectiveTier] || table.balanced;
+  return { ...spec, tier: effectiveTier };
+}
+
+export function classifyTaskComplexity(goal, { budgetProfile = 'eco', skipPlannerEnabled = true } = {}) {
+  const text = String(goal || '').trim();
+  const lower = text.toLowerCase();
+  const len = text.length;
+
+  const isMedia = /\b(generate|create|draw|render|make|edit)\b[\s\S]{0,40}\b(photo|image|picture|poster|cover|illustration|video|clip|animation)\b/.test(lower);
+  const isDeep =
+    /\b(architect|architecture|security audit|vulnerabilit|penetration|race condition|deadlock|refactor entire|full refactor|migration plan|root cause|bottleneck|deep dive|thorough audit|production outage|distributed system|cryptograph|zero-downtime|from scratch)\b/.test(lower) ||
+    /\b(use deep|deep mode|think hard|maximum effort|thoroughly audit)\b/.test(lower) ||
+    (len > 650 && /\b(backend|frontend|database|api|security|deploy|architecture)\b/.test(lower));
+
+  const isCode = /\b(file|repo|git|commit|fix|bug|refactor|test|npm|node|cargo|python|deploy|systemd|script|code|css|html|typescript|ts|js|sql|docker|nginx|caddy|api|endpoint|component|function|class|diff|branch)\b/.test(lower);
+  const isResearch = /\b(research|news|twitter|x\.com|market|price|compare|trends|latest|competitor|valuation|search|web|online|who is|what is|why does)\b/.test(lower);
+  const isOps = /\b(disk|ram|memory|cpu|uptime|status|logs|journalctl|df -h|free -m|ps aux|service|port|health)\b/.test(lower);
+  const isMultiPart =
+    (isResearch && isCode) ||
+    /\b(and also|then implement|then build|then fix|step by step plan and|research .* and (build|implement|code|fix))\b/.test(lower);
+
+  let tier = 'balanced';
+  let domain = 'general';
+  let skipPlanner = false;
+  let reason = 'Standard task -> balanced tier';
+
+  if (isMedia && !isCode) {
+    tier = 'fast';
+    domain = 'media';
+    skipPlanner = skipPlannerEnabled;
+    reason = 'Media generation -> fast tier (no planner needed)';
+  } else if (isDeep) {
+    tier = 'deep';
+    domain = isMultiPart ? 'multi' : isCode ? 'code' : isResearch ? 'research' : 'general';
+    skipPlanner = skipPlannerEnabled && !isMultiPart && (isCode || isResearch);
+    reason = 'Complex architecture/audit -> escalated to deep tier';
+  } else if (isMultiPart) {
+    tier = 'balanced';
+    domain = 'multi';
+    skipPlanner = false;
+    reason = 'Multi-domain request -> fast planner + balanced workers';
+  } else if (isOps && len < 180) {
+    tier = 'fast';
+    domain = 'ops';
+    skipPlanner = skipPlannerEnabled;
+    reason = 'Quick server/status check -> fast tier (0-token route)';
+  } else if (len < 130 && !isCode && !/\b(analyze|design|plan|write a full|build)\b/.test(lower)) {
+    tier = 'fast';
+    domain = isResearch ? 'research' : 'general';
+    skipPlanner = skipPlannerEnabled;
+    reason = 'Short/simple prompt -> fast tier (0-token route)';
+  } else if (isCode && !isResearch) {
+    tier = len < 110 && /\b(rename|typo|format|status|diff|lint|check)\b/.test(lower) ? 'fast' : 'balanced';
+    domain = 'code';
+    skipPlanner = skipPlannerEnabled;
+    reason = `Focused coding task -> ${tier} tier (0-token route)`;
+  } else if (isResearch && !isCode) {
+    tier = len < 140 ? 'fast' : 'balanced';
+    domain = 'research';
+    skipPlanner = skipPlannerEnabled;
+    reason = `Focused research task -> ${tier} tier (0-token route)`;
+  } else {
+    tier = len < 180 ? 'fast' : 'balanced';
+    domain = 'general';
+    skipPlanner = skipPlannerEnabled && len < 260;
+    reason = `General request -> ${tier} tier`;
+  }
+
+  if (budgetProfile === 'always_fast') {
+    tier = 'fast';
+    reason = 'Budget profile: Always Fast';
+  } else if (budgetProfile === 'balanced' && tier === 'fast') {
+    tier = 'balanced';
+  } else if (budgetProfile === 'deep') {
+    tier = 'deep';
+    reason = 'Budget profile: Deep';
+  }
+
+  return { tier, domain, skipPlanner, reason };
+}
+
+export function compactApiHistory(history = [], { keepRecent = 4, maxSummaryChars = 1600 } = {}) {
+  const valid = (history || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text);
+  if (valid.length <= keepRecent) {
+    return valid.map((m) => ({ role: m.role, content: String(m.text).slice(0, 6000) }));
+  }
+  const older = valid.slice(0, -keepRecent);
+  const recent = valid.slice(-keepRecent);
+  const summaryLines = older.map((m) => {
+    const clean = String(m.text).replace(/\s+/g, ' ').trim().slice(0, 220);
+    return `- ${m.role === 'user' ? 'User' : 'Assistant'}: ${clean}`;
+  });
+  const summary = `Earlier conversation summary (compacted to save tokens):\n${summaryLines.join('\n').slice(0, maxSummaryChars)}`;
+  return [
+    { role: 'user', content: summary },
+    { role: 'assistant', content: 'Understood, continuing with that context.' },
+    ...recent.map((m) => ({ role: m.role, content: String(m.text).slice(0, 6000) })),
+  ];
+}
+
+export function compressHandoff(text, maxChars = 4200) {
+  const s = String(text || '').trim();
+  if (s.length <= maxChars) return s;
+  const head = Math.floor(maxChars * 0.65);
+  const tail = maxChars - head - 40;
+  return `${s.slice(0, head)}\n\n[...middle trimmed for token efficiency...]\n\n${s.slice(-tail)}`;
+}
+
+const RUNNERS = {
+  claude: {
+    bin: process.env.CLAUDE_BIN || 'claude',
+    args: (prompt, _cwd, { sessionId, readOnly, model, effort } = {}) => [
+      ...(model ? ['--model', model] : []),
+      ...(effort ? ['--effort', effort] : []),
+      ...(sessionId ? ['-r', sessionId] : []),
+      ...(readOnly
+        ? ['--permission-mode', 'plan']
+        : ['--permission-mode', 'acceptEdits', '--allowedTools', 'Edit', 'Write', 'Bash', 'Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch']),
+      '-p',
+      prompt,
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+    ],
+    parser: 'claude',
+  },
+  codex: {
+    bin: process.env.CODEX_BIN || 'codex',
+    args: (prompt, cwd, { sessionId, readOnly, model, effort } = {}) => {
+      const globalFlags = [
+        ...(model ? ['-m', model] : []),
+        ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
+      ];
+      return sessionId
+        ? [
+            ...globalFlags,
+            'exec',
+            'resume',
+            sessionId,
+            prompt,
+            '--json',
+            '--skip-git-repo-check',
+            ...(readOnly ? [] : ['--dangerously-bypass-approvals-and-sandbox']),
+          ]
+        : [
+            ...globalFlags,
+            'exec',
+            prompt,
+            '-C',
+            cwd,
+            '--json',
+            '--skip-git-repo-check',
+            ...(readOnly ? ['-s', 'read-only'] : ['--dangerously-bypass-approvals-and-sandbox']),
+          ];
+    },
+    parser: 'codex',
+  },
+  grok: {
+    bin: process.env.GROK_BIN || 'grok',
+    args: (prompt, cwd, { sessionId, readOnly, model, effort } = {}) => [
+      ...(model ? ['-m', model] : []),
+      ...(effort ? ['--reasoning-effort', effort] : []),
+      ...(sessionId ? ['-r', sessionId] : []),
+      '--permission-mode',
+      readOnly ? 'plan' : 'bypassPermissions',
+      '-p',
+      prompt,
+      '--cwd',
+      cwd,
+      '--output-format',
+      'streaming-messages-json',
+      '--include-partial-messages',
+    ],
+    parser: 'claude',
+  },
+};
+
+export function routeAutoAgent(prompt) {
+  const p = prompt.toLowerCase();
+  if (
+    /\b(research|news|twitter|x\.com|market|price|compare|what is|who is|why does|explain|summarize)\b/.test(p) &&
+    !/\b(file|repo|git|commit|fix|bug|refactor|test|npm|cargo|python|deploy|systemd|script|code)\b/.test(p)
+  ) {
+    return 'grok';
+  }
+  return 'codex';
+}
+
+function ensureAcc(acc) {
+  if (!Array.isArray(acc.blocks)) acc.blocks = [];
+  if (!acc.tokens) acc.tokens = { input: 0, output: 0, cached: 0 };
+  if (acc.model === undefined) acc.model = null;
+  if (acc._activeIdx === undefined) acc._activeIdx = -1;
+  return acc;
+}
+
+function formatToolResultContent(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => (typeof c === 'string' ? c : c?.text || (c?.type === 'image' ? '[image]' : JSON.stringify(c))))
+      .join('\n');
+  }
+  if (content && typeof content === 'object') return JSON.stringify(content, null, 2);
+  return '';
+}
+
+export function parseGrokStreamLine(line, acc) {
+  ensureAcc(acc);
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (obj.session_id) acc.sessionId = obj.session_id;
+  if (obj.type === 'system' && obj.model) {
+    acc.model = obj.model;
+    acc.trace += `[model: ${obj.model}]\n`;
+  } else if (obj.type === 'stream_event' && obj.event) {
+    const ev = obj.event;
+    if (ev.type === 'content_block_start' && ev.content_block) {
+      const b = ev.content_block;
+      if (b.type === 'thinking') {
+        acc.trace += '\n[thinking]\n';
+        acc.blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 });
+        acc._activeIdx = acc.blocks.length - 1;
+      } else if (b.type === 'tool_use') {
+        acc.trace += `\n[tool: ${b.name}] `;
+        acc.blocks.push({
+          type: 'tool',
+          id: b.id || `tool-${acc.blocks.length}`,
+          name: b.name || 'tool',
+          inputJson: '',
+          input: b.input && Object.keys(b.input).length ? b.input : null,
+          output: '',
+          isError: false,
+          status: 'running',
+        });
+        acc._activeIdx = acc.blocks.length - 1;
+      } else if (b.type === 'text') {
+        acc.trace += '\n';
+        acc.blocks.push({ type: 'text', text: '' });
+        acc._activeIdx = acc.blocks.length - 1;
+      }
+    } else if (ev.type === 'content_block_delta' && ev.delta) {
+      const d = ev.delta;
+      const cur = acc._activeIdx >= 0 ? acc.blocks[acc._activeIdx] : null;
+      if (d.type === 'thinking_delta' && d.thinking) {
+        acc.trace += d.thinking;
+        if (cur?.type === 'thinking') cur.text += d.thinking;
+      } else if (d.type === 'input_json_delta' && d.partial_json) {
+        acc.trace += d.partial_json;
+        if (cur?.type === 'tool') cur.inputJson += d.partial_json;
+      } else if (d.type === 'text_delta' && d.text) {
+        acc.trace += d.text;
+        acc.text += d.text;
+        if (cur?.type === 'text') cur.text += d.text;
+      }
+    } else if (ev.type === 'content_block_stop') {
+      const cur = acc._activeIdx >= 0 ? acc.blocks[acc._activeIdx] : null;
+      if (cur?.type === 'thinking') {
+        cur.status = 'done';
+        cur.durationMs = Math.max(0, Date.now() - (cur.startedAt || Date.now()));
+      } else if (cur?.type === 'tool' && cur.inputJson) {
+        try {
+          cur.input = JSON.parse(cur.inputJson);
+        } catch {
+          // keep raw inputJson
+        }
+      }
+      acc._activeIdx = -1;
+    }
+  } else if (obj.type === 'user' && Array.isArray(obj.message?.content)) {
+    for (const part of obj.message.content) {
+      if (part?.type === 'tool_result') {
+        const target =
+          acc.blocks.find((b) => b.type === 'tool' && b.id === part.tool_use_id) ||
+          [...acc.blocks].reverse().find((b) => b.type === 'tool' && b.status === 'running');
+        if (target) {
+          target.output = formatToolResultContent(part.content).slice(0, 16_000);
+          target.isError = Boolean(part.is_error);
+          target.status = part.is_error ? 'error' : 'done';
+        }
+      }
+    }
+  } else if (obj.type === 'result') {
+    if (typeof obj.result === 'string' && obj.result.trim()) acc.final = obj.result.trim();
+    const u = obj.usage || {};
+    if (u.input_tokens || u.output_tokens) {
+      acc.tokens = {
+        input: Number(u.input_tokens || 0),
+        output: Number(u.output_tokens || 0),
+        cached: Number(u.cache_read_input_tokens || 0),
+      };
+      acc.trace += `\n[tokens: in=${acc.tokens.input}, out=${acc.tokens.output}]\n`;
+    }
+    for (const b of acc.blocks) {
+      if (b.status === 'running') b.status = 'done';
+    }
+  }
+}
+
+export function parseCodexJsonLine(line, acc) {
+  ensureAcc(acc);
+  let obj;
+  try {
+    obj = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!acc.model) acc.model = 'codex';
+  if (obj.type === 'thread.started' && obj.thread_id) {
+    acc.sessionId = obj.thread_id;
+  } else if ((obj.type === 'item.started' || obj.type === 'item.completed') && obj.item) {
+    const it = obj.item;
+    if (it.type === 'reasoning' && it.text) {
+      acc.trace += `\n[thinking]\n${it.text}\n`;
+      const existing = it.id ? acc.blocks.find((b) => b.type === 'thinking' && b.id === it.id) : null;
+      if (existing) {
+        existing.text = it.text;
+        existing.status = obj.type === 'item.completed' ? 'done' : 'running';
+      } else {
+        acc.blocks.push({
+          type: 'thinking',
+          id: it.id || `think-${acc.blocks.length}`,
+          text: it.text,
+          status: obj.type === 'item.completed' ? 'done' : 'running',
+        });
+      }
+    } else if (it.type === 'command_execution') {
+      const id = it.id || `cmd-${it.command || acc.blocks.length}`;
+      let block = acc.blocks.find((b) => b.type === 'tool' && b.id === id);
+      if (obj.type === 'item.started') {
+        if (it.command) acc.trace += `\n[exec] ${it.command}\n`;
+        if (!block) {
+          block = {
+            type: 'tool',
+            id,
+            name: 'bash',
+            input: { command: it.command || '' },
+            inputJson: '',
+            output: '',
+            isError: false,
+            status: 'running',
+          };
+          acc.blocks.push(block);
+        }
+      } else if (obj.type === 'item.completed') {
+        const out = (it.aggregated_output || '').trim();
+        if (out) acc.trace += `${out.slice(0, 1200)}\n`;
+        if (!block) {
+          block = {
+            type: 'tool',
+            id,
+            name: 'bash',
+            input: { command: it.command || '' },
+            inputJson: '',
+            output: '',
+            isError: false,
+            status: 'done',
+          };
+          acc.blocks.push(block);
+        }
+        block.output = out.slice(0, 16_000);
+        block.isError = typeof it.exit_code === 'number' && it.exit_code !== 0;
+        block.status = block.isError ? 'error' : 'done';
+      }
+    } else if (it.type === 'file_change' || it.type === 'mcp_tool_call' || it.type === 'web_search') {
+      const id = it.id || `${it.type}-${acc.blocks.length}`;
+      let block = acc.blocks.find((b) => b.type === 'tool' && b.id === id);
+      if (!block) {
+        block = {
+          type: 'tool',
+          id,
+          name: it.name || it.type,
+          input: it.changes ? { changes: it.changes } : it.arguments || { query: it.query || '' },
+          inputJson: '',
+          output: '',
+          isError: false,
+          status: obj.type === 'item.completed' ? 'done' : 'running',
+        };
+        acc.blocks.push(block);
+      } else {
+        block.status = obj.type === 'item.completed' ? 'done' : 'running';
+      }
+      if (it.output) block.output = String(it.output).slice(0, 16_000);
+    } else if (it.type === 'agent_message' && it.text) {
+      acc.trace += `\n${it.text}\n`;
+      acc.text = it.text;
+      acc.final = it.text;
+      const existing = it.id ? acc.blocks.find((b) => b.type === 'text' && b.id === it.id) : null;
+      if (existing) existing.text = it.text;
+      else acc.blocks.push({ type: 'text', id: it.id || `txt-${acc.blocks.length}`, text: it.text });
+    } else if (it.type === 'error' && it.message) {
+      acc.trace += `\n[error] ${it.message}\n`;
+      acc.blocks.push({ type: 'tool', id: `err-${acc.blocks.length}`, name: 'error', input: null, output: it.message, isError: true, status: 'error' });
+    }
+  } else if (obj.type === 'turn.completed' && obj.usage) {
+    const u = obj.usage;
+    acc.tokens = {
+      input: Number(u.input_tokens || 0),
+      output: Number(u.output_tokens || 0),
+      cached: Number(u.cached_input_tokens || 0),
+    };
+    acc.trace += `\n[tokens: in=${acc.tokens.input}, out=${acc.tokens.output}]\n`;
+    for (const b of acc.blocks) {
+      if (b.status === 'running') b.status = 'done';
+    }
+  }
+}
+
+const SSH_KEY_TMP_DIR = '/tmp/virelia-keys';
+const REMOTE_PATH_EXPORT =
+  'export PATH="$HOME/.npm-global/bin:$HOME/.grok/bin:$HOME/.local/bin:/root/.npm-global/bin:/root/.grok/bin:/root/.local/bin:/usr/local/bin:$PATH"';
+
+export function shellQuote(s) {
+  return `'${String(s ?? '').replace(/'/g, `'\\''`)}'`;
+}
+
+function createTempSshKey(privateKey) {
+  if (!privateKey || !String(privateKey).trim()) return null;
+  mkdirSync(SSH_KEY_TMP_DIR, { recursive: true, mode: 0o700 });
+  const keyPath = join(SSH_KEY_TMP_DIR, `k_${process.pid}_${randomBytes(6).toString('hex')}`);
+  writeFileSync(keyPath, `${String(privateKey).trim()}\n`, { mode: 0o600 });
+  return keyPath;
+}
+
+function buildSshArgs(server, keyPath) {
+  return [
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'StrictHostKeyChecking=accept-new',
+    '-o',
+    'ConnectTimeout=10',
+    '-o',
+    'ServerAliveInterval=20',
+    '-p',
+    String(server.port || 22),
+    ...(keyPath ? ['-i', keyPath] : []),
+    `${server.username || 'root'}@${server.host}`,
+  ];
+}
+
+export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeoutMs = 120_000, signal } = {}) {
+  const isRemote = server && server.type === 'ssh' && server.host;
+  if (!isRemote) {
+    return execFileAsync('bash', ['-lc', bashCmd], {
+      cwd: existsSync(cwd) ? cwd : DEFAULT_CWD,
+      env: AGENT_ENV,
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      signal,
+    });
+  }
+  const keyPath = createTempSshKey(server.privateKey);
+  try {
+    const remoteScript = `${REMOTE_PATH_EXPORT}; cd ${shellQuote(cwd || server.defaultCwd || '/root')} 2>/dev/null || cd ~; ${bashCmd}`;
+    return await execFileAsync('ssh', [...buildSshArgs(server, keyPath), remoteScript], {
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      signal,
+    });
+  } finally {
+    if (keyPath) rmSync(keyPath, { force: true });
+  }
+}
+
+export async function probeServer(server) {
+  const t0 = Date.now();
+  const script = [
+    'echo "HOST=$(hostname 2>/dev/null || echo unknown)"',
+    'echo "OS=$(uname -sr 2>/dev/null || echo unknown)"',
+    'echo "MEM=$(free -h 2>/dev/null | awk \'/Mem:/{print $3\"/\"$2}\' || echo n/a)"',
+    'echo "DISK=$(df -h / 2>/dev/null | awk \'NR==2{print $4\" free (\"$5\" used)\"}\' || echo n/a)"',
+    'for b in grok codex claude agy git node python3 docker; do command -v $b >/dev/null 2>&1 && echo "CLI_$b=1" || echo "CLI_$b=0"; done',
+  ].join('; ');
+  try {
+    const { stdout } = await execOnServer(server, script, server?.defaultCwd || '/root', { timeoutMs: 15_000 });
+    const kv = {};
+    for (const line of stdout.split('\n')) {
+      const idx = line.indexOf('=');
+      if (idx > 0) kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    }
+    const clis = {};
+    for (const b of ['grok', 'codex', 'claude', 'agy', 'git', 'node', 'python3', 'docker']) {
+      clis[b] = kv[`CLI_${b}`] === '1';
+    }
+    return {
+      ok: true,
+      latencyMs: Date.now() - t0,
+      hostname: kv.HOST || server?.host || 'localhost',
+      os: kv.OS || '',
+      mem: kv.MEM || '',
+      disk: kv.DISK || '',
+      clis,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - t0,
+      error: (err.stderr || err.message || 'SSH connection failed').trim().slice(0, 300),
+      clis: {},
+    };
+  }
+}
+
+export async function bootstrapServer(server) {
+  const script = [
+    'set -e',
+    'echo "=== Checking Node/npm ==="',
+    'if ! command -v npm >/dev/null 2>&1; then echo "npm not found on remote server. Install Node.js 20+ first."; exit 1; fi',
+    'mkdir -p "$HOME/.npm-global"',
+    'npm config set prefix "$HOME/.npm-global" >/dev/null 2>&1 || true',
+    'if ! command -v claude >/dev/null 2>&1; then echo "Installing Claude Code CLI..."; npm install -g @anthropic-ai/claude-code --silent; fi',
+    'if ! command -v codex >/dev/null 2>&1; then echo "Installing Codex CLI..."; npm install -g @openai/codex --silent; fi',
+    'echo "=== Bootstrap complete ==="',
+  ].join('\n');
+  try {
+    const { stdout, stderr } = await execOnServer(server, script, server?.defaultCwd || '/root', { timeoutMs: 180_000 });
+    const probe = await probeServer(server);
+    return { ok: true, output: [stdout, stderr].filter(Boolean).join('\n').trim(), probe };
+  } catch (err) {
+    return { ok: false, error: [err.stdout, err.stderr, err.message].filter(Boolean).join('\n').trim().slice(0, 1200) };
+  }
+}
+
+function envForCliHome(cliHome) {
+  if (!cliHome || cliHome === '/root') return AGENT_ENV;
+  mkdirSync(cliHome, { recursive: true });
+  return {
+    ...AGENT_ENV,
+    HOME: cliHome,
+    CODEX_HOME: join(cliHome, '.codex'),
+    XDG_CONFIG_HOME: join(cliHome, '.config'),
+  };
+}
+
+function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server } = {}) {
+  const runner = RUNNERS[name];
+  if (!runner) return Promise.reject(new Error(`Unknown agent: ${name}`));
+  const isRemote = server && server.type === 'ssh' && server.host;
+  if (!isRemote && !existsSync(cwd)) mkdirSync(cwd, { recursive: true });
+
+  const resolved = !model && !effort ? resolveTierModel(name, tier || 'balanced', 'eco') : { model, effort, tier: tier || 'balanced' };
+  const cliArgs = runner.args(prompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort });
+
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const keyPath = isRemote ? createTempSshKey(server.privateKey) : null;
+    const cleanupKey = () => {
+      if (keyPath) rmSync(keyPath, { force: true });
+    };
+
+    const child = isRemote
+      ? spawn(
+          'ssh',
+          [
+            ...buildSshArgs(server, keyPath),
+            `${REMOTE_PATH_EXPORT}; mkdir -p ${shellQuote(cwd)} && cd ${shellQuote(cwd)} && ${runner.bin} ${cliArgs.map(shellQuote).join(' ')}`,
+          ],
+          { env: AGENT_ENV, stdio: ['ignore', 'pipe', 'pipe'] },
+        )
+      : spawn(runner.bin, cliArgs, {
+          cwd,
+          env: envForCliHome(cliHome),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+    let stdout = '';
+    let stderr = '';
+    let combined = '';
+    let lineBuf = '';
+    const streamAcc = {
+      trace: '',
+      text: '',
+      final: '',
+      sessionId: sessionId || null,
+      model: null,
+      blocks: [],
+      tokens: { input: 0, output: 0, cached: 0 },
+      _activeIdx: -1,
+    };
+    const lineParser = runner.parser === 'codex' ? parseCodexJsonLine : runner.parser === 'claude' ? parseGrokStreamLine : null;
+    let settled = false;
+
+    const snapshot = () => ({
+      agent: name,
+      model: streamAcc.model || name,
+      sessionId: streamAcc.sessionId,
+      text: streamAcc.final || streamAcc.text,
+      blocks: streamAcc.blocks.map((b) => ({ ...b })),
+      tokens: { ...streamAcc.tokens },
+    });
+
+    const finish = (ok, extra = '') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupKey();
+      if (signal) signal.removeEventListener('abort', onAbort);
+      const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+      if (lineParser) {
+        if (lineBuf.trim()) lineParser(lineBuf.trim(), streamAcc);
+        for (const b of streamAcc.blocks) {
+          if (b.status === 'running') b.status = ok ? 'done' : 'error';
+        }
+        const output = (streamAcc.final || streamAcc.text || extra || '(no output)').trim();
+        const trace = (streamAcc.trace || stderr || output).trim();
+        resolve({
+          ok,
+          agent: name,
+          model: streamAcc.model || name,
+          cwd,
+          output,
+          trace,
+          blocks: streamAcc.blocks,
+          tokens: streamAcc.tokens,
+          elapsedSec,
+          sessionId: streamAcc.sessionId,
+        });
+        return;
+      }
+      const output = (stdout || combined || extra || '(no output)').trim();
+      const trace = combined.trim();
+      resolve({
+        ok,
+        agent: name,
+        model: name,
+        cwd,
+        output,
+        trace,
+        blocks: [{ type: 'text', text: output }],
+        tokens: { input: 0, output: 0, cached: 0 },
+        elapsedSec,
+        sessionId: null,
+      });
+    };
+
+    const append = (chunk, isErr) => {
+      const s = chunk.toString('utf8');
+      if (isErr) stderr += s;
+      else stdout += s;
+
+      if (lineParser && !isErr) {
+        lineBuf += s;
+        const lines = lineBuf.split('\n');
+        lineBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.trim()) lineParser(line.trim(), streamAcc);
+        }
+        if (onProgress) onProgress(streamAcc.trace || stderr, snapshot());
+        return;
+      }
+
+      combined += s;
+      if (combined.length > MAX_BUFFER) combined = combined.slice(-MAX_BUFFER);
+      if (onProgress) onProgress(combined, snapshot());
+    };
+
+    child.stdout.on('data', (c) => append(c, false));
+    child.stderr.on('data', (c) => append(c, true));
+
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      finish(false, 'Timed out');
+    }, TIMEOUT_MS);
+
+    const onAbort = () => {
+      child.kill('SIGTERM');
+      finish(false, 'AbortError: Cancelled by user');
+    };
+    if (signal) {
+      if (signal.aborted) return onAbort();
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.on('error', (err) => finish(false, err.message));
+    child.on('close', (code) => {
+      const ok = code === 0;
+      const errText = !ok ? [stdout, stderr, `Exited with code ${code}`].filter(Boolean).join('\n') : '';
+      finish(ok, errText);
+    });
+  });
+}
+
+/**
+ * Run a single CLI agent headlessly with native session resume and safe retry on expired session.
+ * Accepts either `(name, prompt, cwd, optsObject)` or legacy `(name, prompt, cwd, signal, onProgress)`.
+ */
+export async function runAgent(name, prompt, cwd = DEFAULT_CWD, optsOrSignal = undefined, legacyOnProgress = undefined) {
+  const opts =
+    optsOrSignal && typeof optsOrSignal === 'object' && !('aborted' in optsOrSignal)
+      ? optsOrSignal
+      : { signal: optsOrSignal, onProgress: legacyOnProgress };
+
+  const res = await spawnAgentOnce(name, prompt, cwd, opts);
+  if (!res.ok && opts.sessionId && !opts.signal?.aborted) {
+    // Expired or invalid session ID — retry once cleanly as a fresh session
+    return spawnAgentOnce(name, prompt, cwd, { ...opts, sessionId: null });
+  }
+  return res;
+}
+
+export async function ensureWorktree(repoDir, agentName, branchName) {
+  const wtRoot = join(repoDir, '.worktrees');
+  mkdirSync(wtRoot, { recursive: true });
+  const wtDir = join(wtRoot, agentName);
+  if (existsSync(wtDir)) return wtDir;
+
+  const branch = branchName || `agent/${agentName}`;
+  await execFileAsync('git', ['-C', repoDir, 'worktree', 'add', '-B', branch, wtDir], {
+    timeout: 30_000,
+  });
+  return wtDir;
+}
+
+export async function runTeam(goal, cwd = DEFAULT_CWD, optsOrSignal = undefined, legacyOnStep = undefined) {
+  const opts =
+    optsOrSignal && typeof optsOrSignal === 'object' && !('aborted' in optsOrSignal)
+      ? optsOrSignal
+      : { signal: optsOrSignal, onStep: legacyOnStep };
+  const { signal, onStep, readOnly } = opts;
+  const results = [];
+
+  if (onStep) await onStep('grok', 'Researching context & plan...');
+  const grokRes = await runAgent(
+    'grok',
+    `Research context, constraints, and edge cases for this task (concise bullets):\n\n${goal}`,
+    cwd,
+    { signal, readOnly, onProgress: (t) => onStep && onStep('grok', t) },
+  );
+  results.push(grokRes);
+  if (signal?.aborted) return results;
+
+  const implPrompt = grokRes.ok
+    ? `Implement this task in ${cwd}.\n\nGoal:\n${goal}\n\nResearch notes:\n${grokRes.output}`
+    : `Implement this task in ${cwd}.\n\nGoal:\n${goal}`;
+
+  if (onStep) await onStep('claude', 'Implementing...');
+  let implRes = await runAgent('claude', implPrompt, cwd, {
+    signal,
+    readOnly,
+    onProgress: (t) => onStep && onStep('claude', t),
+  });
+  let reviewer = 'codex';
+  if (!implRes.ok && !signal?.aborted) {
+    results.push({ ...implRes, output: `(Skipped/fallback to codex) ${implRes.output}` });
+    if (onStep) await onStep('codex', 'Claude unavailable, implementing with Codex...');
+    implRes = await runAgent('codex', implPrompt, cwd, {
+      signal,
+      readOnly,
+      onProgress: (t) => onStep && onStep('codex', t),
+    });
+    reviewer = 'grok';
+  }
+  results.push(implRes);
+  if (signal?.aborted) return results;
+
+  if (onStep) await onStep(reviewer, 'Reviewing & running checks...');
+  const reviewRes = await runAgent(
+    reviewer,
+    `Review recent changes in ${cwd}, run tests/checks, and report any bugs or gaps.\n\nOriginal goal:\n${goal}`,
+    cwd,
+    { signal, readOnly, onProgress: (t) => onStep && onStep(reviewer, t) },
+  );
+  results.push(reviewRes);
+
+  return results;
+}
+
+export function parsePlan(raw) {
+  const match = String(raw).match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    const obj = JSON.parse(match[0]);
+    if (!['single', 'parallel', 'pipeline'].includes(obj.strategy)) return null;
+    if (!Array.isArray(obj.steps) || !obj.steps.length) return null;
+    const steps = obj.steps
+      .filter((s) => ['grok', 'codex', 'claude'].includes(s?.agent) && typeof s?.task === 'string' && s.task.trim())
+      .slice(0, 4);
+    if (!steps.length) return null;
+    return { strategy: obj.strategy, reason: String(obj.reason || ''), steps };
+  } catch {
+    return null;
+  }
+}
+
+export async function orchestrate(goal, cwd = DEFAULT_CWD, { signal, onStep, onPlan, sessions = {}, readOnly = false } = {}) {
+  const cls = classifyTaskComplexity(goal, { budgetProfile: 'eco', skipPlannerEnabled: true });
+  let plan;
+
+  if (cls.skipPlanner) {
+    const chosen = cls.domain === 'media' || cls.domain === 'research' || cls.domain === 'general' ? 'grok' : 'codex';
+    plan = {
+      strategy: 'single',
+      tier: cls.tier,
+      fastPath: true,
+      reason: `${cls.reason} -> ${chosen}`,
+      steps: [{ agent: chosen, tier: cls.tier, task: goal }],
+    };
+  } else {
+    if (onStep) await onStep('orchestrator', `Planning (${cls.tier} task) with fast planner...`, null);
+    const plannerPrompt =
+      `You are the Token-Efficient Server Orchestrator. Pick the cheapest sufficient plan.\n` +
+      `Tier rules: "fast" for simple lookups/checks/media, "balanced" for normal coding/research, "deep" ONLY for hard architecture/security/multi-system bugs.\n` +
+      `Available agents: grok (web/X/research/media), codex (code/git/VPS), claude (deep architecture).\n` +
+      `Reply ONLY with valid JSON:\n` +
+      `{"strategy":"single"|"parallel"|"pipeline","reason":"short reason","steps":[{"agent":"grok"|"codex"|"claude","tier":"fast"|"balanced"|"deep","task":"specific sub-prompt"}]}\n\n` +
+      `User request:\n${goal}`;
+    const planRes = await runAgent('grok', plannerPrompt, cwd, { signal, readOnly: true, tier: 'fast' });
+    const parsed = parsePlan(planRes.output);
+    plan = parsed
+      ? { ...parsed, tier: cls.tier, steps: parsed.steps.map((s) => ({ ...s, tier: s.tier || cls.tier })) }
+      : { strategy: 'single', tier: cls.tier, reason: cls.reason, steps: [{ agent: routeAutoAgent(goal), tier: cls.tier, task: goal }] };
+  }
+  if (onPlan) await onPlan(plan);
+
+  const nextSessions = { ...sessions };
+  if (signal?.aborted) return { plan, results: [], final: 'Cancelled.', sessions: nextSessions };
+
+  let results = [];
+  if (plan.strategy === 'parallel' && plan.steps.length > 1) {
+    if (onStep) await onStep('orchestrator', `Running ${plan.steps.length} agents in parallel (${plan.steps.map((s) => s.agent).join(' + ')})...`, null);
+    results = await Promise.all(
+      plan.steps.map((s) =>
+        runAgent(s.agent, s.task, cwd, {
+          signal,
+          readOnly,
+          tier: s.tier || cls.tier,
+          sessionId: nextSessions[s.agent],
+          onProgress: (t, snap) => onStep && onStep(s.agent, t, snap),
+        }),
+      ),
+    );
+    for (const r of results) {
+      if (r.sessionId) nextSessions[r.agent] = r.sessionId;
+    }
+  } else {
+    let prev = '';
+    for (let i = 0; i < plan.steps.length; i++) {
+      if (signal?.aborted) break;
+      const step = plan.steps[i];
+      if (onStep) await onStep(step.agent, `Step ${i + 1}/${plan.steps.length}: ${step.agent} (${step.tier || cls.tier})...`, null);
+      const stepPrompt = prev ? `${step.task}\n\nConcise handoff from previous step:\n${compressHandoff(prev)}` : step.task;
+      let r = await runAgent(step.agent, stepPrompt, cwd, {
+        signal,
+        readOnly,
+        tier: step.tier || cls.tier,
+        sessionId: nextSessions[step.agent],
+        onProgress: (t, snap) => onStep && onStep(step.agent, t, snap),
+      });
+      if (!r.ok && step.agent === 'claude' && !signal?.aborted) {
+        r = await runAgent('codex', stepPrompt, cwd, {
+          signal,
+          readOnly,
+          tier: step.tier || cls.tier,
+          sessionId: nextSessions.codex,
+          onProgress: (t, snap) => onStep && onStep('codex', t, snap),
+        });
+      }
+      if (r.sessionId) nextSessions[r.agent] = r.sessionId;
+      results.push(r);
+      prev = r.output;
+    }
+  }
+
+  if (results.length === 1) {
+    return { plan, results, final: results[0].output, sessions: nextSessions };
+  }
+
+  if (onStep) await onStep('orchestrator', 'Synthesizing final answer (fast tier)...', null);
+  const combined = results.map((r) => `## ${r.agent.toUpperCase()} (${r.ok ? 'ok' : 'err'})\n${compressHandoff(r.output, 3200)}`).join('\n\n');
+  const synth = await runAgent(
+    'grok',
+    `Synthesize these agent outputs into one concise, accurate final answer for the user.\n\nOriginal request:\n${goal}\n\nAgent outputs:\n${combined}`,
+    cwd,
+    { signal, readOnly: true, tier: 'fast' },
+  );
+  return { plan, results, final: synth.ok ? synth.output : combined, sessions: nextSessions };
+}
+
+export async function checkStatus() {
+  const status = {};
+  for (const [name, runner] of Object.entries(RUNNERS)) {
+    try {
+      const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, env: AGENT_ENV });
+      status[name] = { available: true, version: stdout.trim().split('\n')[0] };
+    } catch {
+      status[name] = { available: false, version: null };
+    }
+  }
+  return status;
+}
+
+export function checkCliAuthStatus(cliAgent, cliHome = '/root') {
+  const home = cliHome || '/root';
+  if (cliAgent === 'grok') {
+    const ok = existsSync(join(home, '.grok', 'auth.json'));
+    return { connected: ok, detail: ok ? 'Grok subscription OAuth active' : 'Not signed in' };
+  }
+  if (cliAgent === 'codex') {
+    const ok = existsSync(join(home, '.codex', 'auth.json'));
+    return { connected: ok, detail: ok ? 'ChatGPT / Codex OAuth active' : 'Not signed in' };
+  }
+  if (cliAgent === 'claude') {
+    const ok = existsSync(join(home, '.claude', '.credentials.json'));
+    return { connected: ok, detail: ok ? 'Claude subscription OAuth active' : 'Not signed in' };
+  }
+  return { connected: false, detail: 'Unknown CLI agent' };
+}
+
+export function disconnectCliAuth(cliAgent, cliHome) {
+  if (!cliHome || cliHome === '/root') {
+    return { ok: false, error: 'Refusing to clear root server credentials from UI; disable the connection toggle instead.' };
+  }
+  if (cliAgent === 'grok') rmSync(join(cliHome, '.grok', 'auth.json'), { force: true });
+  else if (cliAgent === 'codex') rmSync(join(cliHome, '.codex', 'auth.json'), { force: true });
+  else if (cliAgent === 'claude') rmSync(join(cliHome, '.claude', '.credentials.json'), { force: true });
+  return { ok: true };
+}
+
+const activeLogins = new Map(); // `${userId}:${cliAgent}` -> state
+
+function stripAnsi(s) {
+  return String(s || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+}
+
+export function startCliDeviceLogin(userId, cliAgent, cliHome) {
+  const key = `${userId}:${cliAgent}`;
+  const prev = activeLogins.get(key);
+  if (prev?.child && prev.status === 'pending') {
+    try {
+      prev.child.kill('SIGTERM');
+    } catch {}
+  }
+
+  let bin;
+  let args;
+  if (cliAgent === 'grok') {
+    bin = RUNNERS.grok.bin;
+    args = ['login', '--device-auth'];
+  } else if (cliAgent === 'codex') {
+    bin = RUNNERS.codex.bin;
+    args = ['login', '--device-auth'];
+  } else if (cliAgent === 'claude') {
+    bin = RUNNERS.claude.bin;
+    args = ['auth', 'login', '--claudeai'];
+  } else {
+    throw new Error(`Unsupported CLI agent: ${cliAgent}`);
+  }
+
+  const env = envForCliHome(cliHome);
+  const child = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const state = {
+    cliAgent,
+    status: 'pending',
+    url: null,
+    code: null,
+    output: '',
+    startedAt: Date.now(),
+    child,
+  };
+  activeLogins.set(key, state);
+
+  const onChunk = (buf) => {
+    const clean = stripAnsi(buf.toString('utf8'));
+    state.output = (state.output + clean).slice(-4000);
+    const urlMatch = state.output.match(/https?:\/\/[^\s"'<>]+/i);
+    if (urlMatch) state.url = urlMatch[0];
+    const codeMatch =
+      state.output.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/) ||
+      state.output.match(/code[:\s]+([A-Z0-9-]{6,12})/i);
+    if (codeMatch) state.code = codeMatch[1];
+  };
+
+  child.stdout.on('data', onChunk);
+  child.stderr.on('data', onChunk);
+
+  const timer = setTimeout(() => {
+    if (state.status === 'pending') {
+      state.status = 'timeout';
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+    }
+  }, 5 * 60_000);
+
+  child.on('close', (exitCode) => {
+    clearTimeout(timer);
+    if (state.status === 'pending') {
+      const authNow = checkCliAuthStatus(cliAgent, cliHome);
+      state.status = exitCode === 0 || authNow.connected ? 'connected' : 'error';
+    }
+    state.child = null;
+  });
+
+  child.on('error', (err) => {
+    clearTimeout(timer);
+    state.status = 'error';
+    state.output += `\n${err.message}`;
+    state.child = null;
+  });
+
+  return getCliDeviceLoginState(userId, cliAgent, cliHome);
+}
+
+export function getCliDeviceLoginState(userId, cliAgent, cliHome) {
+  const key = `${userId}:${cliAgent}`;
+  const st = activeLogins.get(key);
+  const auth = checkCliAuthStatus(cliAgent, cliHome);
+  if (!st) {
+    return { status: auth.connected ? 'connected' : 'idle', connected: auth.connected, url: null, code: null, output: '' };
+  }
+  return {
+    status: auth.connected ? 'connected' : st.status,
+    connected: auth.connected,
+    url: st.url,
+    code: st.code,
+    output: st.output.trim(),
+  };
+}
+
+export async function runApiProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '' } = {}) {
+  const startedAt = Date.now();
+  const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
+  const model = conn.model || 'gpt-4.1';
+  const blocks = [];
+  const tokens = { input: 0, output: 0, cached: 0 };
+  let fullText = '';
+  let thinkingIdx = -1;
+  let textIdx = -1;
+
+  const pushSnap = () => {
+    if (!onProgress) return;
+    const snap = {
+      agent: conn.id,
+      model,
+      sessionId: null,
+      text: fullText,
+      blocks: blocks.map((b) => ({ ...b })),
+      tokens: { ...tokens },
+    };
+    onProgress(fullText, snap);
+  };
+
+  try {
+    if (conn.kind === 'anthropic') {
+      const url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
+      const messages = [
+        ...compactApiHistory(history),
+        { role: 'user', content: prompt },
+      ];
+      const headers = {
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+      };
+      if (conn.apiKey) headers['x-api-key'] = conn.apiKey;
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        signal,
+        body: JSON.stringify({
+          model,
+          max_tokens: 4096,
+          stream: true,
+          ...(systemPrompt ? { system: systemPrompt } : {}),
+          messages,
+        }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`Anthropic API HTTP ${res.status}: ${errText.slice(0, 300)}`);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let ev;
+          try {
+            ev = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          if (ev.type === 'message_start' && ev.message?.usage) {
+            tokens.input += Number(ev.message.usage.input_tokens || 0);
+          } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
+            thinkingIdx = blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 }) - 1;
+          } else if (ev.type === 'content_block_delta' && ev.delta) {
+            if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) {
+              if (thinkingIdx < 0) {
+                thinkingIdx = blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 }) - 1;
+              }
+              blocks[thinkingIdx].text += ev.delta.thinking;
+              pushSnap();
+            } else if (ev.delta.type === 'text_delta' && ev.delta.text) {
+              if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
+                blocks[thinkingIdx].status = 'done';
+                blocks[thinkingIdx].durationMs = Date.now() - blocks[thinkingIdx].startedAt;
+              }
+              if (textIdx < 0) textIdx = blocks.push({ type: 'text', text: '' }) - 1;
+              blocks[textIdx].text += ev.delta.text;
+              fullText += ev.delta.text;
+              pushSnap();
+            }
+          } else if (ev.type === 'message_delta' && ev.usage) {
+            tokens.output += Number(ev.usage.output_tokens || 0);
+          }
+        }
+      }
+    } else {
+      // OpenAI-compatible streaming (OpenAI, xAI, Gemini OpenAI endpoint, OpenRouter, DeepSeek, Ollama, Custom)
+      const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+      const messages = [];
+      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+      messages.push(...compactApiHistory(history));
+      messages.push({ role: 'user', content: prompt });
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (conn.apiKey) headers.Authorization = `Bearer ${conn.apiKey}`;
+      if (conn.provider === 'openrouter') {
+        headers['HTTP-Referer'] = process.env.WEBAPP_URL || 'https://virelia.local';
+        headers['X-Title'] = 'Virelia';
+      }
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        signal,
+        body: JSON.stringify({
+          model,
+          stream: true,
+          messages,
+        }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`${conn.label} HTTP ${res.status}: ${errText.slice(0, 300)}`);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          let ev;
+          try {
+            ev = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          if (ev.usage) {
+            tokens.input = Number(ev.usage.prompt_tokens || tokens.input);
+            tokens.output = Number(ev.usage.completion_tokens || tokens.output);
+          }
+          const delta = ev.choices?.[0]?.delta;
+          if (!delta) continue;
+          const reasoning = delta.reasoning_content || delta.reasoning;
+          if (reasoning) {
+            if (thinkingIdx < 0) {
+              thinkingIdx = blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 }) - 1;
+            }
+            blocks[thinkingIdx].text += reasoning;
+            pushSnap();
+          }
+          if (delta.content) {
+            if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
+              blocks[thinkingIdx].status = 'done';
+              blocks[thinkingIdx].durationMs = Date.now() - blocks[thinkingIdx].startedAt;
+            }
+            if (textIdx < 0) textIdx = blocks.push({ type: 'text', text: '' }) - 1;
+            blocks[textIdx].text += delta.content;
+            fullText += delta.content;
+            pushSnap();
+          }
+        }
+      }
+    }
+
+    if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
+      blocks[thinkingIdx].status = 'done';
+      blocks[thinkingIdx].durationMs = Date.now() - blocks[thinkingIdx].startedAt;
+    }
+
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    const output = fullText.trim() || '(no output)';
+    return {
+      ok: true,
+      agent: conn.id,
+      label: conn.label,
+      model,
+      cwd: '',
+      output,
+      trace: output,
+      blocks,
+      tokens,
+      elapsedSec,
+      sessionId: null,
+    };
+  } catch (err) {
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    return {
+      ok: false,
+      agent: conn.id,
+      label: conn.label,
+      model,
+      cwd: '',
+      output: err.name === 'AbortError' ? 'Cancelled by user.' : err.message,
+      trace: err.message,
+      blocks,
+      tokens,
+      elapsedSec,
+      sessionId: null,
+    };
+  }
+}
+
+export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) {
+  if (!conn) throw new Error('Connection not found');
+  const tier = opts.tier || 'balanced';
+  const budgetProfile = opts.budgetProfile || 'eco';
+  if (conn.kind === 'cli') {
+    const fullPrompt = opts.systemPrompt ? `[Instructions]\n${opts.systemPrompt}\n\n[User Request]\n${prompt}` : prompt;
+    const spec = resolveTierModel(conn.cliAgent, tier, budgetProfile);
+    const res = await runAgent(conn.cliAgent, fullPrompt, cwd, {
+      signal: opts.signal,
+      readOnly: opts.readOnly,
+      sessionId: opts.sessionId,
+      cliHome: opts.cliHome,
+      server: opts.server,
+      model: opts.model || spec.model,
+      effort: opts.effort || spec.effort,
+      tier: spec.tier,
+      onProgress: opts.onProgress,
+    });
+    return { ...res, connId: conn.id, label: conn.label, tier: spec.tier, effort: spec.effort, model: res.model || spec.model };
+  }
+  const effectiveConn =
+    tier === 'fast' && conn.fastModel
+      ? { ...conn, model: conn.fastModel }
+      : tier === 'deep' && conn.deepModel
+        ? { ...conn, model: conn.deepModel }
+        : conn;
+  const res = await runApiProvider(effectiveConn, prompt, opts);
+  return { ...res, connId: conn.id, label: conn.label, tier, effort: tier };
+}
+
+export async function testConnection(conn, cliHome = '/root') {
+  const t0 = Date.now();
+  if (!conn) return { ok: false, error: 'Connection not found' };
+  if (conn.kind === 'cli') {
+    const auth = checkCliAuthStatus(conn.cliAgent, cliHome);
+    if (!auth.connected) {
+      return { ok: false, latencyMs: Date.now() - t0, error: `${conn.label}: not signed in yet. Click Connect subscription.` };
+    }
+    try {
+      const runner = RUNNERS[conn.cliAgent];
+      const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, env: envForCliHome(cliHome) });
+      return { ok: true, latencyMs: Date.now() - t0, detail: `${auth.detail} (${stdout.trim().split('\n')[0]})` };
+    } catch (err) {
+      return { ok: false, latencyMs: Date.now() - t0, error: err.message };
+    }
+  }
+
+  try {
+    const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
+    const model = conn.model || 'gpt-4.1';
+    if (conn.kind === 'anthropic') {
+      const url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'anthropic-version': '2023-06-01',
+          ...(conn.apiKey ? { 'x-api-key': conn.apiKey } : {}),
+        },
+        signal: AbortSignal.timeout(15_000),
+        body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: 'user', content: 'Reply OK' }] }),
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        return { ok: false, latencyMs: Date.now() - t0, error: `HTTP ${res.status}: ${txt.slice(0, 180)}` };
+      }
+      return { ok: true, latencyMs: Date.now() - t0, detail: `Connected (${model})` };
+    }
+
+    const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (conn.apiKey) headers.Authorization = `Bearer ${conn.apiKey}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: 'user', content: 'Reply OK' }] }),
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      return { ok: false, latencyMs: Date.now() - t0, error: `HTTP ${res.status}: ${txt.slice(0, 180)}` };
+    }
+    return { ok: true, latencyMs: Date.now() - t0, detail: `Connected (${model})` };
+  } catch (err) {
+    return { ok: false, latencyMs: Date.now() - t0, error: err.message };
+  }
+}
+
+export function parseDynamicPlan(raw, validIds) {
+  const match = String(raw || '').match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    const obj = JSON.parse(match[0]);
+    if (!['single', 'parallel', 'pipeline'].includes(obj.strategy)) return null;
+    if (!Array.isArray(obj.steps) || !obj.steps.length) return null;
+    const steps = obj.steps
+      .filter((s) => validIds.has(s?.agent) && typeof s?.task === 'string' && s.task.trim())
+      .slice(0, 4)
+      .map((s) => ({
+        agent: s.agent,
+        task: s.task.trim(),
+        tier: ['fast', 'balanced', 'deep'].includes(s.tier) ? s.tier : null,
+      }));
+    if (!steps.length) return null;
+    return { strategy: obj.strategy, reason: String(obj.reason || ''), steps };
+  } catch {
+    return null;
+  }
+}
+
+function pickBestWorkerForDomain(activeWorkers, domain) {
+  const matchers = {
+    media: [(w) => w.cliAgent === 'grok', (w) => w.provider === 'xai'],
+    research: [(w) => w.role === 'research', (w) => w.cliAgent === 'grok'],
+    ops: [(w) => w.cliAgent === 'codex', (w) => w.role === 'coding', (w) => w.cliAgent === 'grok'],
+    code: [(w) => w.cliAgent === 'codex', (w) => w.role === 'coding', (w) => w.role === 'architecture', (w) => w.cliAgent === 'claude'],
+    general: [(w) => w.cliAgent === 'grok', (w) => w.role === 'general', (w) => w.role === 'research'],
+  };
+  for (const fn of matchers[domain] || matchers.general) {
+    const hit = activeWorkers.find(fn);
+    if (hit) return hit;
+  }
+  return activeWorkers[0];
+}
+
+export function isStickyFollowUp(goal) {
+  const text = String(goal || '').trim();
+  if (!text || text.length > 170) return false;
+  const lower = text.toLowerCase();
+  if (/\b(generate|create|draw)\b[\s\S]{0,30}\b(photo|image|video)\b/.test(lower)) return false;
+  return /^(and |now |also |ok |okay |yes|no|great|nice|thanks|why|how|wait|make it|fix it|fix that|do it|do that|try again|continue|go ahead|explain|update it|shorter|longer|darker|lighter|more |less |add |change |remove |push |commit |test |run it)/i.test(
+    lower,
+  ) || /\b(it|that|this|above|previous|same)\b/.test(lower);
+}
+
+export async function orchestrateDynamic(
+  goal,
+  cwd,
+  {
+    connections = [],
+    orchestrator = {},
+    history = [],
+    sessions = {},
+    lastWorkerId = null,
+    forceTier = null,
+    server = null,
+    readOnly = false,
+    cliHome = '/root',
+    signal,
+    onPlan,
+    onStep,
+  } = {},
+) {
+  const isRemoteServer = server && server.type === 'ssh' && server.host;
+  const enabled = connections.filter(
+    (c) => c.enabled && (c.kind !== 'cli' || isRemoteServer || checkCliAuthStatus(c.cliAgent, cliHome).connected),
+  );
+  if (!enabled.length) {
+    return {
+      plan: { strategy: 'single', tier: 'fast', reason: 'No active connections', steps: [] },
+      results: [],
+      final: 'No connected AI providers or subscriptions yet. Open the **Connections** tab to sign in with a subscription or add an API key.',
+      sessions: { ...sessions },
+      lastWorkerId: null,
+    };
+  }
+
+  const byId = new Map(enabled.map((c) => [c.id, c]));
+  const workers = (orchestrator.workerIds || []).map((id) => byId.get(id)).filter(Boolean);
+  const activeWorkers = workers.length ? workers : enabled;
+  const planner = byId.get(orchestrator.plannerId) || activeWorkers[0];
+  const configuredFallbacks = (orchestrator.fallbackIds || []).map((id) => byId.get(id)).filter(Boolean);
+  // Universal failover: configured fallbacks first, then any other healthy active worker
+  const fallbackPool = [
+    ...configuredFallbacks,
+    ...activeWorkers.filter((w) => !configuredFallbacks.some((f) => f.id === w.id)),
+  ];
+  const systemPrompt = orchestrator.systemPrompt || '';
+  const budgetProfile = forceTier === 'fast' ? 'always_fast' : forceTier === 'deep' ? 'deep' : orchestrator.budgetProfile || 'eco';
+  const skipPlannerEnabled = orchestrator.skipPlannerOnSimple !== false;
+  const nextSessions = { ...sessions };
+
+  const classification = classifyTaskComplexity(goal, { budgetProfile, skipPlannerEnabled });
+  if (forceTier && ['fast', 'balanced', 'deep'].includes(forceTier)) {
+    classification.tier = forceTier;
+  }
+
+  const runWithFallback = async (conn, taskPrompt, stepTier) => {
+    const effectiveTier = forceTier || stepTier || classification.tier;
+    const sessKey = conn.kind === 'cli' ? conn.cliAgent : conn.id;
+    let res = await runConnection(conn, taskPrompt, cwd, {
+      signal,
+      readOnly,
+      cliHome,
+      server,
+      history,
+      systemPrompt,
+      tier: effectiveTier,
+      budgetProfile,
+      sessionId: nextSessions[sessKey] || null,
+      onProgress: (t, snap) => onStep && onStep(conn.label, t, snap),
+    });
+    if (res.sessionId) nextSessions[sessKey] = res.sessionId;
+    if (!res.ok && !signal?.aborted) {
+      for (const fb of fallbackPool) {
+        if (fb.id === conn.id) continue;
+        if (onStep) await onStep(fb.label, `${conn.label} unavailable, failing over to ${fb.label}...`, null);
+        const fbKey = fb.kind === 'cli' ? fb.cliAgent : fb.id;
+        res = await runConnection(fb, taskPrompt, cwd, {
+          signal,
+          readOnly,
+          cliHome,
+          server,
+          history,
+          systemPrompt,
+          tier: effectiveTier,
+          budgetProfile,
+          sessionId: nextSessions[fbKey] || null,
+          onProgress: (t, snap) => onStep && onStep(fb.label, t, snap),
+        });
+        if (res.sessionId) nextSessions[fbKey] = res.sessionId;
+        if (res.ok) break;
+      }
+    }
+    return res;
+  };
+
+  let plan;
+  const stickyConn = lastWorkerId ? byId.get(lastWorkerId) : null;
+
+  if (orchestrator.strategy === 'parallel' && activeWorkers.length > 1) {
+    plan = {
+      strategy: 'parallel',
+      tier: classification.tier,
+      reason: `Parallel council (${classification.tier} tier) across ${activeWorkers.map((w) => w.label).join(', ')}`,
+      steps: activeWorkers.slice(0, 4).map((w) => ({ agent: w.id, label: w.label, tier: classification.tier, task: goal })),
+    };
+  } else if (orchestrator.strategy === 'pipeline') {
+    const pipeWorkers = (orchestrator.pipelineIds || []).map((id) => byId.get(id)).filter(Boolean);
+    const chosen = pipeWorkers.length ? pipeWorkers : activeWorkers.slice(0, 2);
+    plan = {
+      strategy: 'pipeline',
+      tier: classification.tier,
+      reason: `Custom pipeline (${classification.tier} tier): ${chosen.map((w) => w.label).join(' -> ')}`,
+      steps: chosen.map((w, idx) => ({
+        agent: w.id,
+        label: w.label,
+        tier: idx === 0 && chosen.length > 1 ? 'fast' : classification.tier,
+        task: idx === 0 ? goal : `Continue and verify the previous step's work for this goal:\n${goal}`,
+      })),
+    };
+  } else if (activeWorkers.length === 1) {
+    plan = {
+      strategy: 'single',
+      tier: classification.tier,
+      fastPath: true,
+      reason: `${classification.reason} -> ${activeWorkers[0].label}`,
+      steps: [{ agent: activeWorkers[0].id, label: activeWorkers[0].label, tier: classification.tier, task: goal }],
+    };
+  } else if (stickyConn && skipPlannerEnabled && classification.domain !== 'multi' && isStickyFollowUp(goal)) {
+    // Sticky follow-up: preserve warm CLI session & prompt cache!
+    plan = {
+      strategy: 'single',
+      tier: classification.tier,
+      fastPath: true,
+      sticky: true,
+      reason: `Sticky follow-up on warm ${stickyConn.label} session (${classification.tier} tier)`,
+      steps: [{ agent: stickyConn.id, label: stickyConn.label, tier: classification.tier, task: goal }],
+    };
+  } else if (classification.skipPlanner) {
+    const chosen = pickBestWorkerForDomain(activeWorkers, classification.domain);
+    plan = {
+      strategy: 'single',
+      tier: classification.tier,
+      fastPath: true,
+      reason: `${classification.reason} -> ${chosen.label}`,
+      steps: [{ agent: chosen.id, label: chosen.label, tier: classification.tier, task: goal }],
+    };
+  } else {
+    if (onStep) await onStep(planner.label, `Planning (${classification.tier} task) with fast planner...`, null);
+    const workerDesc = activeWorkers
+      .map((w) => `- ${w.id} (${w.label}, kind=${w.kind}, role=${w.role})`)
+      .join('\n');
+    const plannerPrompt =
+      `You are the Token-Efficient AI Orchestrator. Pick the cheapest sufficient plan using ONLY these worker IDs.\n` +
+      `Tier rules: use "fast" for simple lookups/research/summaries, "balanced" for normal coding/features, and "deep" ONLY for hard architecture/security/multi-system bugs.\n` +
+      `Available workers:\n${workerDesc}\n\n` +
+      `Reply ONLY with valid JSON (no markdown):\n` +
+      `{"strategy":"single"|"parallel"|"pipeline","reason":"short reason","steps":[{"agent":"<worker_id>","tier":"fast"|"balanced"|"deep","task":"concise sub-prompt"}]}\n\n` +
+      `User request:\n${goal}`;
+    const planRes = await runConnection(planner, plannerPrompt, cwd, {
+      signal,
+      readOnly: true,
+      cliHome,
+      tier: 'fast',
+      budgetProfile: 'always_fast',
+    });
+    const parsed = parseDynamicPlan(planRes.output, new Set(activeWorkers.map((w) => w.id)));
+    if (parsed) {
+      plan = {
+        ...parsed,
+        tier: classification.tier,
+        steps: parsed.steps.map((s) => ({
+          ...s,
+          tier: forceTier || s.tier || classification.tier,
+          label: byId.get(s.agent)?.label || s.agent,
+        })),
+      };
+    } else {
+      const chosen = pickBestWorkerForDomain(activeWorkers, classification.domain);
+      plan = {
+        strategy: 'single',
+        tier: classification.tier,
+        reason: `${classification.reason} -> ${chosen.label}`,
+        steps: [{ agent: chosen.id, label: chosen.label, tier: classification.tier, task: goal }],
+      };
+    }
+  }
+
+  if (onPlan) await onPlan(plan);
+  if (signal?.aborted) return { plan, results: [], final: 'Cancelled.', sessions: nextSessions, lastWorkerId };
+
+  let results = [];
+  if (plan.strategy === 'parallel' && plan.steps.length > 1) {
+    results = await Promise.all(
+      plan.steps.map((s) => {
+        const conn = byId.get(s.agent) || activeWorkers[0];
+        return runWithFallback(conn, s.task, s.tier);
+      }),
+    );
+  } else {
+    let prev = '';
+    for (let i = 0; i < plan.steps.length; i++) {
+      if (signal?.aborted) break;
+      const step = plan.steps[i];
+      const conn = byId.get(step.agent) || activeWorkers[0];
+      const stepPrompt = prev
+        ? `${step.task}\n\nConcise handoff from previous step:\n${compressHandoff(prev)}`
+        : step.task;
+      const r = await runWithFallback(conn, stepPrompt, step.tier);
+      results.push(r);
+      prev = r.output;
+    }
+  }
+
+  const finalWorkerId = results[results.length - 1]?.connId || lastWorkerId || null;
+
+  if (results.length === 1) {
+    return { plan, results, final: results[0].output, sessions: nextSessions, lastWorkerId: finalWorkerId };
+  }
+
+  if (onStep) await onStep(planner.label, `Synthesizing final answer (fast tier)...`, null);
+  const combined = results.map((r) => `## ${r.label || r.agent} (${r.ok ? 'ok' : 'err'})\n${compressHandoff(r.output, 3200)}`).join('\n\n');
+  const synth = await runConnection(
+    planner,
+    `Synthesize these outputs into one clear, accurate final answer.\n\nOriginal request:\n${goal}\n\nOutputs:\n${combined}`,
+    cwd,
+    { signal, readOnly: true, cliHome, systemPrompt, tier: 'fast', budgetProfile: 'always_fast' },
+  );
+  return { plan, results, final: synth.ok ? synth.output : combined, sessions: nextSessions, lastWorkerId: finalWorkerId };
+}

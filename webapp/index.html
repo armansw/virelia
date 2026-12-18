@@ -1,0 +1,671 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#110e15" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Virelia" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <title>Virelia</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" />
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+    <!-- Streamlined 3-Item Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Workspace navigation">
+      <div class="sidebar-head">
+        <div class="brand-row">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M3.2 4.5 11.4 19.8 14.3 14.4 8.7 4.5H3.2Z" fill="currentColor" />
+              <path d="M11.6 4.5 15.6 11.8 19.6 4.5H16.6L15.6 6.4 14.6 4.5H11.6Z" fill="currentColor" opacity="0.65" />
+              <path d="M16.1 13.4 20.8 4.5H18.1L14.7 10.9 16.1 13.4Z" fill="currentColor" />
+            </svg>
+          </span>
+          <span class="brand-name">Virelia</span>
+          <span id="conn-pill" class="conn-pill" title="Live stream connection">
+            <span class="status-dot"></span>
+            <span class="conn-label">Live</span>
+          </span>
+        </div>
+
+        <div class="sidebar-cta-row">
+          <button id="btn-new-session" class="btn btn-primary new-chat-btn" type="button" title="Start a new conversational chat">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>
+            <span>New chat</span>
+          </button>
+          <button id="btn-new-workspace-session" class="btn btn-secondary new-sess-btn" type="button" title="Open Code workspace" aria-label="New code session">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.2 6.8 8 2.8 11.8M8.2 11.8h5"/></svg>
+          </button>
+        </div>
+
+        <nav class="side-nav" aria-label="Primary navigation">
+          <button class="side-nav-item is-active" data-view="chat" type="button">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v7.5H6.2L3 13.5V11H2.5V3.5Z"/></svg>
+            <span>Chat</span>
+          </button>
+          <button class="side-nav-item" data-view="code" type="button">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M5 6.5 7.5 8.5 5 10.5M9 10.5h2.5"/></svg>
+            <span>Code</span>
+            <span id="nav-sessions-badge" class="nav-count">0</span>
+          </button>
+          <button class="side-nav-item" data-view="connections" type="button">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="4" cy="8" r="2"/><circle cx="12" cy="4.2" r="2"/><circle cx="12" cy="11.8" r="2"/><path d="M5.8 7.1 10.2 5M5.8 8.9 10.2 11"/></svg>
+            <span>Connections</span>
+            <span id="nav-conns-badge" class="nav-count">0</span>
+          </button>
+          <button class="side-nav-item" data-view="settings" type="button">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 4.5h10M3 8h10M3 11.5h10"/><circle cx="6" cy="4.5" r="1.5" fill="var(--surface)"/><circle cx="10.5" cy="8" r="1.5" fill="var(--surface)"/><circle cx="5.5" cy="11.5" r="1.5" fill="var(--surface)"/></svg>
+            <span>Settings</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-sessions-wrap">
+        <div class="sidebar-filter-tabs" role="tablist" aria-label="Filter recent threads">
+          <button class="side-filter-tab is-active" data-side-kind="chat" type="button" role="tab">Chats</button>
+          <button class="side-filter-tab" data-side-kind="session" type="button" role="tab">Code</button>
+        </div>
+        <div class="sidebar-section-bar">
+          <input id="session-search" class="search-input" type="search" placeholder="Search chats..." autocomplete="off" aria-label="Filter threads" />
+        </div>
+        <div id="session-list" class="session-list" role="list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="user-foot">
+          <div class="user-identity">
+            <span id="user-avatar" class="user-avatar" aria-hidden="true">A</span>
+            <div class="user-info">
+              <div id="user-badge" class="user-badge">Loading...</div>
+              <div id="agent-health-row" class="user-sub"></div>
+            </div>
+          </div>
+          <div class="user-foot-actions">
+            <button id="btn-exit-sandbox" class="btn btn-danger btn-sm" type="button" hidden>Exit</button>
+            <button id="btn-theme" class="icon-btn icon-btn-round" type="button" title="Toggle dark or light theme" aria-label="Toggle theme">
+              <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="3.1"/><path d="M8 1.5v1.4M8 13.1v1.4M1.5 8h1.4M13.1 8h1.4M3.4 3.4l1 1M11.6 11.6l1 1M12.6 3.4l-1 1M4.4 11.6l-1 1" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-sidebar" class="circle-btn mobile-only" type="button" aria-label="Open navigation">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4.5 7.5h11M4.5 12.5h6.5"/></svg>
+          </button>
+          <button id="btn-back-sessions" class="dir-chip session-only-el" type="button" title="Back to Code sessions">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
+            <span>Code</span>
+          </button>
+          <input id="session-title-input" class="session-title-input" type="text" value="Virelia" aria-label="Thread title" />
+          <button id="btn-server" class="dir-chip server-chip session-only-el" type="button" title="Select target execution server">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg>
+            <span id="server-label">Local VPS</span>
+          </button>
+          <button id="btn-dir" class="dir-chip mono session-only-el" type="button" title="Change working directory">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5Z"/></svg>
+            <span id="dir-label">/root</span>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <span id="session-meta-sub" class="token-summary mono"></span>
+          <div class="topbar-capsule">
+            <button id="btn-quick-search" class="capsule-btn" type="button" title="Search &amp; quick switch (Cmd/Ctrl+K)" aria-label="Search">
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><circle cx="9.2" cy="9.2" r="5.4"/><path d="m13.5 13.5 3.4 3.4"/></svg>
+            </button>
+            <span class="capsule-divider" aria-hidden="true"></span>
+            <button id="btn-session-info" class="capsule-btn" type="button" title="Thread details, Git diff, Export &amp; native IDs" aria-label="Thread details">
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="M10 9.1v4.2M10 6.6h.01"/></svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div class="workspace-sheet">
+
+      <!-- Auth / Invite Gate -->
+      <div id="auth-gate" class="auth-gate" hidden>
+        <div class="auth-box">
+          <div class="auth-brand">
+            <span class="brand-mark brand-mark-lg">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <path d="M3.2 4.5 11.4 19.8 14.3 14.4 8.7 4.5H3.2Z" fill="currentColor" />
+                <path d="M11.6 4.5 15.6 11.8 19.6 4.5H16.6L15.6 6.4 14.6 4.5H11.6Z" fill="currentColor" opacity="0.65" />
+                <path d="M16.1 13.4 20.8 4.5H18.1L14.7 10.9 16.1 13.4Z" fill="currentColor" />
+              </svg>
+            </span>
+            <h2 id="auth-title">Welcome to Virelia</h2>
+          </div>
+          <p id="auth-message">Open Virelia from your configured Telegram bot, or send <code>/app</code> in chat for a browser link.</p>
+          <form id="invite-form" class="invite-form" hidden>
+            <label class="field">
+              <span>Invite code</span>
+              <input id="invite-code-input" class="mono" type="text" placeholder="e.g. A1B2C3D4" autocomplete="off" />
+            </label>
+            <button class="btn btn-primary btn-full" type="submit">Join with invite code</button>
+          </form>
+          <button id="btn-retry-auth" class="btn btn-secondary btn-full" type="button">Check access status</button>
+        </div>
+      </div>
+
+      <!-- View 1: Chats -->
+      <main id="view-chat" class="stage view-chat">
+        <div id="messages-scroll" class="messages-scroll">
+          <div id="messages-inner" class="messages-inner"></div>
+        </div>
+
+        <!-- Sculptural 4-Control Floating Composer -->
+        <div class="composer-wrap">
+          <div class="composer-card">
+            <div id="attachments-bar" class="attachments-bar" hidden></div>
+            <textarea
+              id="prompt-input"
+              class="prompt-input"
+              rows="1"
+              placeholder="Message Virelia"
+              aria-label="Message input"
+            ></textarea>
+
+            <div class="composer-foot">
+              <div class="composer-foot-left">
+                <button id="btn-attach" class="composer-circle-btn" type="button" title="Attach image, video, or file" aria-label="Attach file">
+                  <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 4.5v11M4.5 10h11"/></svg>
+                </button>
+                <input id="file-input" type="file" hidden />
+
+                <button id="btn-mode" class="composer-model-pill" type="button" title="Select AI agent &amp; model tier">
+                  <span id="mode-label" class="model-pill-primary">Auto</span>
+                  <span id="tier-label" class="model-pill-tier">Eco</span>
+                </button>
+
+                <button id="btn-shell-toggle" class="composer-circle-btn session-only-el" type="button" title="Run a direct bash command on the active server" aria-label="Toggle Shell mode">
+                  <code class="mono" style="font-size:0.84rem;font-weight:600">$_</code>
+                </button>
+
+                <button id="btn-safety" class="composer-pill-btn" type="button" title="Toggle Write or Read-Only access for this thread">
+                  <span class="safety-dot"></span>
+                  <span id="safety-label">Write</span>
+                </button>
+              </div>
+
+              <div class="composer-foot-right">
+                <button id="btn-voice" class="composer-circle-btn" type="button" title="Record voice note (local Whisper)" aria-label="Voice input">
+                  <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="7" y="2.8" width="6" height="9.2" rx="3"/><path d="M4.3 9.8a5.7 5.7 0 0 0 11.4 0M10 15.5v2.2"/></svg>
+                  <span id="voice-label" class="sr-only">Voice</span>
+                </button>
+
+                <button id="btn-send" class="btn-send" type="button" aria-label="Send message">
+                  <svg id="icon-send" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15.5V4.5M5.2 9.3 10 4.5l4.8 4.8"/></svg>
+                  <svg id="icon-stop" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" hidden><rect x="3" y="3" width="10" height="10" rx="2.5"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- View 2: Dedicated Code Section (Direct Code Composer + Sessions List) -->
+      <section id="view-code" class="stage panel-stage" hidden>
+        <div class="panel-container code-stage-container">
+          <div class="code-hero">
+            <div class="code-hero-head">
+              <div class="code-title-row">
+                <span class="code-emblem" aria-hidden="true">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3.2"/><path d="m9.2 9.5-2.5 2.5 2.5 2.5M14.8 9.5l2.5 2.5-2.5 2.5M12.8 8.8l-1.6 6.4"/></svg>
+                </span>
+                <h2>Code</h2>
+              </div>
+              <div class="code-target-pills">
+                <button id="btn-code-server" class="dir-chip server-chip" type="button" title="Select target server for new Code session">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg>
+                  <span id="code-server-label">Local VPS</span>
+                </button>
+                <button id="btn-code-dir" class="dir-chip mono" type="button" title="Select repository or working directory">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5Z"/></svg>
+                  <span id="code-dir-label">/root</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Sculptural Direct Code Composer -->
+            <form id="code-composer-form" class="composer-card code-composer-card">
+              <textarea
+                id="code-prompt-input"
+                class="prompt-input"
+                rows="2"
+                placeholder="Ask Virelia to inspect, refactor, debug, or deploy..."
+                aria-label="Start a new code session"
+              ></textarea>
+              <div class="composer-foot">
+                <div class="composer-foot-left">
+                  <button id="btn-code-mode" class="composer-model-pill" type="button" title="Select coding agent &amp; model tier">
+                    <span id="code-mode-label" class="model-pill-primary">Auto</span>
+                    <span id="code-tier-label" class="model-pill-tier">Eco</span>
+                  </button>
+                  <button id="btn-code-safety" class="composer-pill-btn" type="button" title="Toggle Write or Read-Only mode for new session">
+                    <span class="safety-dot"></span>
+                    <span id="code-safety-label">Write</span>
+                  </button>
+                </div>
+                <div class="composer-foot-right">
+                  <button id="btn-code-launch" class="btn-send" type="submit" aria-label="Start code session">
+                    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15.5V4.5M5.2 9.3 10 4.5l4.8 4.8"/></svg>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <div class="code-sessions-section">
+            <div class="code-sessions-bar">
+              <div class="code-sessions-bar-left">
+                <h3>Sessions</h3>
+                <div id="sessions-filter-bar" class="preset-chips"></div>
+              </div>
+              <input id="sessions-page-search" class="search-input sessions-search-input" type="search" placeholder="Filter sessions, repos, CLI IDs..." autocomplete="off" />
+            </div>
+
+            <div id="sessions-dashboard-list" class="code-sessions-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Connections -->
+      <section id="view-connections" class="stage panel-stage" hidden>
+        <div class="panel-container">
+          <div class="panel-header">
+            <div>
+              <h2>Connections</h2>
+              <p class="panel-sub">Manage all 4 AI subscriptions, remote SSH execution servers, and encrypted API keys (AES-256-GCM).</p>
+            </div>
+            <button id="btn-refresh-conns" class="btn btn-secondary" type="button">Refresh</button>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-head-row">
+              <div>
+                <h3>AI Subscriptions</h3>
+                <p class="panel-sub">All 4 subscriptions together — Grok Build, Codex CLI (ChatGPT), Claude Code, and Antigravity. Zero API billing.</p>
+              </div>
+            </div>
+            <div id="cli-conns-list" class="stack-list"></div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-head-row">
+              <div>
+                <h3>Servers &amp; Execution Nodes</h3>
+                <p class="panel-sub">Connect any Linux VPS or machine over SSH so Virelia can run agents, Shell, and Git diff across multiple servers.</p>
+              </div>
+              <button id="btn-toggle-server-form" class="btn btn-primary btn-sm" type="button">+ Add SSH server</button>
+            </div>
+
+            <div id="server-auth-box" class="oauth-box" hidden>
+              <div><strong>Authorize Virelia on your server:</strong> run this one-liner once on the remote server, then click Test.</div>
+              <pre id="server-auth-cmd" class="tool-pre"></pre>
+              <div class="oauth-code-row">
+                <button id="btn-copy-server-auth" class="btn btn-primary btn-sm" type="button">Copy command</button>
+                <button id="btn-probe-new-server" class="btn btn-secondary btn-sm" type="button">Test SSH now</button>
+                <button id="btn-dismiss-server-auth" class="btn btn-secondary btn-sm" type="button">Done</button>
+              </div>
+            </div>
+
+            <form id="server-form" class="conn-form" hidden>
+              <div class="form-grid">
+                <label class="field">
+                  <span>Server name</span>
+                  <input id="srv-label" type="text" placeholder="e.g. Production VPS / GPU Box" required />
+                </label>
+                <label class="field">
+                  <span>Host / IP address</span>
+                  <input id="srv-host" class="mono" type="text" placeholder="e.g. 203.0.113.10 or prod.example.com" required />
+                </label>
+                <label class="field">
+                  <span>SSH username</span>
+                  <input id="srv-user" class="mono" type="text" value="root" placeholder="root" required />
+                </label>
+                <label class="field">
+                  <span>SSH port</span>
+                  <input id="srv-port" class="mono" type="number" min="1" max="65535" value="22" required />
+                </label>
+                <label class="field field-span-2">
+                  <span>Default working directory</span>
+                  <input id="srv-cwd" class="mono" type="text" value="/root" placeholder="/root or /srv/apps" required />
+                </label>
+                <div class="field-span-2">
+                  <label class="worker-check">
+                    <div class="worker-check-left">
+                      <div>
+                        <div class="picker-option-title">Auto-generate Virelia Ed25519 SSH key (Recommended)</div>
+                        <div class="picker-option-sub">Creates a dedicated encrypted keypair and gives you a 1-line <code>authorized_keys</code> setup command.</div>
+                      </div>
+                    </div>
+                    <span class="switch">
+                      <input type="checkbox" id="srv-gen-key" checked />
+                      <span class="switch-track"></span>
+                    </span>
+                  </label>
+                </div>
+                <label id="srv-privkey-wrap" class="field field-span-2" hidden>
+                  <span>SSH Private Key (encrypted at rest with AES-256-GCM)</span>
+                  <textarea id="srv-privkey" class="text-area-field mono" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+                </label>
+              </div>
+              <div class="form-actions">
+                <button class="btn btn-primary" type="submit" id="btn-save-server">Save server</button>
+                <button class="btn btn-secondary" type="button" id="btn-cancel-server">Cancel</button>
+              </div>
+            </form>
+
+            <div id="servers-list" class="stack-list"></div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-head-row">
+              <div>
+                <h3>API Keys &amp; Custom Endpoints</h3>
+                <p class="panel-sub">Optional pay-per-token providers (OpenAI, Anthropic, xAI, Gemini, OpenRouter, DeepSeek, or local Ollama endpoints).</p>
+              </div>
+            </div>
+
+            <div id="preset-chips" class="preset-chips"></div>
+
+            <form id="api-conn-form" class="conn-form">
+              <input id="conn-edit-id" type="hidden" value="" />
+              <div class="form-grid">
+                <label class="field">
+                  <span>Display name</span>
+                  <input id="conn-label" type="text" placeholder="e.g. My OpenRouter" required />
+                </label>
+                <label class="field">
+                  <span>API format</span>
+                  <select id="conn-kind">
+                    <option value="openai_compat">OpenAI-Compatible (/chat/completions)</option>
+                    <option value="anthropic">Anthropic (/v1/messages)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Model ID</span>
+                  <input id="conn-model" class="mono" type="text" placeholder="gpt-4.1 / claude-sonnet-4-5" required />
+                </label>
+                <label class="field">
+                  <span>Role</span>
+                  <select id="conn-role">
+                    <option value="general">General</option>
+                    <option value="planner">Planner / Brain</option>
+                    <option value="research">Research</option>
+                    <option value="coding">Coding</option>
+                    <option value="architecture">Architecture</option>
+                    <option value="review">Review</option>
+                  </select>
+                </label>
+                <label class="field field-span-2">
+                  <span>Base URL</span>
+                  <input id="conn-baseurl" class="mono" type="url" placeholder="https://api.openai.com/v1" required />
+                </label>
+                <label class="field field-span-2">
+                  <span>API key (encrypted at rest; leave blank when editing to keep existing)</span>
+                  <input id="conn-apikey" class="mono" type="password" placeholder="sk-..." autocomplete="new-password" />
+                </label>
+              </div>
+              <div class="form-actions">
+                <button class="btn btn-primary" type="submit" id="btn-save-conn">Save provider</button>
+                <button class="btn btn-secondary" type="button" id="btn-cancel-conn" hidden>Cancel edit</button>
+              </div>
+            </form>
+
+            <div id="api-conns-list" class="stack-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Unified Settings (Orchestrator · Schedules · Access) -->
+      <section id="view-settings" class="stage panel-stage" hidden>
+        <div class="panel-container">
+          <div class="panel-header">
+            <div>
+              <h2>Settings</h2>
+              <p class="panel-sub">Configure how Virelia routes models, saves tokens, runs schedules, and manages access.</p>
+            </div>
+            <div class="seg-tabs" role="tablist" aria-label="Settings sections">
+              <button class="seg-tab is-active" data-stab="orchestrator" type="button" role="tab">Orchestrator</button>
+              <button class="seg-tab" data-stab="schedules" type="button" role="tab">Schedules</button>
+              <button id="stab-admin" class="seg-tab" data-stab="admin" type="button" role="tab" hidden>Access</button>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Orchestrator & Usage -->
+          <div id="spanel-orchestrator" class="settings-panel">
+            <form id="orch-form" class="panel-section">
+              <h3>Routing strategy</h3>
+              <div class="strategy-grid">
+                <label class="strategy-card">
+                  <input type="radio" name="orch-strategy" value="auto" checked />
+                  <div>
+                    <div class="picker-option-title">Smart Auto</div>
+                    <div class="picker-option-sub">Picks the lightest model and routes single, parallel, or pipeline per prompt.</div>
+                  </div>
+                </label>
+                <label class="strategy-card">
+                  <input type="radio" name="orch-strategy" value="parallel" />
+                  <div>
+                    <div class="picker-option-title">Parallel Council</div>
+                    <div class="picker-option-sub">Queries active workers in parallel and synthesizes one answer.</div>
+                  </div>
+                </label>
+                <label class="strategy-card">
+                  <input type="radio" name="orch-strategy" value="pipeline" />
+                  <div>
+                    <div class="picker-option-title">Custom Pipeline</div>
+                    <div class="picker-option-sub">Chains selected workers in order with compressed handoffs.</div>
+                  </div>
+                </label>
+              </div>
+
+              <div class="form-grid">
+                <label class="field">
+                  <span>Token budget &amp; model tiering</span>
+                  <select id="orch-budget">
+                    <option value="eco">Eco Auto-Tier (Recommended: fast -> balanced -> deep)</option>
+                    <option value="always_fast">Always Fast (minimum token burn)</option>
+                    <option value="balanced">Balanced (medium default, deep on hard tasks)</option>
+                    <option value="deep">Deep (high-capability models)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Planner &amp; synthesizer brain</span>
+                  <select id="orch-planner"></select>
+                </label>
+                <label class="field">
+                  <span>Automatic fallback</span>
+                  <select id="orch-fallback"></select>
+                </label>
+                <label class="field">
+                  <span>Per-session token cap</span>
+                  <select id="orch-token-cap">
+                    <option value="0">Unlimited</option>
+                    <option value="150000">150k tokens (strict)</option>
+                    <option value="500000">500k tokens (recommended)</option>
+                    <option value="1000000">1M tokens</option>
+                  </select>
+                </label>
+              </div>
+
+              <label class="worker-check">
+                <div class="worker-check-left">
+                  <div>
+                    <div class="picker-option-title">Zero-token fast-path routing</div>
+                    <div class="picker-option-sub">Skip the Planner LLM call on obvious tasks and sticky follow-ups.</div>
+                  </div>
+                </div>
+                <span class="switch">
+                  <input type="checkbox" id="orch-skip-planner" checked />
+                  <span class="switch-track"></span>
+                </span>
+              </label>
+
+              <label class="worker-check">
+                <div class="worker-check-left">
+                  <div>
+                    <div class="picker-option-title">Telegram alert when long jobs finish</div>
+                    <div class="picker-option-sub">Send a Telegram push notification when a task takes over 15s or needs approval.</div>
+                  </div>
+                </div>
+                <span class="switch">
+                  <input type="checkbox" id="orch-notify-tg" checked />
+                  <span class="switch-track"></span>
+                </span>
+              </label>
+
+              <div>
+                <h3>Usage &amp; token savings</h3>
+                <div id="orch-usage-stats" class="stack-list" style="margin-top:10px"></div>
+              </div>
+
+              <div>
+                <h3>Active model tiers</h3>
+                <p class="panel-sub" style="margin-bottom:10px">Heavyweight models like fable and xhigh stay off by default.</p>
+                <div id="orch-tier-table" class="stack-list"></div>
+              </div>
+
+              <div>
+                <h3>Active workers</h3>
+                <p class="panel-sub" style="margin-bottom:10px">Choose which connected subscriptions and API keys Virelia can dispatch to.</p>
+                <div id="orch-workers-list" class="stack-list"></div>
+              </div>
+
+              <label class="field">
+                <span>Global orchestrator instructions (optional)</span>
+                <textarea id="orch-system" class="text-area-field" rows="3" placeholder="e.g. Cite file paths, keep responses concise, verify tests before finishing."></textarea>
+              </label>
+
+              <div class="form-actions">
+                <button class="btn btn-primary" type="submit">Save orchestrator settings</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Sub-tab: Schedules & Approvals -->
+          <div id="spanel-schedules" class="settings-panel" hidden>
+            <div class="panel-section">
+              <h3>Pending command approvals</h3>
+              <div id="approvals-list" class="stack-list"></div>
+            </div>
+            <div class="panel-section">
+              <h3>Recurring tasks</h3>
+              <form id="schedule-form" class="schedule-form">
+                <label class="field">
+                  <span>Every (minutes)</span>
+                  <input id="sched-minutes" type="number" min="5" value="60" required />
+                </label>
+                <label class="field field-grow">
+                  <span>Task prompt</span>
+                  <input id="sched-task" type="text" placeholder="Check systemd services and disk usage" required />
+                </label>
+                <button class="btn btn-primary" type="submit">Add schedule</button>
+              </form>
+              <div id="schedules-list" class="stack-list"></div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Users & Access (Admin only) -->
+          <div id="spanel-admin" class="settings-panel" hidden>
+            <div class="panel-section">
+              <div class="section-head-row">
+                <div>
+                  <h3>Registration policy</h3>
+                  <p class="panel-sub">Members get isolated workspaces and encrypted vaults; host VPS shell stays off unless granted.</p>
+                </div>
+                <button id="btn-try-sandbox" class="btn btn-primary" type="button">Try as new user</button>
+              </div>
+              <div class="policy-row">
+                <button class="btn btn-secondary" type="button" data-policy="invite" id="btn-policy-invite">Invite-Only (Safe)</button>
+                <button class="btn btn-secondary" type="button" data-policy="open" id="btn-policy-open">Open Registration</button>
+              </div>
+            </div>
+
+            <div class="panel-section">
+              <div class="section-head-row">
+                <div>
+                  <h3>Invite links</h3>
+                  <p class="panel-sub">Share an invite code or Telegram link so someone can enter with their own workspace.</p>
+                </div>
+                <button id="btn-create-invite" class="btn btn-primary" type="button">Generate invite</button>
+              </div>
+              <div id="invites-list" class="stack-list"></div>
+            </div>
+
+            <div class="panel-section">
+              <h3>Users</h3>
+              <div id="users-list" class="stack-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+      </div><!-- /.workspace-sheet -->
+
+      <!-- Native Mobile Bottom Dock -->
+      <nav class="bottom-dock" aria-label="Bottom navigation">
+        <button class="dock-btn is-active" data-view="chat" type="button" aria-label="Chat">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5H5l-2 2.5V6.5A2.5 2.5 0 0 1 5.5 4h9A2.5 2.5 0 0 1 17 6.5v5.5a2.5 2.5 0 0 1-2.5 2.5H8.5Z"/><path d="M17 9h1.5A2.5 2.5 0 0 1 21 11.5v7l-2-2h-5.5a2.5 2.5 0 0 1-2.5-2"/></svg>
+        </button>
+        <button class="dock-btn" data-view="code" type="button" aria-label="Code">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="m9.2 9.5-2.5 2.5 2.5 2.5M14.8 9.5l2.5 2.5-2.5 2.5M12.8 8.8l-1.6 6.4"/></svg>
+          <span id="dock-sessions-dot" class="dock-dot" hidden></span>
+        </button>
+        <button class="dock-btn" data-view="connections" type="button" aria-label="Connections">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9" rx="2.5"/><path d="M6.5 10.5V8a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v2.5M9.5 6V4.8a1.3 1.3 0 0 1 1.3-1.3h2.4a1.3 1.3 0 0 1 1.3 1.3V6"/></svg>
+        </button>
+        <button class="dock-btn" data-view="settings" type="button" aria-label="Settings">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="6.5" width="10.5" height="12.5" rx="2.2"/><path d="M9.5 6.5V5.2A2.2 2.2 0 0 1 11.7 3h5.6a2.2 2.2 0 0 1 2.2 2.2v9.6a2.2 2.2 0 0 1-2.2 2.2H15"/></svg>
+        </button>
+      </nav>
+    </div>
+  </div>
+
+  <!-- Popover / Dialog (Pickers, Session Inspector, Raw Job Log, Git Diff) -->
+  <dialog id="picker-dialog" class="picker-dialog">
+    <div class="dialog-head">
+      <h3 id="picker-title">Select</h3>
+      <button id="picker-close" class="icon-btn icon-btn-round" type="button" aria-label="Close">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div id="picker-body" class="dialog-body"></div>
+  </dialog>
+
+  <!-- Image Lightbox -->
+  <dialog id="lightbox-dialog" class="lightbox-dialog">
+    <div class="lightbox-bar">
+      <span id="lightbox-name" class="mono"></span>
+      <div class="lightbox-actions">
+        <a id="lightbox-download" class="btn btn-secondary btn-sm" download>Download</a>
+        <button id="lightbox-close" class="icon-btn icon-btn-round" type="button" aria-label="Close preview">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+    </div>
+    <img id="lightbox-img" alt="Generated media preview" />
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

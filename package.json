@@ -1,0 +1,25 @@
+{
+  "name": "virelia",
+  "version": "1.0.0",
+  "description": "Mobile-first multi-AI orchestrator & multi-server coding workspace (Telegram Mini App, PWA, and Bot) for Claude Code, Codex, Grok, Antigravity, and BYOK APIs.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node telegram-bot.mjs",
+    "test": "node --test tests/hub.test.mjs",
+    "check": "node --check agents.mjs && node --check vault.mjs && node --check webapp-server.mjs && node --check telegram-bot.mjs && node --check mcp-server.mjs && node --check webapp/app.js"
+  },
+  "keywords": [
+    "ai-orchestrator",
+    "claude-code",
+    "codex",
+    "grok",
+    "telegram-mini-app",
+    "pwa",
+    "ssh",
+    "multi-agent"
+  ]
+}

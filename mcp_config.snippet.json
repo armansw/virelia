@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "vps-agent-hub": {
+      "command": "ssh",
+      "args": [
+        "-o",
+        "BatchMode=yes",
+        "root@YOUR_VPS_HOST",
+        "node /opt/agent-hub/mcp-server.mjs"
+      ]
+    }
+  }
+}
