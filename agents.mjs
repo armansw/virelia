@@ -740,7 +740,7 @@ export function hasRepetitionLoop(text) {
 export function detectApprovalBlocked(text) {
   const s = String(text || '');
   if (!s) return false;
-  return /automatic approval\s+(?:rejected|denied|blocked)|approval\s+(?:was\s+)?(?:rejected|denied|blocked|required)|requires?\s+(?:(?:explicit|user|human|manual)\s+)*approval|blocked\s+by\s+(?:sandbox|approval|permission)|outside\s+the\s+(?:workspace|sandbox)\s+write/i.test(s);
+  return /automatic approval\s+(?:rejected|denied|blocked|failed)|approval\s+(?:was\s+)?(?:rejected|denied|blocked|failed|required)|requires?\s+(?:(?:explicit|user|human|manual)\s+)*approval|blocked\s+by\s+(?:sandbox|approval|permission)|outside\s+the\s+(?:workspace|sandbox)\s+write/i.test(s);
 }
 
 function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess } = {}) {
