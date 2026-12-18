@@ -45,6 +45,7 @@ test('detectApprovalBlocked catches headless Codex/Claude approval rejections', 
   assert.equal(detectApprovalBlocked('The website deployment is still blocked. Automatic approval rejected the production upload and server configuration change.'), true);
   assert.equal(detectApprovalBlocked('This action requires explicit user approval before modifying /etc/caddy/Caddyfile.'), true);
   assert.equal(detectApprovalBlocked('Retried. Automatic approval failed again before deployment could start.'), true);
+  assert.equal(detectApprovalBlocked('Retried. The approval system rejected the deployment again. No production changes were made.'), true);
   assert.equal(detectApprovalBlocked('Deployment completed cleanly and all checks passed.'), false);
 });
 
