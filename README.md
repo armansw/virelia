@@ -1,6 +1,6 @@
 # Virelia
 
-**Claude-Desktop-Style Multi-AI Orchestrator & Native Frameless Desktop App** — run **Uncensored Local Models** (DeepSeek-V4.1 749B, Qwen4-35B, Inkling-2-Mini via [deepseek-v41-6gb-ssd](https://github.com/armansw/deepseek-v41-6gb-ssd), plus Ollama, LM Studio, vLLM, llama.cpp), **AI Subscriptions** (Claude Code, Codex CLI, Grok Build, Antigravity), and **Cloud APIs** together in one unified deep-purple desktop app, standalone Web/PWA, or Telegram Mini App.
+**Claude-Desktop-Style Multi-AI Orchestrator & Native Frameless Desktop App** — run **Uncensored Local Models** (DeepSeek-V4.1 749B, Qwen4-35B, Inkling-2-Mini via [frontier-6gb-uncensored](https://github.com/armansw/frontier-6gb-uncensored), plus Ollama, LM Studio, vLLM, llama.cpp), **AI Subscriptions** (Claude Code, Codex CLI, Grok Build, Antigravity), and **Cloud APIs** together in one unified deep-purple desktop app, standalone Web/PWA, or Telegram Mini App.
 
 ---
 
@@ -16,7 +16,7 @@
   - **Code**: direct Code composer, target **Server** + **Repository** pills, 1-tap quick recipes, live tool & thinking timelines, `$_ Shell`, `Git diff` + **Stage & Commit**, and resumable native CLI session IDs.
 - **Mix Subscriptions + Local Models + Cloud APIs in One Orchestrator**
   - **AI Subscriptions**: OAuth device login for **Grok Build**, **Codex CLI**, **Claude Code**, plus **Antigravity** bridge.
-  - **Local Models**: Native integration with [`armansw/deepseek-v41-6gb-ssd`](https://github.com/armansw/deepseek-v41-6gb-ssd) (`http://127.0.0.1:8080`) plus 1-click **Scan local runtimes** for **Ollama**, **LM Studio**, **vLLM**, and **llama.cpp**.
+  - **Local Models**: Native integration with [`armansw/frontier-6gb-uncensored`](https://github.com/armansw/frontier-6gb-uncensored) (`http://127.0.0.1:8080`) plus 1-click **Scan local runtimes** for **Ollama**, **LM Studio**, **vLLM**, and **llama.cpp**.
   - **Cloud APIs**: AES-256-GCM encrypted BYOK vault with live **Fetch models** discovery.
 - **Universal Multi-Server Execution (`Local` + `SSH`)**
   - Add remote Linux/macOS servers inside the app with 1-click generated `ed25519` SSH keypairs, live `Test / Probe` (OS, RAM, Disk, installed CLIs), and 1-tap `Bootstrap CLIs`.
