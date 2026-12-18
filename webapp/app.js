@@ -562,6 +562,67 @@ function renderUserFooter() {
   $('agent-health-row').textContent = activeConns.length
     ? `${activeConns.length} active · ${remoteCount + 1} server${remoteCount ? 's' : ''}`
     : 'No providers connected';
+  renderSidebarServerSwitcher();
+}
+
+function renderSidebarServerSwitcher() {
+  const sel = $('sidebar-server-select');
+  const dot = $('sidebar-server-dot');
+  if (!sel) return;
+  const servers = (appState.servers || []).filter((s) => s.enabled !== false);
+  const preferred = appState.preferredServerId || localStorage.getItem('virelia_active_server') || 'local';
+  const curId = appState.activeSession?.serverId || preferred || 'local';
+  const activeSrv = servers.find((s) => s.id === curId) || servers[0] || null;
+  const effectiveId = activeSrv?.id || 'local';
+
+  const sig = servers.map((s) => `${s.id}:${s.label}`).join('|');
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig;
+    sel.innerHTML = servers
+      .map((s) => `<option value="${esc(s.id)}">${esc(s.label)}</option>`)
+      .join('');
+  }
+  if (sel.value !== effectiveId) sel.value = effectiveId;
+
+  if (dot) {
+    dot.classList.toggle('is-ssh', activeSrv?.type === 'ssh' && activeSrv?.lastProbe?.ok !== false);
+    dot.classList.toggle('is-warn', activeSrv?.type === 'ssh' && activeSrv?.lastProbe?.ok === false);
+  }
+
+  if (!sel.dataset.bound) {
+    sel.dataset.bound = '1';
+    sel.addEventListener('change', async () => {
+      const nextId = sel.value || 'local';
+      appState.preferredServerId = nextId;
+      try { localStorage.setItem('virelia_active_server', nextId); } catch {}
+      const srv = getServerById(nextId);
+      if (dot) {
+        dot.classList.toggle('is-ssh', srv?.type === 'ssh' && srv?.lastProbe?.ok !== false);
+        dot.classList.toggle('is-warn', srv?.type === 'ssh' && srv?.lastProbe?.ok === false);
+      }
+      if (appState.activeSession && (appState.activeSession.serverId || 'local') !== nextId) {
+        try {
+          const updated = await api(`/api/sessions/${appState.activeSession.id}`, {
+            method: 'PATCH',
+            json: { serverId: nextId },
+          });
+          if (updated?.session) {
+            appState.activeSession = updated.session;
+          } else {
+            appState.activeSession.serverId = nextId;
+          }
+          await refreshSessions(false);
+          renderTopbar();
+          renderSidebar();
+          showToast(`Server switched → ${srv?.label || nextId}`);
+        } catch (err) {
+          showToast(`Could not switch server: ${err.message}`);
+        }
+      } else {
+        showToast(`Default server → ${srv?.label || nextId}`);
+      }
+    });
+  }
 }
 
 function threadKind(s) {
@@ -1664,11 +1725,10 @@ async function createNewSession(kind = 'chat', customOpts = {}) {
   haptic('light');
   const isSess = kind === 'session';
   const targetKind = isSess ? 'session' : 'chat';
-  const serverId = isSess ? (customOpts.serverId || appState.activeSession?.serverId || 'local') : 'local';
+  const preferredSrv = appState.preferredServerId || localStorage.getItem('virelia_active_server') || 'local';
+  const serverId = customOpts.serverId || (isSess ? (appState.activeSession?.serverId || preferredSrv) : preferredSrv);
   const srv = getServerById(serverId);
-  const cwd = isSess
-    ? (customOpts.cwd || srv.defaultCwd || appState.user?.workspaceDir || '/root')
-    : (appState.user?.workspaceDir || '/root');
+  const cwd = customOpts.cwd || srv.defaultCwd || appState.user?.workspaceDir || '/root';
   const mode = customOpts.mode || 'auto';
   const readOnly = Boolean(customOpts.readOnly);
   const title = customOpts.title || (isSess ? `Session · ${shortDir(cwd)}` : 'New chat');

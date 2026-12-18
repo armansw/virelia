@@ -464,7 +464,7 @@ export function startWebAppServer(deps) {
     const store = getUserStore(user.id);
     const now = new Date().toISOString();
     const kind = opts.kind === 'chat' ? 'chat' : 'session';
-    const srv = resolveServerForUser(user, kind === 'chat' ? 'local' : opts.serverId || 'local');
+    const srv = resolveServerForUser(user, opts.serverId || 'local');
     const isRemote = srv && srv.type === 'ssh';
     const cwd = isRemote
       ? String(opts.cwd || srv.defaultCwd || '/root').trim()

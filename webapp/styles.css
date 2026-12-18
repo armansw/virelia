@@ -2872,3 +2872,51 @@ select.v-select-native {
   color: var(--muted);
   margin-bottom: 2px;
 }
+
+/* Sidebar target server switcher */
+.sidebar-server-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+}
+.sidebar-server-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+.sidebar-server-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--primary);
+  box-shadow: 0 0 7px oklch(0.655 0.215 302 / 0.65);
+  flex-shrink: 0;
+}
+.sidebar-server-dot.is-ssh {
+  background: #10b981;
+  box-shadow: 0 0 7px rgba(16, 185, 129, 0.65);
+}
+.sidebar-server-dot.is-warn {
+  background: #f59e0b;
+  box-shadow: 0 0 7px rgba(245, 158, 11, 0.55);
+}
+.sidebar-server-switch .v-select-wrap {
+  flex: 1;
+  min-width: 0;
+}
+.sidebar-server-switch .v-select-btn.is-compact {
+  height: 28px;
+  min-height: 28px;
+  background: var(--bg);
+}

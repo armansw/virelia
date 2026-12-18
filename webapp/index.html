@@ -17,7 +17,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=unified16" />
+  <link rel="stylesheet" href="/styles.css?v=unified17" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -85,6 +85,13 @@
       </div>
 
       <div class="sidebar-footer">
+        <div class="sidebar-server-switch" title="Choose which device/server commands and sessions run on">
+          <span class="sidebar-server-label">
+            <span id="sidebar-server-dot" class="sidebar-server-dot" aria-hidden="true"></span>
+            <span>Server</span>
+          </span>
+          <select id="sidebar-server-select" class="claude-model-select" aria-label="Active server"></select>
+        </div>
         <div class="user-foot">
           <div class="user-identity">
             <span id="user-avatar" class="user-avatar" aria-hidden="true">A</span>
@@ -837,6 +844,6 @@
     <div id="web-popover-list"></div>
   </div>
 
-  <script type="module" src="/app.js?v=unified16"></script>
+  <script type="module" src="/app.js?v=unified17"></script>
 </body>
 </html>
