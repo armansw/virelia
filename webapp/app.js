@@ -1663,6 +1663,7 @@ async function sendPrompt() {
 async function createNewSession(kind = 'chat', customOpts = {}) {
   haptic('light');
   const isSess = kind === 'session';
+  const targetKind = isSess ? 'session' : 'chat';
   const serverId = isSess ? (customOpts.serverId || appState.activeSession?.serverId || 'local') : 'local';
   const srv = getServerById(serverId);
   const cwd = isSess
@@ -1671,9 +1672,36 @@ async function createNewSession(kind = 'chat', customOpts = {}) {
   const mode = customOpts.mode || 'auto';
   const readOnly = Boolean(customOpts.readOnly);
   const title = customOpts.title || (isSess ? `Session · ${shortDir(cwd)}` : 'New chat');
+
+  // Reuse an existing empty chat/session instead of spawning duplicate blank rows
+  if (!customOpts.forceNew && !customOpts.title) {
+    const active = appState.activeSession;
+    const activeIsEmpty =
+      active &&
+      (active.kind || 'chat') === targetKind &&
+      (active.messages?.length || 0) === 0 &&
+      (!isSess || ((active.serverId || 'local') === serverId && active.cwd === cwd));
+    if (activeIsEmpty) {
+      if (appState.view !== 'chat') setView('chat');
+      $('prompt-input').focus();
+      return active;
+    }
+    const existingEmpty = (appState.sessions || []).find(
+      (s) =>
+        (s.kind || 'chat') === targetKind &&
+        Number(s.messageCount || 0) === 0 &&
+        (!isSess || ((s.serverId || 'local') === serverId && s.cwd === cwd))
+    );
+    if (existingEmpty) {
+      await selectSession(existingEmpty.id);
+      $('prompt-input').focus();
+      return existingEmpty;
+    }
+  }
+
   const { session } = await api('/api/sessions', {
     method: 'POST',
-    json: { kind: isSess ? 'session' : 'chat', serverId, cwd, mode, readOnly, title },
+    json: { kind: targetKind, serverId, cwd, mode, readOnly, title },
   });
   await refreshSessions(false);
   await selectSession(session.id);
