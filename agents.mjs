@@ -1,7 +1,8 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -1253,6 +1254,10 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
         if (t === 'auto' || t === '') return undefined;
         return t === 'off' ? 'none' : ['none', 'low', 'medium', 'high'].includes(t) ? t : undefined;
       })();
+      const isAgy = conn.provider === 'antigravity';
+      const agyEffort = isAgy && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking || '').toLowerCase())
+        ? String(thinking).toLowerCase()
+        : undefined;
       const res = await fetch(url, {
         redirect: 'error',
         method: 'POST',
@@ -1268,7 +1273,9 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
                 stream_options: { include_usage: true },
                 ...(violetEffort !== undefined ? { reasoning_effort: violetEffort } : {}),
               }
-            : {}),
+            : agyEffort
+              ? { reasoning_effort: agyEffort }
+              : {}),
           messages,
         }),
       });
@@ -1409,19 +1416,160 @@ export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) 
   return { ...res, connId: conn.id, label: conn.label, tier, effort: tier };
 }
 
-export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliAgent = '' } = {}) {
-  const cliKey = String(cliAgent || provider || '').toLowerCase();
-  if (!baseUrl && SUBSCRIPTION_MODELS[cliKey]) {
+async function discoverSubscriptionModels(cliKey, cliHome = null) {
+  const home = cliHome || process.env.HOME || homedir();
+  const safeReadJson = (p) => {
+    try {
+      return JSON.parse(readFileSync(p, 'utf8'));
+    } catch {
+      return null;
+    }
+  };
+  const env = {
+    ...envForCliHome(cliHome),
+    PATH: `${join(home, '.local', 'bin')}:${process.env.PATH || ''}`,
+  };
+
+  if (cliKey === 'codex') {
+    const cache = safeReadJson(join(home, '.codex', 'models_cache.json'));
+    const list = Array.isArray(cache?.models) ? cache.models : [];
+    const models = list
+      .filter((m) => m?.slug)
+      .map((m) => {
+        const efforts = Array.isArray(m.supported_reasoning_levels)
+          ? m.supported_reasoning_levels.map((r) => String(r.effort || r)).filter(Boolean)
+          : ['low', 'medium', 'high'];
+        return {
+          id: String(m.slug),
+          label: String(m.display_name || m.slug),
+          ownedBy: 'openai',
+          efforts,
+        };
+      });
+    if (models.length) {
+      return { ok: true, models, endpoint: 'cache:codex', source: 'live-cache' };
+    }
+  }
+
+  if (cliKey === 'claude') {
+    try {
+      const catDir = join(home, '.claude', 'cache', 'model-catalog');
+      const files = readdirSync(catDir)
+        .filter((f) => /-ccd?\.json$/.test(f))
+        .map((f) => ({ f, data: safeReadJson(join(catDir, f)) }))
+        .filter((x) => Array.isArray(x.data?.catalog?.config?.models) && x.data.catalog.config.models.length)
+        .sort((a, b) => Number(b.data?.fetchedAt || 0) - Number(a.data?.fetchedAt || 0));
+      if (files.length) {
+        const models = files[0].data.catalog.config.models
+          .filter((m) => m?.id)
+          .map((m) => {
+            const efforts = Array.isArray(m.runtime?.effort_levels)
+              ? m.runtime.effort_levels.map(String)
+              : Array.isArray(m.thinking?.effort_options)
+                ? m.thinking.effort_options.map((o) => String(o.id))
+                : ['low', 'medium', 'high'];
+            return {
+              id: String(m.id),
+              label: String(m.name || m.id),
+              ownedBy: 'anthropic',
+              efforts,
+            };
+          });
+        if (models.length) {
+          return { ok: true, models, endpoint: 'cache:claude', source: 'live-cache' };
+        }
+      }
+    } catch {
+      // ignore and fall back
+    }
+  }
+
+  if (cliKey === 'grok') {
+    try {
+      const bin = existsSync(join(home, '.local', 'bin', 'grok')) ? join(home, '.local', 'bin', 'grok') : 'grok';
+      const { stdout } = await execFileAsync(bin, ['models'], { timeout: 6_000, env });
+      const models = [];
+      for (const rawLine of String(stdout || '').split('\n')) {
+        const m = rawLine.match(/^\s*[*•-]\s+([A-Za-z0-9._:-]+)/);
+        if (m) {
+          models.push({
+            id: m[1],
+            label: m[1],
+            ownedBy: 'xai',
+            efforts: ['low', 'medium', 'high'],
+          });
+        }
+      }
+      if (models.length) {
+        return { ok: true, models, endpoint: 'cli:grok', source: 'live-cli' };
+      }
+    } catch {
+      // ignore and fall back
+    }
+  }
+
+  if (cliKey === 'antigravity') {
+    try {
+      const bin = existsSync(join(home, '.local', 'bin', 'agy')) ? join(home, '.local', 'bin', 'agy') : 'agy';
+      const { stdout } = await execFileAsync(bin, ['models'], { timeout: 10_000, env });
+      const grouped = new Map();
+      const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+      for (const rawLine of String(stdout || '').split('\n')) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('Fetching')) continue;
+        const parts = line.split('\t');
+        const id = parts[0]?.trim();
+        const rawLabel = parts[1]?.trim() || id;
+        if (!id || !/^[A-Za-z0-9._:-]+$/.test(id)) continue;
+        const em = id.match(/^(.+)-(low|medium|high|xhigh|max)$/);
+        if (em) {
+          const baseId = em[1];
+          const eff = em[2];
+          const cleanLabel = rawLabel.replace(/\s*\((?:Low|Medium|High|XHigh|Max)\)\s*$/i, '').trim();
+          const entry = grouped.get(baseId) || { id: baseId, label: cleanLabel, ownedBy: 'antigravity', efforts: [] };
+          if (!entry.efforts.includes(eff)) entry.efforts.push(eff);
+          grouped.set(baseId, entry);
+        } else {
+          grouped.set(id, { id, label: rawLabel, ownedBy: 'antigravity', efforts: [] });
+        }
+      }
+      const models = Array.from(grouped.values()).map((m) => ({
+        ...m,
+        efforts: m.efforts.sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b)),
+      }));
+      if (models.length) {
+        return { ok: true, models, endpoint: 'cli:agy', source: 'live-cli' };
+      }
+    } catch {
+      // fall through to bridge HTTP /v1/models or fallback list
+    }
+  }
+
+  if (SUBSCRIPTION_MODELS[cliKey]) {
     return {
       ok: true,
       models: SUBSCRIPTION_MODELS[cliKey].map((m) => ({ id: m.id, label: m.label, ownedBy: cliKey })),
-      endpoint: `cli:${cliKey}`,
-      latencyMs: 0,
+      endpoint: `fallback:${cliKey}`,
+      source: 'fallback',
     };
+  }
+  return null;
+}
+
+export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliAgent = '', cliHome = null } = {}) {
+  const t0 = Date.now();
+  const cliKey = String(cliAgent || provider || '').toLowerCase();
+  if ((!baseUrl && ['codex', 'claude', 'grok', 'antigravity'].includes(cliKey)) || cliKey === 'antigravity') {
+    const live = await discoverSubscriptionModels(cliKey, cliHome);
+    if (live && live.source !== 'fallback') {
+      return { ...live, latencyMs: Date.now() - t0 };
+    }
+    if (!baseUrl && live) {
+      return { ...live, latencyMs: Date.now() - t0 };
+    }
   }
   const raw = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!raw) return { ok: false, models: [], error: 'Base URL is required' };
-  const t0 = Date.now();
   const headers = {};
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 

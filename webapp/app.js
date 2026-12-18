@@ -3367,7 +3367,23 @@ function bindEvents() {
     { id: 'low', label: 'Low', short: 'Thinking: Low', sub: 'Brief reasoning check before answering' },
     { id: 'medium', label: 'Medium', short: 'Thinking: Medium', sub: 'Balanced multi-step analysis' },
     { id: 'high', label: 'High', short: 'Thinking: High', sub: 'Deep reasoning for hard math & code' },
+    { id: 'xhigh', label: 'XHigh', short: 'Thinking: XHigh', sub: 'Extra-high reasoning depth' },
+    { id: 'max', label: 'Max', short: 'Thinking: Max', sub: 'Maximum reasoning budget' },
   ];
+  function getThinkingOptsForActiveModel() {
+    const s = appState.activeSession;
+    const mode = s?.mode || 'auto';
+    if (mode === 'auto') return THINKING_OPTS.filter((o) => ['auto', 'none', 'low', 'medium', 'high'].includes(o.id));
+    const conn = appState.connections.find((c) => c.id === mode);
+    if (!conn || isLocalConn(conn)) return THINKING_OPTS.filter((o) => ['auto', 'none', 'low', 'medium', 'high'].includes(o.id));
+    const cached = (window.__vireliaSubModels || {})[conn.id] || [];
+    const chosenId = s?.modelOverrides?.[conn.id] || conn.model || '';
+    const found = cached.find((m) => m.id === chosenId) || cached[0];
+    if (found && Array.isArray(found.efforts) && found.efforts.length) {
+      return THINKING_OPTS.filter((o) => o.id === 'auto' || found.efforts.includes(o.id));
+    }
+    return THINKING_OPTS.filter((o) => ['auto', 'low', 'medium', 'high'].includes(o.id));
+  }
   const WEB_OPTS = [
     { id: 'auto', label: 'Auto', short: 'Web: Auto', sub: 'Searches automatically when live info helps' },
     { id: 'on', label: 'Always on', short: 'Web: On', sub: 'Searches the web on every local message' },
@@ -3733,7 +3749,9 @@ function bindEvents() {
   }
   $('btn-thinking')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    openMenuPopover('thinking-popover', 'thinking-popover-list', 'btn-thinking', THINKING_OPTS, thinkingPref, (val) => {
+    const opts = getThinkingOptsForActiveModel();
+    const selected = opts.some((o) => o.id === thinkingPref) ? thinkingPref : 'auto';
+    openMenuPopover('thinking-popover', 'thinking-popover-list', 'btn-thinking', opts, selected, (val) => {
       thinkingPref = val;
       localStorage.setItem('virelia_thinking', val);
       syncThinkingWebPills();

@@ -1319,7 +1319,7 @@ export function startWebAppServer(deps) {
             if (!cliAgent && existing.cliAgent) cliAgent = existing.cliAgent;
           }
         }
-        const resModels = await discoverModels({ baseUrl, apiKey, provider, cliAgent });
+        const resModels = await discoverModels({ baseUrl, apiKey, provider, cliAgent, cliHome: user.cliHome });
         return sendJson(res, 200, resModels);
       }
 
@@ -1637,7 +1637,7 @@ export function startWebAppServer(deps) {
         const text = String(body.text || '').trim();
         if (!text && !(body.attachments || []).length) return sendJson(res, 400, { error: 'Empty message' });
         const forceTier = ['fast', 'balanced', 'deep'].includes(body.forceTier) ? body.forceTier : null;
-        const thinking = ['auto', 'none', 'low', 'medium', 'high'].includes(body.thinking) ? body.thinking : 'auto';
+        const thinking = ['auto', 'none', 'low', 'medium', 'high', 'xhigh', 'max'].includes(body.thinking) ? body.thinking : 'auto';
         const webSearch = ['auto', 'on', 'off'].includes(body.webSearch) ? body.webSearch : 'auto';
         try {
           const { userMsg, assistantMsg } = await runSessionTurn(user, s, text || 'Analyze the attached file(s).', {

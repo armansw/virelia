@@ -64,6 +64,49 @@ function authorized(req) {
   return auth === `Bearer ${TOKEN}`;
 }
 
+let agyModelsCache = { at: 0, data: null };
+async function fetchAgyModels() {
+  const now = Date.now();
+  if (agyModelsCache.data && now - agyModelsCache.at < 300_000) return agyModelsCache.data;
+  try {
+    const out = await new Promise((resolve, reject) => {
+      const ch = spawn(AGY_BIN, ['models'], {
+        env: { ...process.env, PATH: `${LOCAL_BIN}:${process.env.PATH || ''}` },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let buf = '';
+      const timer = setTimeout(() => { ch.kill(); reject(new Error('timeout')); }, 10_000);
+      ch.stdout.on('data', (c) => { buf += c.toString('utf8'); });
+      ch.on('error', (err) => { clearTimeout(timer); reject(err); });
+      ch.on('close', () => { clearTimeout(timer); resolve(buf); });
+    });
+    const parsed = [];
+    for (const rawLine of out.split('\n')) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('Fetching')) continue;
+      const parts = line.split('\t');
+      const id = parts[0]?.trim();
+      const label = parts[1]?.trim() || id;
+      if (id && /^[A-Za-z0-9._:-]+$/.test(id)) {
+        parsed.push({ id, name: label, object: 'model', owned_by: 'antigravity' });
+      }
+    }
+    if (parsed.length) {
+      agyModelsCache = { at: now, data: parsed };
+      return parsed;
+    }
+  } catch {
+    // fallback below
+  }
+  return [
+    'gemini-4-neon-high',
+    'gemini-4-carbon-medium',
+    'gemini-4-hydrogen-low',
+    'claude-opus-5-5-high',
+    'claude-sonnet-5-5-medium',
+  ].map((id) => ({ id, object: 'model', owned_by: 'antigravity' }));
+}
+
 const server = createServer(async (req, res) => {
   try {
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
@@ -76,19 +119,29 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && (urlObj.pathname === '/v1/models' || urlObj.pathname === '/models')) {
-      const models = [
-        'gemini-4-hydrogen-low',
-        'gemini-4-carbon-medium',
-        'gemini-4-neon-high',
-        'claude-sonnet-5-5-medium',
-        'claude-opus-5-5-high',
-      ].map((id) => ({ id, object: 'model', owned_by: 'antigravity' }));
+      const models = await fetchAgyModels();
       return sendJson(res, 200, { object: 'list', data: models });
     }
 
     if (req.method === 'POST' && (urlObj.pathname === '/v1/chat/completions' || urlObj.pathname === '/chat/completions')) {
       const body = await readJson(req);
-      const model = String(body.model || DEFAULT_MODEL).trim();
+      let model = String(body.model || DEFAULT_MODEL).trim();
+      const reqEffort = String(body.reasoning_effort || '').toLowerCase();
+      if (reqEffort && !/-(low|medium|high|xhigh|max)$/.test(model)) {
+        const known = await fetchAgyModels();
+        const match = known.find((m) => m.id === `${model}-${reqEffort}`)
+          || known.find((m) => m.id === `${model}-medium`)
+          || known.find((m) => m.id === `${model}-high`)
+          || known.find((m) => m.id.startsWith(`${model}-`));
+        if (match) model = match.id;
+      } else if (!/-(low|medium|high|xhigh|max)$/.test(model)) {
+        const known = await fetchAgyModels();
+        const match = known.find((m) => m.id === model)
+          || known.find((m) => m.id === `${model}-medium`)
+          || known.find((m) => m.id === `${model}-high`)
+          || known.find((m) => m.id.startsWith(`${model}-`));
+        if (match) model = match.id;
+      }
       const stream = Boolean(body.stream);
       const prompt = buildPromptFromMessages(body.messages || []);
       if (!prompt.trim()) return sendJson(res, 400, { error: { message: 'Empty messages' } });
