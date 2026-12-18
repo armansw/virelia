@@ -42,6 +42,35 @@ export const MODEL_TIERS = {
   },
 };
 
+export const SUBSCRIPTION_MODELS = {
+  claude: [
+    { id: 'sonnet', label: 'Claude Sonnet (Default)' },
+    { id: 'opus', label: 'Claude Opus (Deep)' },
+    { id: 'haiku', label: 'Claude Haiku (Fast)' },
+    { id: 'claude-sonnet-4-5', label: 'claude-sonnet-4-5' },
+    { id: 'claude-opus-4-5', label: 'claude-opus-4-5' },
+  ],
+  codex: [
+    { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra (Deep)' },
+    { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol (Balanced)' },
+    { id: 'gpt-6-luna', label: 'GPT-6 Luna (Fast)' },
+    { id: 'o4-mini', label: 'o4-mini' },
+    { id: 'codex-mini-latest', label: 'codex-mini-latest' },
+  ],
+  grok: [
+    { id: 'grok-4.7', label: 'Grok 4.7 (Deep)' },
+    { id: 'grok-4.7-build-fast', label: 'Grok 4.7 Build Fast' },
+    { id: 'grok-3', label: 'grok-3' },
+  ],
+  antigravity: [
+    { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+    { id: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)' },
+    { id: 'gemini-4-hydrogen-low', label: 'Gemini 4 Hydrogen (Low)' },
+    { id: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)' },
+    { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
+  ],
+};
+
 if (process.env.VIRELIA_VIOLET === '1') {
   for (const cli of ['codex','grok'])
     for (const spec of Object.values(MODEL_TIERS[cli])) spec.model = 'CLI default';
@@ -1355,21 +1384,23 @@ export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) 
     const cliEffort = ['low', 'medium', 'high'].includes(String(opts.thinking || '').toLowerCase())
       ? String(opts.thinking).toLowerCase()
       : (opts.effort || spec.effort);
+    const chosenModel = opts.model || (conn.model && conn.model !== 'CLI default' ? conn.model : null) || spec.model;
     const res = await runAgent(conn.cliAgent, fullPrompt, cwd, {
       signal: opts.signal,
       readOnly: opts.readOnly,
       sessionId: opts.sessionId,
       cliHome: opts.cliHome,
       server: opts.server,
-      model: opts.model || spec.model,
+      model: chosenModel,
       effort: cliEffort,
       tier: spec.tier,
       onProgress: opts.onProgress,
     });
-    return { ...res, connId: conn.id, label: conn.label, tier: spec.tier, effort: cliEffort, model: res.model || spec.model };
+    return { ...res, connId: conn.id, label: conn.label, tier: spec.tier, effort: cliEffort, model: res.model || chosenModel };
   }
-  const effectiveConn =
-    tier === 'fast' && conn.fastModel
+  const effectiveConn = opts.model
+    ? { ...conn, model: opts.model }
+    : tier === 'fast' && conn.fastModel
       ? { ...conn, model: conn.fastModel }
       : tier === 'deep' && conn.deepModel
         ? { ...conn, model: conn.deepModel }
@@ -1378,7 +1409,16 @@ export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) 
   return { ...res, connId: conn.id, label: conn.label, tier, effort: tier };
 }
 
-export async function discoverModels({ baseUrl, apiKey = '', provider = '' } = {}) {
+export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliAgent = '' } = {}) {
+  const cliKey = String(cliAgent || provider || '').toLowerCase();
+  if (!baseUrl && SUBSCRIPTION_MODELS[cliKey]) {
+    return {
+      ok: true,
+      models: SUBSCRIPTION_MODELS[cliKey].map((m) => ({ id: m.id, label: m.label, ownedBy: cliKey })),
+      endpoint: `cli:${cliKey}`,
+      latencyMs: 0,
+    };
+  }
   const raw = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!raw) return { ok: false, models: [], error: 'Base URL is required' };
   const t0 = Date.now();

@@ -2555,3 +2555,70 @@ html.is-maximized .win-btn .ico-restore { display: block; }
     padding: 0 10px;
   }
 }
+
+/* Provider-native response themes & nested subscription model selector */
+[data-provider-theme="claude"]   { --pv-accent: #d97757; --pv-bg: rgba(217, 119, 87, 0.08); }
+[data-provider-theme="openai"]   { --pv-accent: #10a37f; --pv-bg: rgba(16, 163, 127, 0.08); }
+[data-provider-theme="grok"]     { --pv-accent: #e4e4e7; --pv-bg: rgba(228, 228, 231, 0.07); }
+[data-provider-theme="gemini"]   { --pv-accent: #60a5fa; --pv-bg: rgba(96, 165, 250, 0.08); }
+[data-provider-theme="deepseek"] { --pv-accent: #6c8cff; --pv-bg: rgba(108, 140, 255, 0.08); }
+[data-provider-theme="qwen"]     { --pv-accent: #a78bfa; --pv-bg: rgba(167, 139, 250, 0.08); }
+[data-provider-theme="inkling"]  { --pv-accent: #e879f9; --pv-bg: rgba(232, 121, 249, 0.08); }
+[data-provider-theme="default"]  { --pv-accent: var(--primary); --pv-bg: var(--primary-tint); }
+
+.turn-assistant[data-provider-theme] {
+  border-left: 3px solid color-mix(in srgb, var(--pv-accent) 70%, transparent);
+  padding-left: 14px;
+  margin-left: -4px;
+  border-radius: 3px;
+}
+.turn-assistant[data-provider-theme] .provider-tag {
+  background: var(--pv-bg);
+  border: 1px solid color-mix(in srgb, var(--pv-accent) 30%, transparent);
+  padding: 2px 9px 2px 7px;
+  border-radius: 999px;
+  color: var(--ink);
+}
+.turn-assistant[data-provider-theme] .provider-dot {
+  background: var(--pv-accent) !important;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--pv-accent) 55%, transparent);
+}
+
+.claude-pop-card {
+  border-radius: 10px;
+  margin: 2px 0;
+  transition: background 140ms var(--ease);
+}
+.claude-pop-card.active {
+  background: color-mix(in srgb, var(--pv-accent) 12%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--pv-accent) 38%, transparent);
+}
+.claude-pop-main { min-width: 0; flex: 1; }
+.claude-pop-title { display: flex; align-items: center; gap: 6px; }
+.provider-dot-sm {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pv-accent);
+  flex-shrink: 0;
+}
+.claude-sub-picker {
+  padding: 0 10px 8px 23px;
+}
+.claude-model-select {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--pv-accent) 35%, var(--border));
+  background: var(--bg);
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  outline: none;
+}
+.claude-model-select:focus {
+  border-color: var(--pv-accent);
+  color: var(--ink);
+}

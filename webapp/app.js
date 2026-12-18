@@ -460,6 +460,17 @@ function renderMessageHtml(msg) {
   const baseAgent = String(msg.agent || 'orchestrator').toLowerCase().split('+')[0].trim();
   const meta = AGENT_META[baseAgent] || { label: msg.agent || 'Agent', dot: 'is-grok' };
   const isRunning = msg.status === 'running';
+  const themeKey = (() => {
+    const s = `${msg.agent || ''} ${msg.model || ''}`.toLowerCase();
+    if (s.includes('claude') || s.includes('anthropic') || s.includes('opus') || s.includes('sonnet') || s.includes('haiku')) return 'claude';
+    if (s.includes('codex') || s.includes('openai') || s.includes('gpt-')) return 'openai';
+    if (s.includes('grok') || s.includes('xai')) return 'grok';
+    if (s.includes('antigravity') || s.includes('gemini')) return 'gemini';
+    if (s.includes('deepseek')) return 'deepseek';
+    if (s.includes('qwen')) return 'qwen';
+    if (s.includes('inkling')) return 'inkling';
+    return 'default';
+  })();
 
   const planHtml = msg.plan && msg.plan.steps?.length
     ? `<div class="plan-bar">` +
@@ -517,9 +528,9 @@ function renderMessageHtml(msg) {
   }
 
   return (
-    `<article class="turn turn-assistant" data-msg-id="${esc(msg.id)}">` +
+    `<article class="turn turn-assistant" data-msg-id="${esc(msg.id)}" data-provider-theme="${themeKey}">` +
       `<div class="turn-head">` +
-        `<span class="agent-tag"><span class="agent-badge-dot ${meta.dot}"></span>${esc(msg.agent || meta.label)}</span>` +
+        `<span class="agent-tag provider-tag"><span class="agent-badge-dot ${meta.dot} provider-dot"></span>${esc(msg.agent || meta.label)}</span>` +
         (msg.model && msg.model !== msg.agent ? `<span class="model-sub">${esc(msg.model)}</span>` : '') +
         (isRunning ? `<span class="live-badge"><span class="pulse-dot"></span>Thinking &amp; streaming</span>` : '') +
       `</div>` +
@@ -787,7 +798,13 @@ function renderTopbar() {
     ? `${totalTok >= 1000 ? `${(totalTok / 1000).toFixed(1)}k` : totalTok} tok`
     : `${s.messages?.length || 0} msg`;
 
-  $('mode-label').textContent = modeDisplayLabel(s.mode);
+  $('mode-label').textContent = (() => {
+    const base = modeDisplayLabel(s.mode);
+    const ov = s.modelOverrides?.[s.mode];
+    if (!ov) return base;
+    const shortOv = ov.replace(/^claude-/, '').replace(/^gemini-/, 'g-');
+    return `${base.replace(/\s*\(.*?\)\s*/g, '').trim()} · ${shortOv}`;
+  })();
   $('dir-label').textContent = shortDir(s.cwd);
 
   const srv = getServerById(s.serverId);
@@ -3393,13 +3410,30 @@ function bindEvents() {
     closeComposerPopovers();
     if (wasOpen) return;
     const cur = appState.activeSession?.mode || 'auto';
+    const overrides = appState.activeSession?.modelOverrides || {};
     const available = appState.connections.filter((c) => c.enabled && c.connected);
     const workers = appState.orchestrator?.workerIds || [];
+    const modelCache = (window.__vireliaSubModels ||= {});
+
+    const providerThemeForConn = (c) => {
+      const s = `${c.provider || ''} ${c.cliAgent || ''} ${c.label || ''} ${c.model || ''}`.toLowerCase();
+      if (s.includes('claude') || s.includes('anthropic')) return 'claude';
+      if (s.includes('codex') || s.includes('openai')) return 'openai';
+      if (s.includes('grok') || s.includes('xai')) return 'grok';
+      if (s.includes('antigravity') || s.includes('gemini')) return 'gemini';
+      if (s.includes('deepseek')) return 'deepseek';
+      if (s.includes('qwen')) return 'qwen';
+      if (s.includes('inkling')) return 'inkling';
+      return 'default';
+    };
+
+    const subConns = available.filter((c) => isSubscriptionConn(c) || (!isLocalConn(c) && c.kind !== 'cli'));
     const groups = [
       {
         title: 'Orchestrator',
         items: [{
           id: 'auto',
+          theme: 'default',
           label: 'Virelia · Auto',
           badge: 'Smart',
           sub: available.filter((c) => workers.includes(c.id)).map((c) => c.label.replace(' (Subscription)', '')).join(' · ') || 'Routes to best enabled model',
@@ -3409,18 +3443,22 @@ function bindEvents() {
         title: 'Local Models · RTX 4050',
         items: available.filter((c) => isLocalConn(c)).map((c) => ({
           id: c.id,
+          theme: providerThemeForConn(c),
           label: c.label,
           badge: c.model?.startsWith('deepseek') ? '1M ctx' : '500K ctx',
           sub: c.model?.startsWith('deepseek') ? '749B MoE + Engram · Uncensored' : c.model?.startsWith('qwen') ? '35B MoE + MTP · Coding & math' : '26.4B · Fastest local chat',
         })),
       },
       {
-        title: 'Connected Subscriptions',
-        items: available.filter((c) => isSubscriptionConn(c)).map((c) => ({
+        title: 'Connected Subscriptions & APIs',
+        items: subConns.map((c) => ({
           id: c.id,
+          conn: c,
+          theme: providerThemeForConn(c),
           label: c.label.replace(' (Subscription)', ''),
-          badge: 'Cloud',
-          sub: 'Signed-in subscription CLI / bridge',
+          badge: c.category === 'api' ? 'API' : 'Sub',
+          sub: overrides[c.id] || c.model || 'Default subscription model',
+          hasModelPicker: true,
         })),
       },
     ];
@@ -3430,15 +3468,34 @@ function bindEvents() {
       html += `<div class="claude-pop-group">${esc(g.title)}</div>`;
       for (const item of g.items) {
         const active = item.id === cur;
+        const cached = modelCache[item.id] || [];
+        const selectedModel = overrides[item.id] || item.conn?.model || '';
+        const optionsList = cached.length
+          ? cached
+          : selectedModel && selectedModel !== 'CLI default'
+            ? [{ id: selectedModel, label: selectedModel }]
+            : [];
+        const pickerHtml = item.hasModelPicker
+          ? `<div class="claude-sub-picker">` +
+              `<select class="claude-model-select" data-sub-model="${esc(item.id)}" aria-label="Model for ${esc(item.label)}">` +
+                `<option value="">Auto (subscription default)</option>` +
+                optionsList.map((m) => `<option value="${esc(m.id)}"${m.id === selectedModel ? ' selected' : ''}>${esc(m.label || m.id)}</option>`).join('') +
+              `</select>` +
+            `</div>`
+          : '';
         html +=
-          `<button class="claude-pop-item${active ? ' active' : ''}" type="button" role="option" aria-selected="${active}" data-quick-mode="${esc(item.id)}">` +
-            `<div><div class="claude-pop-title">${esc(item.label)}<span class="claude-pop-badge">${esc(item.badge)}</span></div><div class="claude-pop-sub">${esc(item.sub)}</div></div>` +
-            `<span class="claude-pop-check">${active ? '✓' : ''}</span>` +
-          `</button>`;
+          `<div class="claude-pop-card${active ? ' active' : ''}" data-provider-theme="${item.theme}">` +
+            `<button class="claude-pop-item${active ? ' active' : ''}" type="button" role="option" aria-selected="${active}" data-quick-mode="${esc(item.id)}">` +
+              `<div class="claude-pop-main"><div class="claude-pop-title"><span class="provider-dot-sm"></span>${esc(item.label)}<span class="claude-pop-badge">${esc(item.badge)}</span></div><div class="claude-pop-sub">${esc(item.sub)}</div></div>` +
+              `<span class="claude-pop-check">${active ? '✓' : ''}</span>` +
+            `</button>` +
+            pickerHtml +
+          `</div>`;
       }
     }
-    html += `<div class="claude-pop-foot"><button class="claude-pop-item" type="button" id="pop-manage-conns"><div><div class="claude-pop-title">Manage connections &amp; tiers…</div><div class="claude-pop-sub">Configure local models, subscriptions, and Write/Read-Only</div></div></button></div>`;
+    html += `<div class="claude-pop-foot"><button class="claude-pop-item" type="button" id="pop-manage-conns"><div><div class="claude-pop-title">Manage connections &amp; API keys…</div><div class="claude-pop-sub">Configure local models, subscriptions, and Write/Read-Only</div></div></button></div>`;
     list.innerHTML = html;
+
     list.querySelectorAll('[data-quick-mode]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const mode = btn.dataset.quickMode;
@@ -3448,9 +3505,50 @@ function bindEvents() {
         appState.activeSession.mode = mode;
         renderTopbar();
         renderMessages(false);
-        showToast(`Switched to ${btn.querySelector('.claude-pop-title')?.firstChild?.textContent || mode}`);
+        showToast(`Switched to ${btn.querySelector('.claude-pop-title')?.textContent?.trim() || mode}`);
       });
     });
+
+    list.querySelectorAll('[data-sub-model]').forEach((sel) => {
+      sel.addEventListener('click', (e) => e.stopPropagation());
+      sel.addEventListener('change', async (e) => {
+        e.stopPropagation();
+        const connId = sel.dataset.subModel;
+        const modelOverride = sel.value;
+        if (!appState.activeSession) return;
+        await api(`/api/sessions/${appState.activeSession.id}`, {
+          method: 'PATCH',
+          json: { mode: connId, connectionId: connId, modelOverride },
+        });
+        appState.activeSession.mode = connId;
+        appState.activeSession.modelOverrides = {
+          ...(appState.activeSession.modelOverrides || {}),
+          ...(modelOverride ? { [connId]: modelOverride } : {}),
+        };
+        if (!modelOverride) delete appState.activeSession.modelOverrides[connId];
+        renderTopbar();
+        showToast(modelOverride ? `Model set to ${modelOverride}` : 'Using subscription default model');
+      });
+    });
+
+    // Live-fetch available models per connected subscription/API key in background
+    for (const c of subConns) {
+      if (modelCache[c.id]) continue;
+      api('/api/models/discover', {
+        method: 'POST',
+        json: { connectionId: c.id, provider: c.provider, cliAgent: c.cliAgent || '' },
+      }).then((res) => {
+        if (!res?.ok || !Array.isArray(res.models) || !res.models.length) return;
+        modelCache[c.id] = res.models;
+        const sel = list.querySelector(`[data-sub-model="${CSS.escape(c.id)}"]`);
+        if (!sel) return;
+        const chosen = appState.activeSession?.modelOverrides?.[c.id] || c.model || '';
+        sel.innerHTML =
+          `<option value="">Auto (subscription default)</option>` +
+          res.models.map((m) => `<option value="${esc(m.id)}"${m.id === chosen ? ' selected' : ''}>${esc(m.label || m.id)}</option>`).join('');
+      }).catch(() => {});
+    }
+
     $('pop-manage-conns')?.addEventListener('click', () => {
       closeComposerPopovers();
       openModePicker('active');

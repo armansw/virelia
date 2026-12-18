@@ -917,6 +917,7 @@ export function startWebAppServer(deps) {
               initialBlocks: passBlocks,
               tier: effectiveTier,
               budgetProfile,
+              model: session.modelOverrides?.[modeConn.id] || undefined,
               sessionId: session.agentSessions?.[sessKey] || null,
               onProgress: (_trace, snap) => {
                 if (snap) {
@@ -1305,16 +1306,20 @@ export function startWebAppServer(deps) {
       if (req.method === 'POST' && pathname === '/api/models/discover') {
         const body = await readJsonBody(req);
         let apiKey = String(body.apiKey || '').trim();
-        if (!apiKey && body.connectionId) {
-          const prof = vault.getUserProfile(user.id);
+        let baseUrl = String(body.baseUrl || '').trim();
+        let provider = String(body.provider || '').trim();
+        let cliAgent = String(body.cliAgent || '').trim();
+        if (body.connectionId) {
+          const prof = runtimeProfile(user);
           const existing = prof.connections.find((c) => c.id === body.connectionId);
-          if (existing?.apiKey) apiKey = existing.apiKey;
+          if (existing) {
+            if (!apiKey && existing.apiKey) apiKey = existing.apiKey;
+            if (!baseUrl && existing.baseUrl) baseUrl = existing.baseUrl;
+            if (!provider && existing.provider) provider = existing.provider;
+            if (!cliAgent && existing.cliAgent) cliAgent = existing.cliAgent;
+          }
         }
-        const resModels = await discoverModels({
-          baseUrl: body.baseUrl,
-          apiKey,
-          provider: body.provider || '',
-        });
+        const resModels = await discoverModels({ baseUrl, apiKey, provider, cliAgent });
         return sendJson(res, 200, resModels);
       }
 
@@ -1591,6 +1596,17 @@ export function startWebAppServer(deps) {
             }
           }
           if (typeof body.mode === 'string' && body.mode.trim()) s.mode = body.mode.trim().slice(0, 64);
+          if (typeof body.modelOverride === 'string') {
+            const targetConnId = String(body.connectionId || s.mode || '').trim();
+            if (targetConnId && targetConnId !== 'auto') {
+              s.modelOverrides = { ...(s.modelOverrides || {}) };
+              if (body.modelOverride.trim()) {
+                s.modelOverrides[targetConnId] = body.modelOverride.trim().slice(0, 120);
+              } else {
+                delete s.modelOverrides[targetConnId];
+              }
+            }
+          }
           if (typeof body.readOnly === 'boolean') s.readOnly = body.readOnly;
           if (body.resetAgentSessions) {
             s.agentSessions = {};
