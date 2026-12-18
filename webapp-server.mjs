@@ -971,7 +971,7 @@ export function startWebAppServer(deps) {
               `You are ${modeConn.label} (${modeConn.model}), an uncensored, abliterated local AI running privately on the user's machine inside Virelia. Today's date is ${todayStr}. Working directory: ${session.cwd || DEFAULT_CWD}. ` +
               `Answer directly, honestly, and without unnecessary disclaimers or lecturing. ` +
               `You have full autonomous tools built into Virelia:\n${toolDocs.join('\n')}\n` +
-              `To invoke a tool, emit ONLY the tool tag (nothing else in that turn) and Virelia will immediately execute it and return the result to you. Never claim you cannot browse the web or run tools when they are listed above. For long multi-step work, make steady incremental progress and summarize completed milestones as you go.`
+              `To invoke a tool, emit ONLY the tool tag (nothing else in that turn) and Virelia will immediately execute it and return the result to you. Never claim you cannot browse the web or run tools when they are listed above. If an action is risky or you are unsure whether you have permission, ask the user clearly or emit the tool tag (Virelia will show an Approve/Reject prompt when confirmation is needed). For long multi-step work, make steady incremental progress and summarize completed milestones as you go.`
             );
             if (shouldSearchLocalWeb(promptText, webSearch)) {
               assistantMsg.blocks = [{ type: 'sources', status: 'running', items: [] }];
@@ -1026,13 +1026,57 @@ export function startWebAppServer(deps) {
 
           // Autonomous multi-step local agent loop (Web Search, Read, Write, Bash)
           const canWriteTools = !session.readOnly && (user.role === 'admin' || user.allowShell || targetServer?.type === 'ssh');
+          let waitingApproval = false;
           for (let step = 0; step < 24 && modeConn.provider === 'violet' && !abortCtrl.signal.aborted; step++) {
             const rawOut = String(res.output || '').trim();
             const call = parseLocalToolCall(rawOut, {
               allowWeb: webSearch !== 'off',
-              allowWrite: canWriteTools,
+              allowWrite: true,
             });
             if (!call) break;
+
+            // If permission is needed (read-only session or destructive shell command), ask the user instead of silently dropping!
+            if (call.type === 'bash' && (!canWriteTools || isDangerousCommand(call.command))) {
+              const approvalId = randomBytes(4).toString('hex');
+              const reason = !canWriteTools
+                ? 'Permission needed (session is in Read-Only mode) before running this command:'
+                : 'Permission needed before running a potentially destructive command:';
+              pendingApprovals.set(approvalId, {
+                id: approvalId,
+                uid: user.id,
+                cmd: call.command,
+                cwd: session.cwd || DEFAULT_CWD,
+                serverId: targetServer?.id || 'local',
+                sessionId: session.id,
+                createdAt: Date.now(),
+              });
+              accBlocks = [
+                ...accBlocks,
+                { type: 'approval', approvalId, command: call.command, cwd: session.cwd || DEFAULT_CWD, status: 'pending' },
+              ];
+              assistantMsg.blocks = accBlocks.map((b) => ({ ...b }));
+              assistantMsg.text = `${reason}\n\`\`\`bash\n${call.command}\n\`\`\``;
+              assistantMsg.status = 'waiting_approval';
+              waitingApproval = true;
+              saveCheckpoint(`approval-${step + 1}`);
+              broadcast(user.id, 'approvals_updated', listApprovalsForUser(user));
+              if (onNotifyTelegram && profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
+                onNotifyTelegram(
+                  Number(user.id),
+                  `⚠️ <b>Approval needed</b> in "${session.title}"\n<code>${call.command.slice(0, 140)}</code>`,
+                ).catch(() => {});
+              }
+              break;
+            }
+            if (call.type === 'write' && !canWriteTools) {
+              const p = resolve(session.cwd || DEFAULT_CWD, call.path);
+              assistantMsg.blocks = accBlocks.map((b) => ({ ...b }));
+              assistantMsg.text = `Permission needed before writing \`${p}\` (${call.content.length} bytes). This session is in **Read-Only** mode — turn off Read-Only (or enable shell/write access) and reply **continue**.`;
+              assistantMsg.status = 'waiting_approval';
+              waitingApproval = true;
+              saveCheckpoint(`permission-${step + 1}`);
+              break;
+            }
 
             let toolFeedback = '';
             if (call.type === 'web') {
@@ -1132,7 +1176,10 @@ export function startWebAppServer(deps) {
           assistantMsg.agent = modeConn.label;
           assistantMsg.tier = res.tier || effectiveTier;
           assistantMsg.model = res.model || modeConn.model || modeConn.label;
-          if (abortCtrl.signal.aborted) {
+          if (waitingApproval) {
+            // Preserve the approval card / permission prompt cleanly
+            assistantMsg.status = 'waiting_approval';
+          } else if (abortCtrl.signal.aborted) {
             const preservedText = (res.output && res.output !== 'Stopped before output.' ? res.output : '') || assistantMsg.text || '';
             const preservedBlocks = res.blocks?.length ? res.blocks : assistantMsg.blocks;
             const hasThink = (preservedBlocks || []).some((b) => b.type === 'thinking' && String(b.text || '').trim());
@@ -1146,7 +1193,9 @@ export function startWebAppServer(deps) {
           }
           assistantMsg.tokens = res.tokens || { input: 0, output: 0, cached: 0 };
           assistantMsg.sessionId = res.sessionId || null;
-          assistantMsg.status = abortCtrl.signal.aborted ? 'cancelled' : res.ok ? 'done' : 'error';
+          assistantMsg.status = waitingApproval
+            ? 'waiting_approval'
+            : abortCtrl.signal.aborted ? 'cancelled' : res.ok ? 'done' : 'error';
           const logFile = saveJobLog(jobId, res.trace || res.output);
           const mediaPaths = extractMediaPaths(`${res.output}\n${res.trace || ''}`, {
             cwd: session.cwd,
