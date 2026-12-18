@@ -1252,15 +1252,39 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 }
 .step-divider::after { content: ""; flex: 1; height: 1px; background: var(--border-subtle); }
 
-/* Destructive Approval Gate */
+/* Permission Request Card (calm Claude-Desktop / Virelia theme) */
 .approval-card {
-  border: 1px solid var(--accent);
-  background: var(--accent-tint);
+  border: 1px solid oklch(0.655 0.215 302 / 0.42);
+  background: oklch(0.655 0.215 302 / 0.08);
   border-radius: var(--r-md);
-  padding: 16px;
+  padding: 15px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 11px;
+}
+.approval-card.is-approved {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.06);
+}
+.approval-card.is-rejected {
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+.approval-status {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--primary) 18%, transparent);
+  color: var(--ink);
+}
+.approval-card.is-approved .approval-status {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+.approval-card.is-rejected .approval-status {
+  background: var(--surface);
+  color: var(--muted);
 }
 .approval-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 0.92rem; }
 .approval-cmd { margin: 0; padding: 12px 14px; border-radius: var(--r-sm); background: var(--code-bg); border: 1px solid var(--border); font-size: 0.86rem; overflow-x: auto; }

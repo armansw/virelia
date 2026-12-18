@@ -426,14 +426,16 @@ function renderBlockHtml(msgId, idx, b) {
   }
   if (b.type === 'approval') {
     const pending = b.status === 'pending';
+    const statusCls = b.status === 'approved' ? ' is-approved' : b.status === 'rejected' ? ' is-rejected' : '';
+    const statusLabel = b.status === 'approved' ? 'Approved' : b.status === 'rejected' ? 'Declined' : pending ? 'Pending' : b.status;
     return (
-      `<div class="approval-card">` +
-        `<div class="approval-head"><span>Destructive command confirmation</span><span class="mono">${esc(b.status)}</span></div>` +
+      `<div class="approval-card${statusCls}">` +
+        `<div class="approval-head"><span>Permission requested</span><span class="approval-status">${esc(statusLabel)}</span></div>` +
         `<pre class="approval-cmd"><code>${esc(b.command)}</code></pre>` +
         (pending
           ? `<div class="approval-actions">` +
-              `<button class="btn btn-danger" type="button" data-approve="${esc(b.approvalId)}">Approve &amp; run</button>` +
-              `<button class="btn btn-secondary" type="button" data-reject="${esc(b.approvalId)}">Reject command</button>` +
+              `<button class="btn btn-primary" type="button" data-approve="${esc(b.approvalId)}">Approve &amp; continue</button>` +
+              `<button class="btn btn-secondary" type="button" data-reject="${esc(b.approvalId)}">Decline</button>` +
             `</div>`
           : b.output ? `<pre class="tool-pre">${esc(b.output)}</pre>` : '') +
       `</div>`
