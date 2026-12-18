@@ -21,6 +21,7 @@ import {
   classifyTaskComplexity,
   DEFAULT_CWD,
   disconnectCliAuth,
+  discoverModels,
   execOnServer,
   getCliDeviceLoginState,
   MODEL_TIERS,
@@ -28,10 +29,12 @@ import {
   probeServer,
   runConnection,
   runTeam,
+  scanLocalRuntimes,
+  shellQuote,
   startCliDeviceLogin,
   testConnection,
 } from './agents.mjs';
-import { createVaultManager, PROVIDER_PRESETS } from './vault.mjs';
+import { createVaultManager, LOCAL_MODEL_PRESETS, LOCAL_PROVIDERS, PROVIDER_PRESETS } from './vault.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -216,9 +219,11 @@ export function startWebAppServer(deps) {
   const {
     port = Number(process.env.WEBAPP_PORT || 8788),
     host = process.env.WEBAPP_HOST || '127.0.0.1',
-    botToken,
+    botToken = '',
+    authSecret = '',
+    adminPassword = process.env.VIRELIA_ADMIN_PASSWORD || '',
     botUsername = process.env.TELEGRAM_BOT_USERNAME || '',
-    allowedUserId,
+    allowedUserId = 'local-admin',
     hubDir,
     filesDir,
     voiceDir,
@@ -235,15 +240,18 @@ export function startWebAppServer(deps) {
     onNotifyTelegram = null,
   } = deps;
 
+  const signingSecret = String(authSecret || botToken || process.env.HUB_VAULT_SECRET || 'virelia-local-secret');
+  const effectiveAdminId = String(allowedUserId || 'local-admin');
+
   const vault = createVaultManager({
     hubDir,
-    adminUserId: allowedUserId,
-    secret: process.env.HUB_VAULT_SECRET || botToken,
+    adminUserId: effectiveAdminId,
+    secret: process.env.HUB_VAULT_SECRET || signingSecret,
   });
 
   // Migrate legacy single-user sessions.json into admin's per-user folder once
   const legacySessionsFile = join(hubDir, 'sessions.json');
-  const adminSessionsFile = vault.userSessionsFile(allowedUserId);
+  const adminSessionsFile = vault.userSessionsFile(effectiveAdminId);
   if (existsSync(legacySessionsFile) && !existsSync(adminSessionsFile)) {
     try {
       mkdirSync(dirname(adminSessionsFile), { recursive: true });
@@ -389,14 +397,14 @@ export function startWebAppServer(deps) {
     const queryTok = urlObj.searchParams.get('t') || '';
     const token = bearer || queryTok;
     if (token) {
-      const verified = verifyAppToken(token, botToken);
+      const verified = verifyAppToken(token, signingSecret);
       if (verified) {
         const user = vault.getUser(verified.uid);
         if (user && user.status === 'active') return { ok: true, uid: user.id, user };
       }
     }
     const initHeader = req.headers['x-telegram-init-data'] || '';
-    if (initHeader) {
+    if (initHeader && botToken) {
       const v = verifyTelegramInitData(initHeader, botToken);
       if (v.ok) {
         const user = vault.getUser(v.user.id);
@@ -415,9 +423,10 @@ export function startWebAppServer(deps) {
         const login = getCliDeviceLoginState(user.id, c.cliAgent, user.cliHome);
         return { ...safe, connected: auth.connected, statusDetail: auth.detail, login };
       }
+      const noKeyNeeded = c.category === 'local' || LOCAL_PROVIDERS.has(c.provider) || c.provider === 'custom';
       return {
         ...safe,
-        connected: Boolean(c.baseUrl && c.model && (c.apiKey || c.provider === 'custom')),
+        connected: Boolean(c.baseUrl && c.model && (c.apiKey || noKeyNeeded)),
         statusDetail: c.model ? `${c.model} · ${c.baseUrl}` : 'Configure base URL & model',
       };
     });
@@ -852,15 +861,46 @@ export function startWebAppServer(deps) {
         return sendJson(res, 404, { error: 'Not found' });
       }
 
-      // Auth endpoint (multi-user + invite code + open registration)
+      // Auth capabilities (Telegram and/or Standalone Passphrase mode)
+      if (req.method === 'GET' && pathname === '/api/auth/mode') {
+        return sendJson(res, 200, {
+          telegramEnabled: Boolean(botToken),
+          passwordEnabled: Boolean(adminPassword),
+          botUsername,
+        });
+      }
+
+      // Auth endpoint (token + standalone passphrase + Telegram multi-user/invite)
       if (req.method === 'POST' && pathname === '/api/auth') {
         const body = await readJsonBody(req);
         if (body.token) {
-          const v = verifyAppToken(body.token, botToken);
+          const v = verifyAppToken(body.token, signingSecret);
           if (!v) return sendJson(res, 401, { error: 'Invalid or expired token' });
           const user = vault.getUser(v.uid);
           if (!user || user.status !== 'active') return sendJson(res, 403, { error: 'Account pending or disabled' });
           return sendJson(res, 200, { ok: true, token: body.token, user });
+        }
+
+        if (typeof body.password === 'string' && body.password.trim()) {
+          if (!adminPassword) {
+            return sendJson(res, 403, { error: 'Passphrase login is disabled. Set VIRELIA_ADMIN_PASSWORD or use Telegram.' });
+          }
+          const a = Buffer.from(body.password.trim(), 'utf8');
+          const b = Buffer.from(String(adminPassword).trim(), 'utf8');
+          if (a.length !== b.length || !timingSafeEqual(a, b)) {
+            return sendJson(res, 401, { error: 'Invalid passphrase' });
+          }
+          const user = vault.getUser(effectiveAdminId);
+          if (!user) return sendJson(res, 500, { error: 'Admin user not initialized' });
+          const token = issueAppToken(user.id, signingSecret);
+          return sendJson(res, 200, { ok: true, token, user });
+        }
+
+        if (!botToken) {
+          return sendJson(res, 401, {
+            error: 'Standalone mode active — sign in with your admin passphrase or one-click terminal login URL.',
+            passwordEnabled: Boolean(adminPassword),
+          });
         }
 
         const v = verifyTelegramInitData(body.initData, botToken);
@@ -885,7 +925,7 @@ export function startWebAppServer(deps) {
           });
         }
 
-        const token = issueAppToken(user.id, botToken);
+        const token = issueAppToken(user.id, signingSecret);
         return sendJson(res, 200, { ok: true, token, user });
       }
 
@@ -899,6 +939,7 @@ export function startWebAppServer(deps) {
           user,
           botUsername,
           presets: PROVIDER_PRESETS,
+          localPresets: LOCAL_MODEL_PRESETS,
           policy: vault.getRegistry().policy,
         });
       }
@@ -967,8 +1008,50 @@ export function startWebAppServer(deps) {
           servers: (prof.servers || []).map(vault.sanitizeServerForClient),
           orchestrator: prof.orchestrator,
           presets: PROVIDER_PRESETS,
+          localPresets: LOCAL_MODEL_PRESETS,
           modelTiers: MODEL_TIERS,
         });
+      }
+
+      // Live model discovery & local runtime auto-scan (Ollama / LM Studio / vLLM / llama.cpp / OpenAI-compat)
+      if (req.method === 'GET' && pathname === '/api/models/local-scan') {
+        const runtimes = await scanLocalRuntimes();
+        return sendJson(res, 200, { ok: true, runtimes });
+      }
+      if (req.method === 'POST' && pathname === '/api/models/discover') {
+        const body = await readJsonBody(req);
+        let apiKey = String(body.apiKey || '').trim();
+        if (!apiKey && body.connectionId) {
+          const prof = vault.getUserProfile(user.id);
+          const existing = prof.connections.find((c) => c.id === body.connectionId);
+          if (existing?.apiKey) apiKey = existing.apiKey;
+        }
+        const resModels = await discoverModels({
+          baseUrl: body.baseUrl,
+          apiKey,
+          provider: body.provider || '',
+        });
+        return sendJson(res, 200, resModels);
+      }
+
+      // Quick Git Stage & Commit (supports both Local & Remote SSH servers)
+      if (req.method === 'POST' && pathname === '/api/git/commit') {
+        const body = await readJsonBody(req);
+        const msg = String(body.message || '').trim().slice(0, 200);
+        if (!msg) return sendJson(res, 400, { error: 'Commit message is required' });
+        const targetServer = resolveServerForUser(user, body.serverId || 'local');
+        const isRemote = targetServer && targetServer.type === 'ssh';
+        const cwd = String(body.cwd || (isRemote ? targetServer.defaultCwd : user.workspaceDir) || '/root').trim();
+        if (!isRemote && (!isPathAllowedForUser(user, cwd) || !existsSync(cwd))) {
+          return sendJson(res, 403, { error: 'Directory not allowed' });
+        }
+        try {
+          const cmd = `git add -A && git commit -m ${shellQuote(msg)}`;
+          const { stdout, stderr } = await execOnServer(targetServer, cmd, cwd, { timeoutMs: 20_000 });
+          return sendJson(res, 200, { ok: true, output: [stdout, stderr].filter(Boolean).join('\n').trim() });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: (err.stderr || err.stdout || err.message || 'git commit failed').trim().slice(0, 500) });
+        }
       }
 
       // Servers / Execution Nodes CRUD + Probe + Bootstrap
@@ -1143,7 +1226,7 @@ export function startWebAppServer(deps) {
             { forcePending: false },
           );
           vault.updateUser(sandboxUser.id, { status: 'active', role: 'member', allowShell: false });
-          const token = issueAppToken(sandboxUser.id, botToken, 3600);
+          const token = issueAppToken(sandboxUser.id, signingSecret, 3600);
           return sendJson(res, 200, { ok: true, token, user: vault.getUser(sandboxUser.id) });
         }
       }

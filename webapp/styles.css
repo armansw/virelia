@@ -793,6 +793,22 @@ a:hover { text-decoration: underline; }
   margin: 0;
 }
 
+.code-recipes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.input-with-btn {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.input-with-btn input {
+  flex: 1;
+  min-width: 0;
+}
+
 .code-sessions-section {
   display: flex;
   flex-direction: column;

@@ -60,15 +60,79 @@ export const PROVIDER_PRESETS = [
     keyPlaceholder: 'sk-...',
   },
   {
+    provider: 'groq',
+    kind: 'openai_compat',
+    label: 'Groq Cloud',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    defaultModel: 'llama-3.3-70b-versatile',
+    role: 'general',
+    keyPlaceholder: 'gsk_...',
+  },
+  {
     provider: 'custom',
     kind: 'openai_compat',
     label: 'Custom OpenAI-Compatible',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    defaultModel: 'llama3.3',
+    baseUrl: 'https://api.example.com/v1',
+    defaultModel: 'gpt-4.1',
     role: 'general',
     keyPlaceholder: 'Optional API key',
   },
 ];
+
+export const LOCAL_MODEL_PRESETS = [
+  {
+    provider: 'ollama',
+    category: 'local',
+    kind: 'openai_compat',
+    label: 'Ollama (Local)',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'qwen2.5-coder:14b',
+    role: 'coding',
+    keyPlaceholder: 'No API key required (optional)',
+  },
+  {
+    provider: 'lmstudio',
+    category: 'local',
+    kind: 'openai_compat',
+    label: 'LM Studio (Local)',
+    baseUrl: 'http://127.0.0.1:1234/v1',
+    defaultModel: 'local-model',
+    role: 'general',
+    keyPlaceholder: 'No API key required (optional)',
+  },
+  {
+    provider: 'vllm',
+    category: 'local',
+    kind: 'openai_compat',
+    label: 'vLLM / SGLang',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    defaultModel: 'default',
+    role: 'coding',
+    keyPlaceholder: 'Optional bearer token',
+  },
+  {
+    provider: 'llamacpp',
+    category: 'local',
+    kind: 'openai_compat',
+    label: 'llama.cpp Server',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    defaultModel: 'local-model',
+    role: 'general',
+    keyPlaceholder: 'Optional API key',
+  },
+  {
+    provider: 'local_custom',
+    category: 'local',
+    kind: 'openai_compat',
+    label: 'LAN / SSH Tunnel Model',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'llama3.3',
+    role: 'general',
+    keyPlaceholder: 'Optional bearer token',
+  },
+];
+
+export const LOCAL_PROVIDERS = new Set(['ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom', 'local']);
 
 function deriveKey(secret) {
   return scryptSync(String(secret || 'agent-hub-default-secret'), 'agent-hub-vault-salt-v1', 32);
@@ -393,7 +457,11 @@ export function createVaultManager({ hubDir, adminUserId, secret }) {
             ...c,
             category:
               c.category ||
-              (c.kind === 'cli' || c.provider === 'antigravity' || c.id === 'antigravity-local' ? 'subscription' : 'api'),
+              (c.kind === 'cli' || c.provider === 'antigravity' || c.id === 'antigravity-local'
+                ? 'subscription'
+                : LOCAL_PROVIDERS.has(c.provider)
+                  ? 'local'
+                  : 'api'),
           }));
           // Ensure built-in Antigravity subscription slot exists for every user
           if (!normalizedConns.some((c) => c.id === 'antigravity-local' || c.provider === 'antigravity')) {
@@ -548,7 +616,11 @@ export function createVaultManager({ hubDir, adminUserId, secret }) {
       category:
         input.category ||
         existing?.category ||
-        (kind === 'cli' || input.provider === 'antigravity' || id === 'antigravity-local' ? 'subscription' : 'api'),
+        (kind === 'cli' || input.provider === 'antigravity' || id === 'antigravity-local'
+          ? 'subscription'
+          : LOCAL_PROVIDERS.has(input.provider || existing?.provider)
+            ? 'local'
+            : 'api'),
       kind,
       provider: String(input.provider || existing?.provider || 'custom').trim().slice(0, 40),
       cliAgent: kind === 'cli' ? existing?.cliAgent || input.cliAgent || null : null,

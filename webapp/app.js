@@ -16,6 +16,7 @@ const appState = {
   user: null,
   botUsername: '',
   presets: [],
+  localPresets: [],
   modelTiers: null,
   usageStats: null,
   tierOverride: null, // null = Eco auto, 'fast', or 'deep'
@@ -134,6 +135,10 @@ function modeDisplayLabel(modeId) {
 
 function isSubscriptionConn(c) {
   return Boolean(c && (c.category === 'subscription' || c.kind === 'cli' || c.provider === 'antigravity' || c.id === 'antigravity-local'));
+}
+
+function isLocalConn(c) {
+  return Boolean(c && !isSubscriptionConn(c) && (c.category === 'local' || ['ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom', 'local'].includes(c.provider)));
 }
 
 function getServerById(id) {
@@ -912,15 +917,24 @@ function renderServersSection() {
 
 function renderConnectionsView() {
   const cliList = $('cli-conns-list');
+  const localList = $('local-conns-list');
+  const localPresetEl = $('local-preset-chips');
   const apiList = $('api-conns-list');
   const presetEl = $('preset-chips');
+
+  if (localPresetEl) {
+    localPresetEl.innerHTML = (appState.localPresets || [])
+      .map((p) => `<button class="preset-chip" type="button" data-local-preset="${esc(p.provider)}">+ ${esc(p.label)}</button>`)
+      .join('');
+  }
 
   presetEl.innerHTML = appState.presets
     .map((p) => `<button class="preset-chip" type="button" data-preset="${esc(p.provider)}">+ ${esc(p.label)}</button>`)
     .join('');
 
   const subConns = appState.connections.filter(isSubscriptionConn);
-  const apiConns = appState.connections.filter((c) => !isSubscriptionConn(c));
+  const localConns = appState.connections.filter(isLocalConn);
+  const apiConns = appState.connections.filter((c) => !isSubscriptionConn(c) && !isLocalConn(c));
 
   cliList.innerHTML = subConns
     .map((c) => {
@@ -989,6 +1003,42 @@ function renderConnectionsView() {
       );
     })
     .join('');
+
+  if (localList) {
+    if (!localConns.length) {
+      localList.innerHTML = `<div class="empty-inline">No local models connected yet. Click <strong>Scan local runtimes</strong> to auto-detect Ollama / LM Studio / vLLM, or click any preset above.</div>`;
+    } else {
+      localList.innerHTML = localConns
+        .map(
+          (c) =>
+            `<div class="conn-card">` +
+              `<div class="conn-card-top">` +
+                `<div class="conn-card-title">` +
+                  `<span>${esc(c.label)}</span>` +
+                  `<span class="step-chip">Local</span>` +
+                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                `</div>` +
+                `<label class="switch">` +
+                  `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
+                  `<span class="switch-track"></span>` +
+                  `<span>${c.enabled ? 'On' : 'Off'}</span>` +
+                `</label>` +
+              `</div>` +
+              `<div class="conn-card-meta">` +
+                `<code class="mono">${esc(c.model)}</code>` +
+                `<span>·</span><span>Role: <b>${esc(c.role)}</b></span>` +
+                `<span>·</span><code class="mono">${esc(c.baseUrl)}</code>` +
+              `</div>` +
+              `<div class="conn-card-actions">` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-edit-local="${esc(c.id)}">Edit</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-del-conn="${esc(c.id)}">Delete</button>` +
+              `</div>` +
+            `</div>`,
+        )
+        .join('');
+    }
+  }
 
   renderServersSection();
 
@@ -1217,10 +1267,18 @@ async function openGitDiffModal(overrideCwd = null, overrideServerId = null) {
           })
           .join('')
       : '<span class="diff-line">Working tree clean — no unstaged diff.</span>';
+    const commitFormHtml =
+      data.status && data.status.trim()
+        ? `<form id="git-commit-form" data-commit-cwd="${esc(cwd)}" data-commit-server="${esc(serverId)}" style="display:flex;gap:8px;margin-top:6px">` +
+            `<input id="git-commit-msg" class="search-input" style="height:40px;flex:1" type="text" placeholder="Commit message (stages all changes)..." required />` +
+            `<button class="btn btn-primary btn-sm" style="height:40px" type="submit">Stage &amp; Commit</button>` +
+          `</form>`
+        : '';
     $('picker-body').innerHTML =
       `<div style="font-size:0.84rem;color:var(--muted)">Branch: <code class="mono">${esc(data.branch)}</code></div>` +
       `<pre class="diff-lines"><span class="diff-line">${esc(data.status || 'Clean')}</span></pre>` +
-      `<pre class="diff-lines" style="max-height:52dvh">${diffHtml}</pre>`;
+      `<pre class="diff-lines" style="max-height:46dvh">${diffHtml}</pre>` +
+      commitFormHtml;
   } catch (err) {
     $('picker-body').innerHTML = `<div class="empty-inline">${esc(err.message)}</div>`;
   }
@@ -1319,6 +1377,7 @@ async function refreshConnections() {
   if (Array.isArray(data.servers)) appState.servers = data.servers;
   appState.orchestrator = data.orchestrator || null;
   if (data.presets) appState.presets = data.presets;
+  if (data.localPresets) appState.localPresets = data.localPresets;
   if (data.modelTiers) appState.modelTiers = data.modelTiers;
   renderUserFooter();
   renderTopbar();
@@ -1765,6 +1824,7 @@ async function bootAuthorizedSession() {
   appState.user = me.user;
   appState.botUsername = me.botUsername || '';
   appState.presets = me.presets || [];
+  appState.localPresets = me.localPresets || [];
   appState.dirs = dirsData.dirs || [me.user?.workspaceDir || '/root'];
   appState.activeSessionId = null;
   appState.activeSession = null;
@@ -1782,7 +1842,7 @@ async function bootAuthorizedSession() {
   }
 }
 
-async function authenticateAndBoot(inviteCode = '') {
+async function authenticateAndBoot(inviteCode = '', password = '') {
   $('auth-gate').hidden = true;
   const hashToken = window.location.hash.match(/token=([^&]+)/);
   const hashInvite = window.location.hash.match(/invite=([^&]+)/);
@@ -1800,12 +1860,14 @@ async function authenticateAndBoot(inviteCode = '') {
 
   try {
     let authRes;
-    if (initData) {
+    if (password) {
+      authRes = await api('/api/auth', { method: 'POST', json: { password } });
+    } else if (initData) {
       authRes = await api('/api/auth', { method: 'POST', json: { initData, inviteCode } });
     } else if (savedToken) {
       authRes = await api('/api/auth', { method: 'POST', json: { token: savedToken } });
     } else {
-      throw new Error('Open Virelia from your Telegram bot, or send /app in chat for a 30-day browser / Home Screen link.');
+      throw new Error('Sign in with your admin passphrase or open Virelia from Telegram.');
     }
     appState.token = authRes.token;
     localStorage.setItem('virelia_token', authRes.token);
@@ -1813,7 +1875,9 @@ async function authenticateAndBoot(inviteCode = '') {
   } catch (err) {
     localStorage.removeItem('virelia_token');
     sessionStorage.removeItem('agent_hub_token');
+    const modeInfo = await fetch('/api/auth/mode').then((r) => r.json()).catch(() => ({}));
     $('auth-message').textContent = err.message;
+    if ($('password-form')) $('password-form').hidden = !modeInfo.passwordEnabled;
     $('invite-form').hidden = !err.data?.needsInvite;
     if (inviteCode) $('invite-code-input').value = inviteCode;
     $('auth-gate').hidden = false;
@@ -1887,6 +1951,12 @@ function bindEvents() {
       input.value = text;
     }
   });
+  $('view-code')?.addEventListener('click', (e) => {
+    const recipe = e.target.closest('[data-code-recipe]');
+    if (!recipe) return;
+    $('code-prompt-input').value = recipe.dataset.codeRecipe;
+    $('code-composer-form')?.requestSubmit();
+  });
   $('sessions-page-search')?.addEventListener('input', (e) => {
     appState.sessionsPageQuery = e.target.value;
     renderCodeView();
@@ -1929,6 +1999,11 @@ function bindEvents() {
     }
   });
   $('btn-retry-auth').addEventListener('click', () => authenticateAndBoot($('invite-code-input').value.trim()));
+  $('password-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const pw = $('auth-password-input').value.trim();
+    if (pw) authenticateAndBoot('', pw);
+  });
   $('invite-form').addEventListener('submit', (e) => {
     e.preventDefault();
     authenticateAndBoot($('invite-code-input').value.trim());
@@ -2208,6 +2283,21 @@ function bindEvents() {
       }
       return;
     }
+    if (e.target.id === 'git-commit-form') {
+      e.preventDefault();
+      const msg = $('git-commit-msg').value.trim();
+      const cwd = e.target.dataset.commitCwd;
+      const serverId = e.target.dataset.commitServer || 'local';
+      if (!msg) return;
+      try {
+        const res = await api('/api/git/commit', { method: 'POST', json: { cwd, serverId, message: msg } });
+        showToast(res.ok ? 'Committed changes' : res.error || 'Commit failed');
+        openGitDiffModal(cwd, serverId);
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
     if (e.target.id !== 'custom-dir-form') return;
     e.preventDefault();
     const cwd = $('custom-dir-input').value.trim();
@@ -2335,8 +2425,154 @@ function bindEvents() {
     if (e.target === $('lightbox-dialog')) $('lightbox-dialog').close();
   });
 
-  // Connections & Servers View events
+  // Connections, Local Models & Servers View events
   $('btn-refresh-conns').addEventListener('click', refreshConnections);
+
+  $('btn-toggle-local-form')?.addEventListener('click', () => {
+    const form = $('local-conn-form');
+    form.hidden = !form.hidden;
+    if (!form.hidden) $('local-label').focus();
+  });
+  $('btn-cancel-local')?.addEventListener('click', () => {
+    $('local-conn-form').reset();
+    $('local-edit-id').value = '';
+    $('btn-save-local').textContent = 'Save local model';
+    $('local-conn-form').hidden = true;
+  });
+  $('local-preset-chips')?.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-local-preset]');
+    if (!chip) return;
+    const preset = (appState.localPresets || []).find((p) => p.provider === chip.dataset.localPreset);
+    if (!preset) return;
+    $('local-edit-id').value = '';
+    $('local-provider').value = preset.provider;
+    $('local-label').value = preset.label;
+    $('local-baseurl').value = preset.baseUrl;
+    $('local-model').value = preset.defaultModel;
+    $('local-role').value = preset.role;
+    $('local-apikey').value = '';
+    $('btn-save-local').textContent = 'Save local model';
+    $('local-conn-form').hidden = false;
+    $('local-model').focus();
+  });
+  $('btn-scan-local')?.addEventListener('click', async () => {
+    const btn = $('btn-scan-local');
+    const box = $('local-scan-results');
+    btn.disabled = true;
+    btn.textContent = 'Scanning...';
+    try {
+      const res = await api('/api/models/local-scan');
+      const runtimes = res.runtimes || [];
+      if (!runtimes.length) {
+        box.innerHTML = `<div><strong>No local runtimes detected on localhost.</strong> Start Ollama (<code>ollama serve</code>), LM Studio, or run <code>./local-bridge.sh</code> from your laptop/GPU PC.</div>`;
+      } else {
+        const itemsHtml = runtimes
+          .map(
+            (rt) =>
+              `<div style="margin-bottom:8px"><strong>${esc(rt.label)}</strong> <code class="mono">${esc(rt.baseUrl)}</code> (${rt.models.length} model${rt.models.length === 1 ? '' : 's'})` +
+              `<div class="preset-chips" style="margin-top:6px">${rt.models
+                .slice(0, 12)
+                .map(
+                  (m) =>
+                    `<button class="preset-chip" type="button" data-quick-add-local="${esc(rt.provider)}|${esc(rt.label)}|${esc(rt.baseUrl)}|${esc(m.id)}">+ ${esc(m.label || m.id)}</button>`,
+                )
+                .join('')}</div></div>`,
+          )
+          .join('');
+        box.innerHTML = `<div><strong>Detected local models — click any model to connect it to Virelia:</strong></div>${itemsHtml}`;
+      }
+      box.hidden = false;
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Scan local runtimes';
+    }
+  });
+  $('btn-fetch-local-models')?.addEventListener('click', async () => {
+    const baseUrl = $('local-baseurl').value.trim();
+    if (!baseUrl) return showToast('Enter a Base URL first');
+    const btn = $('btn-fetch-local-models');
+    btn.disabled = true;
+    btn.textContent = 'Fetching...';
+    try {
+      const res = await api('/api/models/discover', {
+        method: 'POST',
+        json: { baseUrl, apiKey: $('local-apikey').value.trim(), provider: $('local-provider').value },
+      });
+      if (!res.ok || !res.models?.length) {
+        showToast(res.error || 'No models returned from endpoint');
+      } else {
+        $('local-models-datalist').innerHTML = res.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+        if (!$('local-model').value.trim() || $('local-model').value === 'local-model') $('local-model').value = res.models[0].id;
+        showToast(`Found ${res.models.length} model${res.models.length === 1 ? '' : 's'} — click Model ID to pick`);
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Fetch models';
+    }
+  });
+  $('btn-fetch-api-models')?.addEventListener('click', async () => {
+    const baseUrl = $('conn-baseurl').value.trim();
+    if (!baseUrl) return showToast('Enter a Base URL first');
+    const btn = $('btn-fetch-api-models');
+    btn.disabled = true;
+    btn.textContent = 'Fetching...';
+    try {
+      const res = await api('/api/models/discover', {
+        method: 'POST',
+        json: {
+          baseUrl,
+          apiKey: $('conn-apikey').value.trim(),
+          connectionId: $('conn-edit-id').value.trim() || undefined,
+        },
+      });
+      if (!res.ok || !res.models?.length) {
+        showToast(res.error || 'Could not fetch models from endpoint');
+      } else {
+        $('api-models-datalist').innerHTML = res.models.map((m) => `<option value="${esc(m.id)}"></option>`).join('');
+        showToast(`Loaded ${res.models.length} models into Model ID picker`);
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Fetch models';
+    }
+  });
+  $('local-conn-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const editId = $('local-edit-id').value.trim();
+    const payload = {
+      category: 'local',
+      kind: 'openai_compat',
+      provider: $('local-provider').value || 'ollama',
+      label: $('local-label').value.trim(),
+      baseUrl: $('local-baseurl').value.trim(),
+      model: $('local-model').value.trim(),
+      role: $('local-role').value,
+      apiKey: $('local-apikey').value.trim(),
+      enabled: true,
+    };
+    try {
+      if (editId) {
+        await api(`/api/connections/${encodeURIComponent(editId)}`, { method: 'PATCH', json: payload });
+        showToast('Local model updated');
+      } else {
+        await api('/api/connections', { method: 'POST', json: payload });
+        showToast('Local model connected to Orchestrator');
+      }
+      $('local-conn-form').reset();
+      $('local-edit-id').value = '';
+      $('btn-save-local').textContent = 'Save local model';
+      $('local-conn-form').hidden = true;
+      await refreshConnections();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   $('btn-toggle-server-form')?.addEventListener('click', () => {
     const form = $('server-form');
@@ -2372,7 +2608,43 @@ function bindEvents() {
     try {
       const res = await api(`/api/servers/${encodeURIComponent(id)}/probe`, { method: 'POST' });
       if (res.servers) appState.servers = res.servers;
-      renderServersSection();
+      if (localList) {
+    if (!localConns.length) {
+      localList.innerHTML = `<div class="empty-inline">No local models connected yet. Click <strong>Scan local runtimes</strong> to auto-detect Ollama / LM Studio / vLLM, or click any preset above.</div>`;
+    } else {
+      localList.innerHTML = localConns
+        .map(
+          (c) =>
+            `<div class="conn-card">` +
+              `<div class="conn-card-top">` +
+                `<div class="conn-card-title">` +
+                  `<span>${esc(c.label)}</span>` +
+                  `<span class="step-chip">Local</span>` +
+                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                `</div>` +
+                `<label class="switch">` +
+                  `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
+                  `<span class="switch-track"></span>` +
+                  `<span>${c.enabled ? 'On' : 'Off'}</span>` +
+                `</label>` +
+              `</div>` +
+              `<div class="conn-card-meta">` +
+                `<code class="mono">${esc(c.model)}</code>` +
+                `<span>·</span><span>Role: <b>${esc(c.role)}</b></span>` +
+                `<span>·</span><code class="mono">${esc(c.baseUrl)}</code>` +
+              `</div>` +
+              `<div class="conn-card-actions">` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-edit-local="${esc(c.id)}">Edit</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-del-conn="${esc(c.id)}">Delete</button>` +
+              `</div>` +
+            `</div>`,
+        )
+        .join('');
+    }
+  }
+
+  renderServersSection();
       showToast(res.probe?.ok ? `Connected (${res.probe.latencyMs}ms · ${res.probe.os})` : `SSH failed: ${res.probe?.error || 'unreachable'}`);
     } catch (err) {
       showToast(err.message);
@@ -2406,7 +2678,43 @@ function bindEvents() {
         $('server-auth-box').hidden = false;
       }
       renderUserFooter();
-      renderServersSection();
+      if (localList) {
+    if (!localConns.length) {
+      localList.innerHTML = `<div class="empty-inline">No local models connected yet. Click <strong>Scan local runtimes</strong> to auto-detect Ollama / LM Studio / vLLM, or click any preset above.</div>`;
+    } else {
+      localList.innerHTML = localConns
+        .map(
+          (c) =>
+            `<div class="conn-card">` +
+              `<div class="conn-card-top">` +
+                `<div class="conn-card-title">` +
+                  `<span>${esc(c.label)}</span>` +
+                  `<span class="step-chip">Local</span>` +
+                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                `</div>` +
+                `<label class="switch">` +
+                  `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
+                  `<span class="switch-track"></span>` +
+                  `<span>${c.enabled ? 'On' : 'Off'}</span>` +
+                `</label>` +
+              `</div>` +
+              `<div class="conn-card-meta">` +
+                `<code class="mono">${esc(c.model)}</code>` +
+                `<span>·</span><span>Role: <b>${esc(c.role)}</b></span>` +
+                `<span>·</span><code class="mono">${esc(c.baseUrl)}</code>` +
+              `</div>` +
+              `<div class="conn-card-actions">` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-edit-local="${esc(c.id)}">Edit</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-del-conn="${esc(c.id)}">Delete</button>` +
+              `</div>` +
+            `</div>`,
+        )
+        .join('');
+    }
+  }
+
+  renderServersSection();
       showToast(`Server "${res.server.label}" added`);
     } catch (err) {
       showToast(err.message);
@@ -2544,7 +2852,43 @@ function bindEvents() {
       try {
         const res = await api(`/api/servers/${encodeURIComponent(id)}/probe`, { method: 'POST' });
         if (res.servers) appState.servers = res.servers;
-        renderServersSection();
+        if (localList) {
+    if (!localConns.length) {
+      localList.innerHTML = `<div class="empty-inline">No local models connected yet. Click <strong>Scan local runtimes</strong> to auto-detect Ollama / LM Studio / vLLM, or click any preset above.</div>`;
+    } else {
+      localList.innerHTML = localConns
+        .map(
+          (c) =>
+            `<div class="conn-card">` +
+              `<div class="conn-card-top">` +
+                `<div class="conn-card-title">` +
+                  `<span>${esc(c.label)}</span>` +
+                  `<span class="step-chip">Local</span>` +
+                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                `</div>` +
+                `<label class="switch">` +
+                  `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
+                  `<span class="switch-track"></span>` +
+                  `<span>${c.enabled ? 'On' : 'Off'}</span>` +
+                `</label>` +
+              `</div>` +
+              `<div class="conn-card-meta">` +
+                `<code class="mono">${esc(c.model)}</code>` +
+                `<span>·</span><span>Role: <b>${esc(c.role)}</b></span>` +
+                `<span>·</span><code class="mono">${esc(c.baseUrl)}</code>` +
+              `</div>` +
+              `<div class="conn-card-actions">` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-edit-local="${esc(c.id)}">Edit</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-del-conn="${esc(c.id)}">Delete</button>` +
+              `</div>` +
+            `</div>`,
+        )
+        .join('');
+    }
+  }
+
+  renderServersSection();
         showToast(res.probe?.ok ? `Online (${res.probe.latencyMs}ms · ${res.probe.hostname})` : `Probe failed: ${res.probe?.error || 'unreachable'}`);
       } catch (err) {
         showToast(err.message);
@@ -2563,7 +2907,43 @@ function bindEvents() {
       try {
         const res = await api(`/api/servers/${encodeURIComponent(id)}/bootstrap`, { method: 'POST' });
         if (res.servers) appState.servers = res.servers;
-        renderServersSection();
+        if (localList) {
+    if (!localConns.length) {
+      localList.innerHTML = `<div class="empty-inline">No local models connected yet. Click <strong>Scan local runtimes</strong> to auto-detect Ollama / LM Studio / vLLM, or click any preset above.</div>`;
+    } else {
+      localList.innerHTML = localConns
+        .map(
+          (c) =>
+            `<div class="conn-card">` +
+              `<div class="conn-card-top">` +
+                `<div class="conn-card-title">` +
+                  `<span>${esc(c.label)}</span>` +
+                  `<span class="step-chip">Local</span>` +
+                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                `</div>` +
+                `<label class="switch">` +
+                  `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
+                  `<span class="switch-track"></span>` +
+                  `<span>${c.enabled ? 'On' : 'Off'}</span>` +
+                `</label>` +
+              `</div>` +
+              `<div class="conn-card-meta">` +
+                `<code class="mono">${esc(c.model)}</code>` +
+                `<span>·</span><span>Role: <b>${esc(c.role)}</b></span>` +
+                `<span>·</span><code class="mono">${esc(c.baseUrl)}</code>` +
+              `</div>` +
+              `<div class="conn-card-actions">` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-edit-local="${esc(c.id)}">Edit</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-del-conn="${esc(c.id)}">Delete</button>` +
+              `</div>` +
+            `</div>`,
+        )
+        .join('');
+    }
+  }
+
+  renderServersSection();
         showToast(res.ok ? 'Server CLIs bootstrapped & probed' : `Bootstrap error: ${res.error || 'failed'}`);
       } catch (err) {
         showToast(err.message);
@@ -2609,11 +2989,87 @@ function bindEvents() {
         const res = await api(`/api/servers/${encodeURIComponent(delSrv.dataset.delServer)}`, { method: 'DELETE' });
         if (res.servers) appState.servers = res.servers;
         renderUserFooter();
-        renderServersSection();
+        if (localList) {
+    if (!localConns.length) {
+      localList.innerHTML = `<div class="empty-inline">No local models connected yet. Click <strong>Scan local runtimes</strong> to auto-detect Ollama / LM Studio / vLLM, or click any preset above.</div>`;
+    } else {
+      localList.innerHTML = localConns
+        .map(
+          (c) =>
+            `<div class="conn-card">` +
+              `<div class="conn-card-top">` +
+                `<div class="conn-card-title">` +
+                  `<span>${esc(c.label)}</span>` +
+                  `<span class="step-chip">Local</span>` +
+                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                `</div>` +
+                `<label class="switch">` +
+                  `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
+                  `<span class="switch-track"></span>` +
+                  `<span>${c.enabled ? 'On' : 'Off'}</span>` +
+                `</label>` +
+              `</div>` +
+              `<div class="conn-card-meta">` +
+                `<code class="mono">${esc(c.model)}</code>` +
+                `<span>·</span><span>Role: <b>${esc(c.role)}</b></span>` +
+                `<span>·</span><code class="mono">${esc(c.baseUrl)}</code>` +
+              `</div>` +
+              `<div class="conn-card-actions">` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-edit-local="${esc(c.id)}">Edit</button>` +
+                `<button class="btn btn-secondary btn-sm" type="button" data-del-conn="${esc(c.id)}">Delete</button>` +
+              `</div>` +
+            `</div>`,
+        )
+        .join('');
+    }
+  }
+
+  renderServersSection();
         showToast('Server removed');
       } catch (err) {
         showToast(err.message);
       }
+      return;
+    }
+    const quickLocal = e.target.closest('[data-quick-add-local]');
+    if (quickLocal) {
+      const [provider, rtLabel, baseUrl, model] = quickLocal.dataset.quickAddLocal.split('|');
+      try {
+        await api('/api/connections', {
+          method: 'POST',
+          json: {
+            category: 'local',
+            kind: 'openai_compat',
+            provider,
+            label: `${rtLabel} · ${model}`.slice(0, 64),
+            baseUrl,
+            model,
+            role: /coder|code|deepseek/i.test(model) ? 'coding' : 'general',
+            enabled: true,
+          },
+        });
+        await refreshConnections();
+        showToast(`Added local model "${model}" to Orchestrator`);
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+    const editLocal = e.target.closest('[data-edit-local]');
+    if (editLocal) {
+      const c = appState.connections.find((x) => x.id === editLocal.dataset.editLocal);
+      if (!c) return;
+      $('local-edit-id').value = c.id;
+      $('local-provider').value = c.provider || 'ollama';
+      $('local-label').value = c.label;
+      $('local-baseurl').value = c.baseUrl;
+      $('local-model').value = c.model;
+      $('local-role').value = c.role;
+      $('local-apikey').value = '';
+      $('btn-save-local').textContent = 'Update local model';
+      $('local-conn-form').hidden = false;
+      $('local-label').focus();
       return;
     }
     const editBtn = e.target.closest('[data-edit-conn]');

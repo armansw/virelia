@@ -17,7 +17,7 @@ import {
   routeAutoAgent,
   shellQuote,
 } from '../agents.mjs';
-import { createVaultManager, decryptJson, encryptJson, maskSecret } from '../vault.mjs';
+import { createVaultManager, decryptJson, encryptJson, LOCAL_MODEL_PRESETS, maskSecret } from '../vault.mjs';
 import {
   issueAppToken,
   loadSessionsStore,
@@ -334,6 +334,32 @@ test('unified subscriptions include all 4 slots and servers vault generates encr
 
     // shellQuote safely neutralizes single quotes
     assert.equal(shellQuote("it's $(rm -rf /)"), "'it'\\''s $(rm -rf /)'");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('local models integrate alongside subscriptions in vault and orchestrator without requiring API keys', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agent-hub-local-'));
+  try {
+    assert.ok(LOCAL_MODEL_PRESETS.some((p) => p.provider === 'ollama'));
+    assert.ok(LOCAL_MODEL_PRESETS.some((p) => p.provider === 'lmstudio'));
+
+    const vm = createVaultManager({ hubDir: dir, adminUserId: 'local-admin', secret: 'local-secret-123' });
+    const { connection, profile } = vm.upsertConnection('local-admin', {
+      provider: 'ollama',
+      kind: 'openai_compat',
+      label: 'Ollama · qwen2.5-coder:14b',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'qwen2.5-coder:14b',
+      role: 'coding',
+      enabled: true,
+    });
+    assert.equal(connection.category, 'local');
+    assert.equal(connection.apiKey, '');
+    assert.ok(profile.orchestrator.workerIds.includes(connection.id), 'local model should auto-join orchestrator workers');
+    assert.ok(profile.connections.some((c) => c.id === 'cli-grok' && c.category === 'subscription'));
+    assert.ok(profile.connections.some((c) => c.id === connection.id && c.category === 'local'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

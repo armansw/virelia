@@ -1316,6 +1316,88 @@ export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) 
   return { ...res, connId: conn.id, label: conn.label, tier, effort: tier };
 }
 
+export async function discoverModels({ baseUrl, apiKey = '', provider = '' } = {}) {
+  const raw = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!raw) return { ok: false, models: [], error: 'Base URL is required' };
+  const t0 = Date.now();
+  const headers = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  // 1) Try standard OpenAI-compatible /models endpoint
+  const modelsUrl = raw.endsWith('/models') ? raw : `${raw}/models`;
+  try {
+    const res = await fetch(modelsUrl, { headers, signal: AbortSignal.timeout(3000) });
+    if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const list = Array.isArray(data.data) ? data.data : Array.isArray(data.models) ? data.models : [];
+      const models = list
+        .map((m) => ({
+          id: String(m.id || m.name || '').trim(),
+          label: String(m.id || m.name || '').trim(),
+          ownedBy: m.owned_by || '',
+        }))
+        .filter((m) => m.id)
+        .slice(0, 120);
+      if (models.length) {
+        return { ok: true, models, endpoint: modelsUrl, latencyMs: Date.now() - t0 };
+      }
+    }
+  } catch {
+    // Fall through to Ollama native tags
+  }
+
+  // 2) Fallback: Ollama native /api/tags endpoint
+  const rootUrl = raw.replace(/\/v1$/i, '');
+  const tagsUrl = `${rootUrl}/api/tags`;
+  if (provider === 'ollama' || /:11434\b/.test(raw) || /ollama/i.test(raw)) {
+    try {
+      const res = await fetch(tagsUrl, { headers, signal: AbortSignal.timeout(3000) });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const models = (data.models || [])
+          .map((m) => ({
+            id: String(m.name || m.model || '').trim(),
+            label: m.size ? `${m.name} (${(m.size / 1e9).toFixed(1)} GB)` : String(m.name || ''),
+          }))
+          .filter((m) => m.id);
+        return { ok: true, models, endpoint: tagsUrl, latencyMs: Date.now() - t0 };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    ok: false,
+    models: [],
+    endpoint: modelsUrl,
+    latencyMs: Date.now() - t0,
+    error: `Could not list models from ${modelsUrl}`,
+  };
+}
+
+export async function scanLocalRuntimes() {
+  const candidates = [
+    { provider: 'ollama', label: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1' },
+    { provider: 'lmstudio', label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1' },
+    { provider: 'vllm', label: 'vLLM / SGLang', baseUrl: 'http://127.0.0.1:8000/v1' },
+    { provider: 'llamacpp', label: 'llama.cpp', baseUrl: 'http://127.0.0.1:8080/v1' },
+  ];
+  if (process.env.DOCKER_CONTAINER === '1' || existsSync('/.dockerenv')) {
+    candidates.push(
+      { provider: 'ollama', label: 'Ollama (Host)', baseUrl: 'http://host.docker.internal:11434/v1' },
+      { provider: 'lmstudio', label: 'LM Studio (Host)', baseUrl: 'http://host.docker.internal:1234/v1' },
+    );
+  }
+  const results = await Promise.all(
+    candidates.map(async (c) => {
+      const r = await discoverModels({ baseUrl: c.baseUrl, provider: c.provider });
+      return { ...c, ...r };
+    }),
+  );
+  return results.filter((r) => r.ok && r.models.length > 0);
+}
+
 export async function testConnection(conn, cliHome = '/root') {
   const t0 = Date.now();
   if (!conn) return { ok: false, error: 'Connection not found' };

@@ -1,4 +1,5 @@
 .env
+data/
 state.json
 state.json.tmp.*
 jobs/

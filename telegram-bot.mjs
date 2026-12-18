@@ -1,16 +1,18 @@
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { AGENT_ENV, checkStatus, DEFAULT_CWD, orchestrate, runAgent, runTeam } from './agents.mjs';
-import { startWebAppServer } from './webapp-server.mjs';
+import { issueAppToken, startWebAppServer } from './webapp-server.mjs';
 
 const execFileAsync = promisify(execFile);
 
-const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
+const TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 const ALLOWED_ID = Number(process.env.TELEGRAM_ALLOWED_USER_ID || 0);
-const WEBAPP_URL = process.env.WEBAPP_URL || 'http://127.0.0.1:8788';
-const HUB_DIR = process.env.AGENT_HUB_DIR || '/opt/agent-hub';
+const WEBAPP_URL = process.env.WEBAPP_URL || `http://127.0.0.1:${process.env.WEBAPP_PORT || 8788}`;
+const HUB_DIR =
+  process.env.AGENT_HUB_DIR || (existsSync('/opt/agent-hub') ? '/opt/agent-hub' : resolve(process.cwd(), 'data'));
 let webAppHandle = null;
 const STATE_FILE = join(HUB_DIR, 'state.json');
 const JOBS_DIR = join(HUB_DIR, 'jobs');
@@ -1165,11 +1167,31 @@ async function gracefulShutdown(sig) {
   process.exit(0);
 }
 
-async function poll() {
-  if (!TOKEN || !ALLOWED_ID) {
-    console.error('Set TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USER_ID in environment.');
-    process.exit(1);
+function loadOrCreateStandaloneSecrets() {
+  mkdirSync(HUB_DIR, { recursive: true });
+  const secFile = join(HUB_DIR, '.standalone-auth.json');
+  if (existsSync(secFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(secFile, 'utf8'));
+      if (parsed.authSecret && parsed.password) return parsed;
+    } catch {
+      // regenerate
+    }
   }
+  const next = {
+    authSecret: randomBytes(32).toString('hex'),
+    password: randomBytes(9).toString('base64url'),
+  };
+  writeFileSync(secFile, JSON.stringify(next, null, 2), { mode: 0o600 });
+  return next;
+}
+
+async function poll() {
+  const hasTelegram = Boolean(TOKEN && ALLOWED_ID);
+  const standalone = hasTelegram ? null : loadOrCreateStandaloneSecrets();
+  const authSecret = TOKEN || process.env.HUB_VAULT_SECRET || standalone.authSecret;
+  const adminPassword = process.env.VIRELIA_ADMIN_PASSWORD || (standalone ? standalone.password : '');
+
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
@@ -1178,7 +1200,9 @@ async function poll() {
 
   webAppHandle = startWebAppServer({
     botToken: TOKEN,
-    allowedUserId: ALLOWED_ID,
+    authSecret,
+    adminPassword,
+    allowedUserId: hasTelegram ? ALLOWED_ID : 'local-admin',
     hubDir: HUB_DIR,
     filesDir: FILES_DIR,
     voiceDir: VOICE_DIR,
@@ -1192,11 +1216,28 @@ async function poll() {
     saveJobLog,
     recordJob,
     pendingApprovals,
-    onNotifyTelegram: (targetChatId, html) =>
-      sendHtml(targetChatId, html, {
-        inline_keyboard: [[{ text: '🚀 Open Virelia', web_app: { url: WEBAPP_URL } }]],
-      }),
+    onNotifyTelegram: hasTelegram
+      ? (targetChatId, html) =>
+          sendHtml(targetChatId, html, {
+            inline_keyboard: [[{ text: '🚀 Open Virelia', web_app: { url: WEBAPP_URL } }]],
+          })
+      : null,
   });
+
+  if (!hasTelegram) {
+    const port = Number(process.env.WEBAPP_PORT || 8788);
+    const loginTok = issueAppToken('local-admin', authSecret);
+    const baseUrl = process.env.WEBAPP_URL || `http://127.0.0.1:${port}`;
+    console.log('');
+    console.log('============================================================');
+    console.log('  Virelia — Standalone Web/PWA Mode (No Telegram required)');
+    console.log(`  App URL:        ${baseUrl}`);
+    console.log(`  1-Click Login:  ${baseUrl}/#token=${encodeURIComponent(loginTok)}`);
+    console.log(`  Passphrase:     ${adminPassword}`);
+    console.log('============================================================');
+    console.log('');
+    return;
+  }
 
   await tg('setMyCommands', { commands: COMMANDS }).catch((err) => console.error('setMyCommands error:', err));
   if (WEBAPP_URL) {

@@ -152,7 +152,14 @@
             </span>
             <h2 id="auth-title">Welcome to Virelia</h2>
           </div>
-          <p id="auth-message">Open Virelia from your configured Telegram bot, or send <code>/app</code> in chat for a browser link.</p>
+          <p id="auth-message">Open Virelia from your configured Telegram bot, or sign in with your admin passphrase.</p>
+          <form id="password-form" class="invite-form" hidden>
+            <label class="field">
+              <span>Admin passphrase</span>
+              <input id="auth-password-input" class="mono" type="password" placeholder="Enter VIRELIA_ADMIN_PASSWORD" autocomplete="current-password" />
+            </label>
+            <button class="btn btn-primary btn-full" type="submit">Sign in</button>
+          </form>
           <form id="invite-form" class="invite-form" hidden>
             <label class="field">
               <span>Invite code</span>
@@ -270,6 +277,13 @@
                 </div>
               </div>
             </form>
+
+            <div class="code-recipes" aria-label="Quick code actions">
+              <button class="preset-chip" type="button" data-code-recipe="Check disk space, RAM, CPU load, and running systemd services">Server health</button>
+              <button class="preset-chip" type="button" data-code-recipe="Summarize git status, current branch, and recent commits in this repo">Git status</button>
+              <button class="preset-chip" type="button" data-code-recipe="Map the repository structure and explain the main entrypoints">Explain repo</button>
+              <button class="preset-chip" type="button" data-code-recipe="Run the test suite and fix any failing tests">Run tests</button>
+            </div>
           </div>
 
           <div class="code-sessions-section">
@@ -305,6 +319,66 @@
               </div>
             </div>
             <div id="cli-conns-list" class="stack-list"></div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-head-row">
+              <div>
+                <h3>Local Models (Ollama · LM Studio · vLLM · llama.cpp)</h3>
+                <p class="panel-sub">Run your own local or LAN/GPU-tunneled models alongside your subscriptions — zero API keys required.</p>
+              </div>
+              <div class="conn-card-actions">
+                <button id="btn-scan-local" class="btn btn-secondary btn-sm" type="button">Scan local runtimes</button>
+                <button id="btn-toggle-local-form" class="btn btn-primary btn-sm" type="button">+ Add local model</button>
+              </div>
+            </div>
+
+            <div id="local-scan-results" class="oauth-box" hidden></div>
+            <div id="local-preset-chips" class="preset-chips"></div>
+
+            <form id="local-conn-form" class="conn-form" hidden>
+              <input id="local-edit-id" type="hidden" value="" />
+              <input id="local-provider" type="hidden" value="ollama" />
+              <div class="form-grid">
+                <label class="field">
+                  <span>Display name</span>
+                  <input id="local-label" type="text" placeholder="e.g. Local Qwen 2.5 Coder" required />
+                </label>
+                <label class="field">
+                  <span>Role in Orchestrator</span>
+                  <select id="local-role">
+                    <option value="coding">Coding</option>
+                    <option value="general">General</option>
+                    <option value="research">Research</option>
+                    <option value="planner">Planner / Brain</option>
+                    <option value="architecture">Architecture</option>
+                    <option value="review">Review</option>
+                  </select>
+                </label>
+                <label class="field field-span-2">
+                  <span>Local or Tunnel Base URL</span>
+                  <div class="input-with-btn">
+                    <input id="local-baseurl" class="mono" type="url" placeholder="http://127.0.0.1:11434/v1" required />
+                    <button id="btn-fetch-local-models" class="btn btn-secondary btn-sm" type="button">Fetch models</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>Model ID</span>
+                  <input id="local-model" class="mono" type="text" list="local-models-datalist" placeholder="qwen2.5-coder:14b" required />
+                  <datalist id="local-models-datalist"></datalist>
+                </label>
+                <label class="field">
+                  <span>Optional token (usually blank)</span>
+                  <input id="local-apikey" class="mono" type="password" placeholder="Optional bearer token" autocomplete="new-password" />
+                </label>
+              </div>
+              <div class="form-actions">
+                <button class="btn btn-primary" type="submit" id="btn-save-local">Save local model</button>
+                <button class="btn btn-secondary" type="button" id="btn-cancel-local">Cancel</button>
+              </div>
+            </form>
+
+            <div id="local-conns-list" class="stack-list"></div>
           </div>
 
           <div class="panel-section">
@@ -402,7 +476,8 @@
                 </label>
                 <label class="field">
                   <span>Model ID</span>
-                  <input id="conn-model" class="mono" type="text" placeholder="gpt-4.1 / claude-sonnet-4-5" required />
+                  <input id="conn-model" class="mono" type="text" list="api-models-datalist" placeholder="gpt-4.1 / claude-sonnet-4-5" required />
+                  <datalist id="api-models-datalist"></datalist>
                 </label>
                 <label class="field">
                   <span>Role</span>
@@ -417,7 +492,10 @@
                 </label>
                 <label class="field field-span-2">
                   <span>Base URL</span>
-                  <input id="conn-baseurl" class="mono" type="url" placeholder="https://api.openai.com/v1" required />
+                  <div class="input-with-btn">
+                    <input id="conn-baseurl" class="mono" type="url" placeholder="https://api.openai.com/v1" required />
+                    <button id="btn-fetch-api-models" class="btn btn-secondary btn-sm" type="button">Fetch models</button>
+                  </div>
                 </label>
                 <label class="field field-span-2">
                   <span>API key (encrypted at rest; leave blank when editing to keep existing)</span>
@@ -559,6 +637,13 @@
                 <button class="btn btn-primary" type="submit">Save orchestrator settings</button>
               </div>
             </form>
+
+            <div class="code-recipes" aria-label="Quick code actions">
+              <button class="preset-chip" type="button" data-code-recipe="Check disk space, RAM, CPU load, and running systemd services">Server health</button>
+              <button class="preset-chip" type="button" data-code-recipe="Summarize git status, current branch, and recent commits in this repo">Git status</button>
+              <button class="preset-chip" type="button" data-code-recipe="Map the repository structure and explain the main entrypoints">Explain repo</button>
+              <button class="preset-chip" type="button" data-code-recipe="Run the test suite and fix any failing tests">Run tests</button>
+            </div>
           </div>
 
           <!-- Sub-tab: Schedules & Approvals -->
