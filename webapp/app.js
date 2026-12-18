@@ -3906,6 +3906,218 @@ if (tg) {
   document.addEventListener('pointerleave', () => setDrag(false));
 })();
 
+// Custom Virelia Select: replaces ugly native OS / Ubuntu-orange <select> popups everywhere
+(function initCustomSelects() {
+  let openMenu = null;
+  let openBtn = null;
+  let openSelect = null;
+
+  const CHEV_SVG =
+    '<svg class="v-select-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>';
+  const CHECK_SVG =
+    '<svg class="v-select-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>';
+
+  function closeMenu() {
+    if (openMenu) {
+      openMenu.remove();
+      openMenu = null;
+    }
+    if (openBtn) {
+      openBtn.classList.remove('is-open');
+      openBtn.setAttribute('aria-expanded', 'false');
+      openBtn = null;
+    }
+    openSelect = null;
+  }
+
+  function syncButton(sel) {
+    const btn = sel._vSelectBtn;
+    if (!btn) return;
+    const labelEl = btn.querySelector('.v-select-label');
+    const opt = sel.selectedOptions?.[0] || sel.options?.[sel.selectedIndex] || sel.options?.[0];
+    if (labelEl) labelEl.textContent = opt ? opt.textContent.trim() : 'Select…';
+    btn.disabled = Boolean(sel.disabled);
+  }
+
+  function positionMenu(menu, btn) {
+    const r = btn.getBoundingClientRect();
+    const width = Math.max(r.width, 180);
+    menu.style.width = `${Math.min(width, window.innerWidth - 16)}px`;
+    const menuH = Math.min(menu.scrollHeight || 220, 280);
+    const spaceBelow = window.innerHeight - r.bottom - 10;
+    const spaceAbove = r.top - 10;
+    const flip = spaceBelow < Math.min(menuH, 160) && spaceAbove > spaceBelow;
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - Math.min(width, window.innerWidth - 16) - 8));
+    menu.style.left = `${left}px`;
+    if (flip) {
+      menu.style.top = 'auto';
+      menu.style.bottom = `${Math.max(8, window.innerHeight - r.top + 6)}px`;
+      menu.style.maxHeight = `${Math.max(120, Math.min(280, spaceAbove))}px`;
+    } else {
+      menu.style.bottom = 'auto';
+      menu.style.top = `${Math.max(8, r.bottom + 6)}px`;
+      menu.style.maxHeight = `${Math.max(120, Math.min(280, spaceBelow))}px`;
+    }
+  }
+
+  function openFor(sel, btn) {
+    if (openSelect === sel) {
+      closeMenu();
+      return;
+    }
+    closeMenu();
+    const isCompact = sel.classList.contains('claude-model-select');
+    const menu = document.createElement('div');
+    menu.className = 'v-select-menu';
+    menu.setAttribute('role', 'listbox');
+    const opts = Array.from(sel.options || []);
+    let focusedIdx = Math.max(0, sel.selectedIndex);
+
+    const optButtons = opts.map((opt, idx) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `v-select-opt${isCompact ? ' is-compact' : ''}${opt.selected ? ' is-selected' : ''}`;
+      b.setAttribute('role', 'option');
+      b.setAttribute('aria-selected', opt.selected ? 'true' : 'false');
+      b.disabled = Boolean(opt.disabled);
+      b.innerHTML = `<span class="v-select-label">${esc(opt.textContent.trim())}</span>${opt.selected ? CHECK_SVG : ''}`;
+      b.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (sel.value !== opt.value) {
+          sel.value = opt.value;
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        syncButton(sel);
+        closeMenu();
+        btn.focus();
+      });
+      b.addEventListener('mouseenter', () => {
+        focusedIdx = idx;
+        optButtons.forEach((el, j) => el.classList.toggle('is-focused', j === idx));
+      });
+      menu.appendChild(b);
+      return b;
+    });
+
+    const onKey = (e) => {
+      if (openMenu !== menu) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu();
+        btn.focus();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const dir = e.key === 'ArrowDown' ? 1 : -1;
+        focusedIdx = (focusedIdx + dir + optButtons.length) % Math.max(1, optButtons.length);
+        optButtons.forEach((el, j) => el.classList.toggle('is-focused', j === focusedIdx));
+        optButtons[focusedIdx]?.scrollIntoView({ block: 'nearest' });
+      } else if (e.key === 'Enter' && optButtons[focusedIdx]) {
+        e.preventDefault();
+        optButtons[focusedIdx].click();
+      }
+    };
+    menu._onKey = onKey;
+    document.body.appendChild(menu);
+    positionMenu(menu, btn);
+    optButtons[focusedIdx]?.scrollIntoView({ block: 'nearest' });
+    btn.classList.add('is-open');
+    btn.setAttribute('aria-expanded', 'true');
+    openMenu = menu;
+    openBtn = btn;
+    openSelect = sel;
+  }
+
+  function enhanceSelect(sel) {
+    if (!(sel instanceof HTMLSelectElement) || sel._vSelectBtn) return;
+    const isCompact = sel.classList.contains('claude-model-select');
+    const wrap = document.createElement('div');
+    wrap.className = 'v-select-wrap';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `v-select-btn${isCompact ? ' is-compact' : ''}`;
+    btn.setAttribute('aria-haspopup', 'listbox');
+    btn.setAttribute('aria-expanded', 'false');
+    if (sel.getAttribute('aria-label')) btn.setAttribute('aria-label', sel.getAttribute('aria-label'));
+    btn.innerHTML = `<span class="v-select-label"></span>${CHEV_SVG}`;
+
+    sel.parentNode?.insertBefore(wrap, sel);
+    wrap.appendChild(sel);
+    wrap.appendChild(btn);
+    sel.classList.add('v-select-native');
+    sel.tabIndex = -1;
+    sel._vSelectBtn = btn;
+
+    // Keep button label synced even when app.js sets `sel.value = ...` directly
+    const proto = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+    if (proto?.get && proto?.set && !sel._vPatchedValue) {
+      sel._vPatchedValue = true;
+      Object.defineProperty(sel, 'value', {
+        get() { return proto.get.call(this); },
+        set(v) {
+          proto.set.call(this, v);
+          syncButton(this);
+        },
+      });
+    }
+
+    sel.addEventListener('change', () => syncButton(sel));
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openFor(sel, btn);
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!openMenu || openSelect !== sel) openFor(sel, btn);
+      }
+    });
+
+    new MutationObserver(() => syncButton(sel)).observe(sel, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'selected'],
+    });
+    syncButton(sel);
+  }
+
+  function scan(root = document) {
+    root.querySelectorAll?.('select').forEach(enhanceSelect);
+  }
+
+  document.addEventListener('click', (e) => {
+    if (!openMenu) return;
+    if (openMenu.contains(e.target) || openBtn?.contains(e.target)) return;
+    closeMenu();
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    if (openMenu?._onKey) openMenu._onKey(e);
+  }, true);
+  window.addEventListener('resize', () => {
+    if (openMenu && openBtn) positionMenu(openMenu, openBtn);
+  });
+  window.addEventListener('scroll', (e) => {
+    if (openMenu && !openMenu.contains(e.target)) closeMenu();
+  }, true);
+
+  new MutationObserver((muts) => {
+    for (const m of muts) {
+      for (const node of m.addedNodes) {
+        if (node instanceof Element) {
+          if (node.tagName === 'SELECT') enhanceSelect(node);
+          else scan(node);
+        }
+      }
+    }
+  }).observe(document.documentElement, { childList: true, subtree: true });
+
+  scan(document);
+})();
+
 const savedTheme = localStorage.getItem('agent_hub_theme') || 'dark';
 applyTheme(savedTheme);
 bindEvents();

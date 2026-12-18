@@ -2715,3 +2715,156 @@ html.is-maximized .win-btn .ico-restore { display: block; }
   border-color: var(--pv-accent);
   color: var(--ink);
 }
+
+/* Custom Virelia Select (replaces ugly native OS / Ubuntu orange <select> popups) */
+select.v-select-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+  pointer-events: none !important;
+  opacity: 0 !important;
+}
+.v-select-wrap {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+.v-select-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px 0 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-radius: var(--r-md, 10px);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background 140ms var(--ease), box-shadow 140ms var(--ease);
+}
+.v-select-btn:hover {
+  border-color: var(--border-strong);
+  background: color-mix(in srgb, var(--surface-2) 82%, var(--primary-tint));
+}
+.v-select-btn:focus-visible,
+.v-select-btn.is-open {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px oklch(0.655 0.215 302 / 0.16);
+}
+.v-select-btn.is-compact {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 9px 0 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border-color: color-mix(in srgb, var(--pv-accent, var(--primary)) 34%, var(--border));
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.v-select-btn.is-compact:hover,
+.v-select-btn.is-compact.is-open {
+  border-color: var(--pv-accent, var(--primary));
+  color: var(--ink);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--pv-accent, var(--primary)) 18%, transparent);
+}
+.v-select-label {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.v-select-chev {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 150ms var(--ease), color 150ms var(--ease);
+}
+.v-select-btn.is-open .v-select-chev {
+  transform: rotate(180deg);
+  color: var(--primary);
+}
+.v-select-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 180px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: #140f1e;
+  box-shadow: var(--shadow-dialog), 0 0 0 1px oklch(0.655 0.215 302 / 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: vireliaPopIn 125ms ease-out;
+}
+.v-select-opt {
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  transition: background 110ms var(--ease), color 110ms var(--ease);
+}
+.v-select-opt.is-compact {
+  padding: 7px 9px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.v-select-opt:hover,
+.v-select-opt.is-focused {
+  background: var(--primary-tint);
+  color: var(--ink);
+}
+.v-select-opt.is-selected {
+  background: color-mix(in srgb, var(--primary) 18%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+}
+.v-select-check {
+  width: 14px;
+  height: 14px;
+  color: var(--primary);
+  flex-shrink: 0;
+}
+.v-select-menu::-webkit-scrollbar { width: 6px; }
+.v-select-menu::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
+
+/* Settings form grid alignment polish */
+#view-settings .form-grid {
+  align-items: end;
+}
+#view-settings .field > span {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
