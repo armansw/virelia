@@ -1,0 +1,30 @@
+export const colors = {
+  bg: '#0e0b13',
+  sheet: '#130f1a',
+  surface: '#191323',
+  surface2: '#231b31',
+  surfaceHover: '#2c223d',
+  border: '#2d233f',
+  borderSubtle: '#221a30',
+  ink: '#f4f0fb',
+  inkSoft: '#d5cce6',
+  muted: '#9489ad',
+  primary: '#9b6bff',
+  primaryBright: '#c4b5fd',
+  primaryTint: 'rgba(155, 107, 255, 0.16)',
+  primaryBorder: 'rgba(155, 107, 255, 0.42)',
+  userBubble: '#241b35',
+  codeBg: '#0b0811',
+  codeHead: '#151020',
+  ok: '#34d399',
+  warn: '#fbbf24',
+  err: '#f87171',
+  white: '#ffffff',
+};
+
+export const radius = {
+  sm: 10,
+  md: 14,
+  lg: 20,
+  pill: 999,
+};

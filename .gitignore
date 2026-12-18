@@ -8,3 +8,10 @@ jobs/
 node_modules/
 __pycache__/
 *.pyc
+mobile/node_modules/
+mobile/.expo/
+mobile/android/
+mobile/ios/
+desktop/node_modules/
+desktop/dist/
+desktop/build/

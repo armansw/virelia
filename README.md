@@ -27,12 +27,18 @@
 
 ## Quick Start
 
-### Option A: Native Frameless Desktop App (1 command!)
+### Option A: Native Frameless Desktop App (Linux / macOS) & Android APK
+- **Pre-built Downloads:** Grab **`Virelia-android.apk`** (React Native / Expo) and **`Virelia-*.dmg`** (macOS Apple Silicon + Intel) directly from **[GitHub Releases](https://github.com/armansw/virelia/releases)**.
+- **Linux Frameless Desktop (1 command):**
 ```bash
 git clone https://github.com/armansw/virelia.git
 cd virelia
 npm run desktop          # starts local server + opens frameless Virelia Desktop App
 npm run install-desktop  # optional: adds Virelia + official icon to your Linux app menu/dock
+```
+- **Develop Mobile App locally (`mobile/`):**
+```bash
+cd mobile && npm install && npx expo start
 ```
 
 ### Option B: Server / VPS / Telegram Mini App
