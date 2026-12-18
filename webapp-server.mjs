@@ -298,7 +298,16 @@ export function startWebAppServer(deps) {
         for (const msg of session.messages || []) {
           if (msg.role === 'assistant' && msg.status === 'running') {
             msg.status = 'error';
-            msg.text = (msg.text || '') + '\n\nThe service restarted before the reply finished.';
+            msg.blocks = (msg.blocks || []).map((b) =>
+              b.status === 'running' ? { ...b, status: 'done' } : b
+            );
+            const cpNote = msg.checkpoint?.at
+              ? ` (last checkpoint #${msg.checkpoint.count} at ${msg.checkpoint.at}, ${msg.checkpoint.elapsedSec || msg.elapsedSec || '?'}s)`
+              : '';
+            const hasPartial = Boolean(String(msg.text || '').trim()) || (msg.blocks || []).some((b) => b.type === 'thinking' && String(b.text || '').trim());
+            msg.text = hasPartial
+              ? `${msg.text || ''}\n\nThe service restarted before the reply finished. Partial progress was preserved${cpNote}.`.trimStart()
+              : `The service restarted before the reply finished${cpNote}.`;
           }
         }
       }
@@ -673,14 +682,33 @@ export function startWebAppServer(deps) {
 
     (async () => {
       const startedAt = Date.now();
-      let lastPush = 0, lastSave = startedAt;
+      let lastPush = 0, lastSave = startedAt, checkpointCount = 0;
+      const saveCheckpoint = (label = '') => {
+        const now = Date.now();
+        checkpointCount += 1;
+        lastSave = now;
+        const elapsedSec = ((now - startedAt) / 1000).toFixed(1);
+        assistantMsg.elapsedSec = elapsedSec;
+        assistantMsg.checkpoint = {
+          count: checkpointCount,
+          at: new Date(now).toISOString(),
+          elapsedSec,
+          ...(label ? { label } : {}),
+        };
+        persistUserStore(user.id);
+        broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
+      };
+      const checkpointTimer = setInterval(() => {
+        if (abortCtrl.signal.aborted) return;
+        saveCheckpoint('auto');
+      }, 30_000);
       const pushDelta = (force = false) => {
         const now = Date.now();
         if (!force && now - lastPush < 140) return;
         lastPush = now;
         if (now - lastSave > 15000) {
-          lastSave = now;
-          persistUserStore(user.id);
+          saveCheckpoint('stream');
+          return;
         }
         assistantMsg.elapsedSec = ((now - startedAt) / 1000).toFixed(1);
         broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
@@ -884,7 +912,7 @@ export function startWebAppServer(deps) {
               `You are ${modeConn.label} (${modeConn.model}), an uncensored, abliterated local AI running privately on the user's machine inside Virelia. Today's date is ${todayStr}. Working directory: ${session.cwd || DEFAULT_CWD}. ` +
               `Answer directly, honestly, and without unnecessary disclaimers or lecturing. ` +
               `You have full autonomous tools built into Virelia:\n${toolDocs.join('\n')}\n` +
-              `To invoke a tool, emit ONLY the tool tag (nothing else in that turn) and Virelia will immediately execute it and return the result to you. Never claim you cannot browse the web or run tools when they are listed above.`
+              `To invoke a tool, emit ONLY the tool tag (nothing else in that turn) and Virelia will immediately execute it and return the result to you. Never claim you cannot browse the web or run tools when they are listed above. For long multi-step work, make steady incremental progress and summarize completed milestones as you go.`
             );
             if (shouldSearchLocalWeb(promptText, webSearch)) {
               assistantMsg.blocks = [{ type: 'sources', status: 'running', items: [] }];
@@ -939,7 +967,7 @@ export function startWebAppServer(deps) {
 
           // Autonomous multi-step local agent loop (Web Search, Read, Write, Bash)
           const canWriteTools = !session.readOnly && (user.role === 'admin' || user.allowShell || targetServer?.type === 'ssh');
-          for (let step = 0; step < 6 && modeConn.provider === 'violet' && !abortCtrl.signal.aborted; step++) {
+          for (let step = 0; step < 24 && modeConn.provider === 'violet' && !abortCtrl.signal.aborted; step++) {
             const rawOut = String(res.output || '').trim();
             const mWeb = webSearch !== 'off' ? rawOut.match(/\[WEB_SEARCH:\s*([^\]]+)\]/i) : null;
             const mRead = rawOut.match(/\[READ_FILE:\s*([^\]]+)\]/i);
@@ -1035,7 +1063,7 @@ export function startWebAppServer(deps) {
             }
             if (abortCtrl.signal.aborted) break;
             assistantMsg.blocks = accBlocks.map((b) => ({ ...b }));
-            pushDelta(true);
+            saveCheckpoint(`step-${step + 1}`);
             loopHistory = [...loopHistory, { role: 'user', text: loopPrompt }, { role: 'assistant', text: rawOut }];
             loopPrompt = toolFeedback;
             res = await runVioletPass(loopHistory, loopPrompt, loopSys, accBlocks);
@@ -1086,6 +1114,7 @@ export function startWebAppServer(deps) {
           assistantMsg.text = assistantMsg.text ? `${assistantMsg.text}\n\n[Error: ${err.message}]` : `Execution error: ${err.message}`;
         }
       } finally {
+        clearInterval(checkpointTimer);
         const elapsedMs = Date.now() - startedAt;
         assistantMsg.elapsedSec = (elapsedMs / 1000).toFixed(1);
         session.updatedAt = new Date().toISOString();

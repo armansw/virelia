@@ -1,6 +1,8 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -9,8 +11,87 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_CWD = process.env.AGENT_HUB_CWD || '/root';
-const TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || 600_000);
+// 0 = unlimited runtime (agents work as long as needed with live checkpoints).
+// Set AGENT_TIMEOUT_MS to a positive integer if you ever want a hard cap.
+const TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || 0);
 const MAX_BUFFER = 10 * 1024 * 1024;
+
+const NATIVE_FETCH = globalThis.fetch;
+
+/**
+ * Streaming HTTP(S) POST with no undici 5-minute headersTimeout/bodyTimeout.
+ * Aborts cleanly only when `signal` is aborted by the user.
+ * Falls back to `globalThis.fetch` when `fetch` is mocked (e.g. unit tests).
+ */
+function longStreamPost(rawUrl, { headers = {}, body = '', signal } = {}) {
+  if (globalThis.fetch !== NATIVE_FETCH) {
+    return globalThis.fetch(rawUrl, {
+      redirect: 'error',
+      method: 'POST',
+      headers,
+      signal,
+      body,
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const u = new URL(rawUrl);
+    const mod = u.protocol === 'https:' ? https : http;
+    const abortErr = () => signal?.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' });
+    const req = mod.request(
+      u,
+      {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': Buffer.byteLength(body, 'utf8'),
+        },
+        timeout: 0,
+      },
+      (res) => {
+        res.setTimeout(0);
+        const status = res.statusCode || 0;
+        const ok = status >= 200 && status < 300;
+        resolve({
+          ok,
+          status,
+          async text() {
+            const chunks = [];
+            for await (const chunk of res) chunks.push(chunk);
+            return Buffer.concat(chunks).toString('utf8');
+          },
+          body: {
+            getReader() {
+              const iter = res[Symbol.asyncIterator]();
+              return {
+                async read() {
+                  if (signal?.aborted) throw abortErr();
+                  try {
+                    const { value, done } = await iter.next();
+                    return done ? { done: true, value: undefined } : { done: false, value };
+                  } catch (err) {
+                    if (signal?.aborted) throw abortErr();
+                    throw err;
+                  }
+                },
+              };
+            },
+          },
+        });
+      },
+    );
+    req.setTimeout(0);
+    const onAbort = () => {
+      req.destroy(abortErr());
+    };
+    if (signal) {
+      if (signal.aborted) return onAbort();
+      signal.addEventListener('abort', onAbort, { once: true });
+      req.on('close', () => signal.removeEventListener('abort', onAbort));
+    }
+    req.on('error', (err) => reject(signal?.aborted ? abortErr() : err));
+    req.end(body);
+  });
+}
 const EXTRA_PATHS = [
   ...(process.env.VIRELIA_VIOLET === '1' ? ['/usr/lib/chatgpt/resources'] : []),
   '/root/.npm-global/bin',
@@ -762,10 +843,12 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
     child.stdout.on('data', (c) => append(c, false));
     child.stderr.on('data', (c) => append(c, true));
 
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      finish(false, 'Timed out');
-    }, TIMEOUT_MS);
+    const timer = TIMEOUT_MS > 0
+      ? setTimeout(() => {
+          child.kill('SIGTERM');
+          finish(false, 'Timed out');
+        }, TIMEOUT_MS)
+      : null;
 
     const onAbort = () => {
       child.kill('SIGTERM');
@@ -1164,13 +1247,12 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       };
       if (conn.apiKey) headers['x-api-key'] = conn.apiKey;
 
-      const res = await fetch(url, {
-        method: 'POST',
+      const res = await longStreamPost(url, {
         headers,
         signal,
         body: JSON.stringify({
           model,
-          max_tokens: 4096,
+          max_tokens: 16384,
           stream: true,
           ...(systemPrompt ? { system: systemPrompt } : {}),
           messages,
@@ -1258,9 +1340,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       const agyEffort = isAgy && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking || '').toLowerCase())
         ? String(thinking).toLowerCase()
         : undefined;
-      const res = await fetch(url, {
-        redirect: 'error',
-        method: 'POST',
+      const res = await longStreamPost(url, {
         headers,
         signal,
         body: JSON.stringify({
@@ -1268,7 +1348,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
           stream: true,
           ...(violet
             ? {
-                max_tokens: 16384,
+                max_tokens: 32768,
                 violet_compact: true,
                 stream_options: { include_usage: true },
                 ...(violetEffort !== undefined ? { reasoning_effort: violetEffort } : {}),
@@ -1661,8 +1741,10 @@ export async function testConnection(conn, cliHome = '/root') {
   const t0 = Date.now();
   if (!conn) return { ok: false, error: 'Connection not found' };
   if (conn.provider === 'antigravity') {
-    const result = await discoverModels(conn);
-    const ok = result.ok && result.models.some(m => m.id === conn.model);
+    // Test the authenticated bridge itself. The picker groups effort variants under a base ID.
+    const result = await discoverModels({baseUrl:conn.baseUrl, apiKey:conn.apiKey});
+    const ok = result.ok && result.models.some(m => m.id === conn.model ||
+      m.id.replace(/-(low|medium|high|xhigh|max)$/, '') === conn.model);
     return {ok, latencyMs:Date.now()-t0, ...(ok ? {detail:'Subscription model listed'} : {error:result.error || 'Model unavailable'})};
   }
   if (conn.provider === 'violet') {
