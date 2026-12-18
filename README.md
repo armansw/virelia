@@ -1,35 +1,45 @@
 # Virelia
 
-**Mobile-first Multi-AI Orchestrator & Multi-Server Workspace** — run **AI Subscriptions** (Claude Code, Codex CLI, Grok Build, Antigravity), **Local Models** (Ollama, LM Studio, vLLM, llama.cpp), and **Cloud APIs** (OpenAI, Anthropic, xAI, Gemini, OpenRouter, DeepSeek, Groq) together in one place via a standalone Web/PWA app, Telegram Mini App, or interactive Telegram Bot.
+**Claude-Desktop-Style Multi-AI Orchestrator & Native Frameless Desktop App** — run **Uncensored Local Models** (DeepSeek-V4.1 749B, Qwen4-35B, Inkling-2-Mini via [deepseek-v41-6gb-ssd](https://github.com/armansw/deepseek-v41-6gb-ssd), plus Ollama, LM Studio, vLLM, llama.cpp), **AI Subscriptions** (Claude Code, Codex CLI, Grok Build, Antigravity), and **Cloud APIs** together in one unified deep-purple desktop app, standalone Web/PWA, or Telegram Mini App.
 
 ---
 
 ## Key Features
 
+- **Native Frameless Desktop App (`virelia-desktop.py`)**
+  - Edge-to-edge Claude-Desktop layout in deep purple with integrated window controls (`—`, `□`, `×`), native Wayland/X11 window drag & resize, official Virelia dock icon, and zero browser titlebar chrome.
+  - Built-in **Artifacts & Live HTML/SVG Preview** side panel, **Extended Thinking** (`Auto / Off / Low / Medium / High`), **Web Search** (`Auto / Always on / Off`), and **Stop preserves partial output & thinking traces** (never deletes what the model already wrote).
+- **Autonomous Local Model Tools (Full Freedom)**
+  - Local models automatically get a 6-step autonomous agent loop with `[WEB_SEARCH]`, `[READ_FILE]`, `[WRITE_FILE]`, and `[BASH]` rendered as Claude-style collapsible tool & source cards (`Write` mode on by default).
 - **Separate `Chat` & `Code` Workspaces**
-  - **Chat**: calm conversational interface for research, writing, voice notes, and image/video generation.
-  - **Code**: dedicated coding workspace with direct Code composer, target **Server** + **Repository** pills, 1-tap quick recipes, live tool & thinking timelines, `$_ Shell`, `Git diff` + **Stage & Commit**, and resumable native CLI session IDs.
-  - **In-Thread Access Control**: toggle **Write access** vs **Read-Only** directly inside any Chat or Code session.
+  - **Chat**: centered welcome screen, starter prompts, Newsreader editorial typography, voice notes, and image/video generation.
+  - **Code**: direct Code composer, target **Server** + **Repository** pills, 1-tap quick recipes, live tool & thinking timelines, `$_ Shell`, `Git diff` + **Stage & Commit**, and resumable native CLI session IDs.
 - **Mix Subscriptions + Local Models + Cloud APIs in One Orchestrator**
   - **AI Subscriptions**: OAuth device login for **Grok Build**, **Codex CLI**, **Claude Code**, plus **Antigravity** bridge.
-  - **Local Models**: 1-click **Scan local runtimes** auto-detects **Ollama**, **LM Studio**, **vLLM**, and **llama.cpp** (including `host.docker.internal` in Docker) with zero API keys required. Use [`local-bridge.sh`](local-bridge.sh) to tunnel a home GPU/laptop to your remote VPS.
+  - **Local Models**: Native integration with [`armansw/deepseek-v41-6gb-ssd`](https://github.com/armansw/deepseek-v41-6gb-ssd) (`http://127.0.0.1:8080`) plus 1-click **Scan local runtimes** for **Ollama**, **LM Studio**, **vLLM**, and **llama.cpp**.
   - **Cloud APIs**: AES-256-GCM encrypted BYOK vault with live **Fetch models** discovery.
 - **Universal Multi-Server Execution (`Local` + `SSH`)**
   - Add remote Linux/macOS servers inside the app with 1-click generated `ed25519` SSH keypairs, live `Test / Probe` (OS, RAM, Disk, installed CLIs), and 1-tap `Bootstrap CLIs`.
-- **Standalone Web/PWA Mode (No Telegram Required)**
-  - Run `npm start` or `docker compose up -d` and sign in immediately with a passphrase or 1-click terminal URL. Add a Telegram bot anytime for Mini App + push alerts.
-- **Token-Efficient Complexity Router (`Eco / Fast / Deep`)**
-  - Zero-token fast paths for simple tasks, automatic tier scaling, sticky follow-ups, rolling context compaction, and `↑ Retry Deep` escalation.
+- **Standalone Web/PWA + Optional Telegram Remote Control**
+  - Run `npm run desktop` locally with zero Telegram setup, or deploy to a VPS with Telegram Mini App + [`local-bridge.sh`](local-bridge.sh) to control your local GPU models from your phone.
 
 ---
 
 ## Quick Start
 
-### Option A: Local / VPS (2 commands, zero dependencies)
+### Option A: Native Frameless Desktop App (1 command!)
 ```bash
 git clone https://github.com/armansw/virelia.git
 cd virelia
-npm run setup     # interactive wizard (Standalone Web/PWA or Telegram mode)
+npm run desktop          # starts local server + opens frameless Virelia Desktop App
+npm run install-desktop  # optional: adds Virelia + official icon to your Linux app menu/dock
+```
+
+### Option B: Server / VPS / Telegram Mini App
+```bash
+git clone https://github.com/armansw/virelia.git
+cd virelia
+npm run setup            # interactive wizard (Standalone Web/PWA or Telegram mode)
 node --env-file=.env telegram-bot.mjs
 ```
 Or run instantly with zero config (auto-generates a passphrase & 1-click login URL in `./data`):
