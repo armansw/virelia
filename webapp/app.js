@@ -555,7 +555,8 @@ function renderUserFooter() {
   const activeSrv = getServerById(appState.activeSession?.serverId);
   $('btn-shell-toggle').hidden = u.role !== 'admin' && !u.allowShell && activeSrv?.type !== 'ssh';
 
-  const activeConns = appState.connections.filter((c) => c.enabled && c.connected);
+  const footerSrv = getServerById(currentServerId());
+  const activeConns = appState.connections.filter((c) => isConnAvailableOnServer(c, footerSrv));
   const badge = $('nav-conns-badge');
   if (badge) badge.textContent = String(activeConns.length);
   const remoteCount = appState.servers.filter((s) => s.type === 'ssh').length;
@@ -563,6 +564,27 @@ function renderUserFooter() {
     ? `${activeConns.length} active · ${remoteCount + 1} server${remoteCount ? 's' : ''}`
     : 'No providers connected';
   renderSidebarServerSwitcher();
+}
+
+function isConnAvailableOnServer(c, srv) {
+  if (!c || !c.enabled || !c.connected) return false;
+  const isRemote = srv?.type === 'ssh';
+  if (isRemote) {
+    // Local GPU/loopback models only exist on "This computer", not remote SSH servers.
+    if (isLocalConn(c)) return false;
+    if (isSubscriptionConn(c)) {
+      const clis = srv?.lastProbe?.clis;
+      if (clis) {
+        const key = String(c.cliAgent || c.provider || '').toLowerCase();
+        if (key === 'grok') return Boolean(clis.grok);
+        if (key === 'codex') return Boolean(clis.codex);
+        if (key === 'claude') return Boolean(clis.claude);
+        if (key === 'antigravity' || key === 'agy') return Boolean(clis.agy);
+      }
+    }
+    return true;
+  }
+  return true;
 }
 
 function currentServerId() {
@@ -606,12 +628,15 @@ function renderSidebarServerSwitcher() {
         dot.classList.toggle('is-warn', srv?.type === 'ssh' && srv?.lastProbe?.ok === false);
       }
       // Strict per-server isolation: never move/mix chats or code sessions between servers.
+      appState.codeServerId = nextId;
+      appState.codeCwd = srv?.defaultCwd || appState.codeCwd;
       const kind = appState.sideFilter === 'session' ? 'session' : 'chat';
       const scoped = (appState.sessions || []).filter((s) => (s.serverId || 'local') === nextId);
       const nextThread =
         scoped.find((s) => threadKind(s) === kind) ||
         scoped[0] ||
         null;
+      renderUserFooter();
       renderSidebar();
       if (appState.view === 'code') renderSessionsDashboard();
       if (nextThread) {
@@ -1803,7 +1828,8 @@ function openModePicker(target = 'active') {
       `</div>` +
     `</div>`;
 
-  const available = appState.connections.filter(c => c.enabled && c.connected);
+  const pickerSrv = getServerById(target === 'code' ? (appState.codeServerId || currentServerId()) : (appState.activeSession?.serverId || currentServerId()));
+  const available = appState.connections.filter((c) => isConnAvailableOnServer(c, pickerSrv));
   const workers = appState.orchestrator?.workerIds || [];
   const items = [{id:'auto', label:'Virelia · Auto',
     desc: available.filter(c => workers.includes(c.id)).map(c => c.label).join(' · ') || 'Choose workers in Settings'}];
@@ -3557,7 +3583,8 @@ function bindEvents() {
     if (wasOpen) return;
     const cur = appState.activeSession?.mode || 'auto';
     const overrides = appState.activeSession?.modelOverrides || {};
-    const available = appState.connections.filter((c) => c.enabled && c.connected);
+    const popSrv = getServerById(appState.activeSession?.serverId || currentServerId());
+    const available = appState.connections.filter((c) => isConnAvailableOnServer(c, popSrv));
     const workers = appState.orchestrator?.workerIds || [];
     const modelCache = (window.__vireliaSubModels ||= {});
 
