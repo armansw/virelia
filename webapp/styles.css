@@ -1493,6 +1493,9 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   box-shadow: none;
 }
 .btn-send.is-stop:hover { background: oklch(0.655 0.215 302 / 0.26); }
+.btn-send.is-stop #icon-send { display: none !important; }
+.btn-send.is-stop #icon-stop { display: block !important; }
+.btn-send:not(.is-stop) #icon-stop { display: none !important; }
 
 /* Claude Desktop Floating Popovers, Sources, and Purple Polish */
 @keyframes vireliaPopIn {
@@ -2371,8 +2374,93 @@ details[open] > summary .chevron { transform: rotate(90deg); }
   flex-shrink: 0;
 }
 .composer-model-pill {
-  max-width: 200px;
+  max-width: 280px;
   min-width: 0;
+  height: 36px;
+}
+.composer-circle-btn,
+.composer-tool-pill {
+  height: 36px;
+}
+.composer-wrap {
+  position: relative;
+  z-index: 2;
+  background: linear-gradient(to top, var(--sheet) 82%, transparent);
+}
+.messages-scroll {
+  padding-bottom: 44px;
+}
+.welcome-starters {
+  max-width: 780px;
+  width: 100%;
+  padding-left: 0;
+  padding-right: 0;
+}
+.code-composer-card,
+#code-composer-form {
+  max-width: 860px;
+  width: 100%;
+}
+.field select {
+  height: auto;
+  min-height: 44px;
+  padding: 10px 13px;
+  line-height: 1.35;
+}
+.turn-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.turn-footer .meta-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font-size: 0.76rem;
+  transition: background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+.turn-footer .meta-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--ink);
+}
+.topbar-right {
+  gap: 8px;
+}
+.topbar-capsule {
+  height: 38px;
+}
+.capsule-btn {
+  height: 36px;
+  width: 36px;
+}
+#btn-artifacts {
+  height: 38px;
+  width: 38px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+}
+#btn-artifacts:hover {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+.art-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.thinking-summary,
+.block-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .composer-model-pill .model-pill-primary {
   overflow: hidden;
@@ -2566,18 +2654,23 @@ html.is-maximized .win-btn .ico-restore { display: block; }
 [data-provider-theme="inkling"]  { --pv-accent: #e879f9; --pv-bg: rgba(232, 121, 249, 0.08); }
 [data-provider-theme="default"]  { --pv-accent: var(--primary); --pv-bg: var(--primary-tint); }
 
+.claude-pop {
+  background: #140f1e;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
 .turn-assistant[data-provider-theme] {
-  border-left: 3px solid color-mix(in srgb, var(--pv-accent) 70%, transparent);
-  padding-left: 14px;
-  margin-left: -4px;
-  border-radius: 3px;
+  border-left: none;
+  padding-left: 0;
+  margin-left: 0;
 }
 .turn-assistant[data-provider-theme] .provider-tag {
   background: var(--pv-bg);
-  border: 1px solid color-mix(in srgb, var(--pv-accent) 30%, transparent);
-  padding: 2px 9px 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--pv-accent) 34%, transparent);
+  padding: 3px 10px 3px 8px;
   border-radius: 999px;
   color: var(--ink);
+  font-weight: 600;
 }
 .turn-assistant[data-provider-theme] .provider-dot {
   background: var(--pv-accent) !important;
@@ -2603,7 +2696,7 @@ html.is-maximized .win-btn .ico-restore { display: block; }
   flex-shrink: 0;
 }
 .claude-sub-picker {
-  padding: 0 10px 8px 23px;
+  padding: 0 12px 9px 12px;
 }
 .claude-model-select {
   width: 100%;

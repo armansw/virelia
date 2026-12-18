@@ -1843,26 +1843,51 @@ function openSessionInfo() {
 }
 
 function openQuickPalette() {
-  const sessionItems = appState.sessions
-    .slice(0, 8)
-    .map(
-      (s) =>
-        `<button class="picker-option" type="button" data-jump-session="${esc(s.id)}">` +
-          `<div><div class="picker-option-title">${esc(s.title)}</div><div class="picker-option-sub">${threadKind(s) === 'session' ? 'Session' : 'Chat'} · ${esc(modeDisplayLabel(s.mode))}${threadKind(s) === 'session' ? ` · ${esc(shortDir(s.cwd))}` : ''}</div></div>` +
-          `<span class="mono">${esc(relTime(s.updatedAt))}</span>` +
-        `</button>`,
-    )
-    .join('');
+  const renderItems = (q = '') => {
+    const query = q.trim().toLowerCase();
+    const matches = appState.sessions.filter((s) =>
+      !query
+        ? true
+        : (s.title || '').toLowerCase().includes(query) ||
+          modeDisplayLabel(s.mode).toLowerCase().includes(query) ||
+          String(s.cwd || '').toLowerCase().includes(query),
+    );
+    return (
+      matches
+        .slice(0, 10)
+        .map(
+          (s) =>
+            `<button class="picker-option" type="button" data-jump-session="${esc(s.id)}">` +
+              `<div><div class="picker-option-title">${esc(s.title)}</div><div class="picker-option-sub">${threadKind(s) === 'session' ? 'Session' : 'Chat'} · ${esc(modeDisplayLabel(s.mode))}${threadKind(s) === 'session' ? ` · ${esc(shortDir(s.cwd))}` : ''}</div></div>` +
+              `<span class="mono">${esc(relTime(s.updatedAt))}</span>` +
+            `</button>`,
+        )
+        .join('') || '<div class="empty-inline">No matching threads.</div>'
+    );
+  };
   const html =
-    `<div class="form-actions" style="flex-wrap:wrap;margin-bottom:6px">` +
+    `<div style="margin-bottom:10px">` +
+      `<input id="palette-search-input" class="search-input" type="search" placeholder="Search chats, code sessions, models…" autocomplete="off" style="width:100%;height:38px" />` +
+    `</div>` +
+    `<div class="form-actions" style="flex-wrap:wrap;margin-bottom:10px">` +
       `<button class="btn btn-primary btn-sm" type="button" data-palette-action="new-chat">New chat</button>` +
       `<button class="btn btn-secondary btn-sm" type="button" data-palette-action="code">Code</button>` +
       `<button class="btn btn-secondary btn-sm" type="button" data-palette-action="connections">Connections</button>` +
       `<button class="btn btn-secondary btn-sm" type="button" data-palette-action="settings">Settings</button>` +
       `<button class="btn btn-secondary btn-sm" type="button" data-palette-action="diff">Git diff</button>` +
     `</div>` +
-    (sessionItems || '<div class="empty-inline">No threads yet.</div>');
+    `<div id="palette-results-list">${renderItems('')}</div>`;
   openPicker('Quick switch (Cmd/Ctrl + K)', html);
+  setTimeout(() => {
+    const inp = $('palette-search-input');
+    const listEl = $('palette-results-list');
+    if (inp && listEl) {
+      inp.focus();
+      inp.addEventListener('input', () => {
+        listEl.innerHTML = renderItems(inp.value);
+      });
+    }
+  }, 20);
 }
 
 function autoResizeTextarea() {
@@ -3407,14 +3432,20 @@ function bindEvents() {
   }
   function positionPopover(pop, anchor) {
     const r = anchor.getBoundingClientRect();
-    const w = pop.offsetWidth || 300;
-    const h = pop.offsetHeight || 240;
+    const w = Math.min(pop.offsetWidth || 300, window.innerWidth - 24);
     let left = anchor === $('btn-mode') ? r.right - w : r.left;
     if (left + w > window.innerWidth - 12) left = window.innerWidth - w - 12;
     if (left < 12) left = 12;
-    let top = r.top - h - 8;
-    if (top < 12) top = r.bottom + 8;
-    if (top + h > window.innerHeight - 12) top = Math.max(12, window.innerHeight - h - 12);
+
+    const spaceAbove = r.top - 20;
+    const spaceBelow = window.innerHeight - r.bottom - 20;
+    const isWelcome = Boolean($('view-chat')?.classList.contains('is-empty') && window.innerWidth > 640);
+    const openBelow = isWelcome ? spaceBelow >= 160 : (spaceBelow >= spaceAbove && spaceBelow >= 180);
+    const availH = Math.max(180, openBelow ? spaceBelow : spaceAbove);
+    pop.style.maxHeight = `${Math.min(520, availH)}px`;
+    pop.style.overflowY = 'auto';
+    const h = Math.min(pop.scrollHeight || 240, availH);
+    const top = openBelow ? r.bottom + 8 : Math.max(12, r.top - h - 8);
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
   }
@@ -3542,6 +3573,8 @@ function bindEvents() {
           ...(modelOverride ? { [connId]: modelOverride } : {}),
         };
         if (!modelOverride) delete appState.activeSession.modelOverrides[connId];
+        const cardSub = sel.closest('.claude-pop-card')?.querySelector('.claude-pop-sub');
+        if (cardSub) cardSub.textContent = modelOverride || 'Default subscription model';
         renderTopbar();
         showToast(modelOverride ? `Model set to ${modelOverride}` : 'Using subscription default model');
       });
@@ -3572,6 +3605,11 @@ function bindEvents() {
     pop.hidden = false;
     anchor.setAttribute('aria-expanded', 'true');
     positionPopover(pop, anchor);
+    requestAnimationFrame(() => {
+      const act = list.querySelector('.claude-pop-card.active');
+      if (act) act.scrollIntoView({ block: 'nearest' });
+      else list.scrollTop = 0;
+    });
   };
 
   // Collapsible Claude Desktop Sidebar
@@ -3624,9 +3662,13 @@ function bindEvents() {
       codeWrap.hidden = true;
       frame.hidden = true;
       seg.hidden = true;
+      if ($('art-copy-btn')) $('art-copy-btn').disabled = true;
+      if ($('art-dl-btn')) $('art-dl-btn').disabled = true;
       $('artifact-label').textContent = 'Artifacts';
       return;
     }
+    if ($('art-copy-btn')) $('art-copy-btn').disabled = false;
+    if ($('art-dl-btn')) $('art-dl-btn').disabled = false;
     if (activeArtifactIdx >= sessionArtifacts.length) activeArtifactIdx = sessionArtifacts.length - 1;
     const art = sessionArtifacts[activeArtifactIdx];
     $('artifact-label').textContent = art.title;
