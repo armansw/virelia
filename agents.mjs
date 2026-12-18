@@ -277,13 +277,15 @@ export function compressHandoff(text, maxChars = 4200) {
 const RUNNERS = {
   claude: {
     bin: process.env.CLAUDE_BIN || 'claude',
-    args: (prompt, _cwd, { sessionId, readOnly, model, effort } = {}) => [
+    args: (prompt, _cwd, { sessionId, readOnly, model, effort, dangerFullAccess } = {}) => [
       ...(model ? ['--model', model] : []),
       ...(effort ? ['--effort', effort] : []),
       ...(sessionId ? ['-r', sessionId] : []),
       ...(readOnly
         ? ['--permission-mode', 'plan']
-        : ['--permission-mode', 'acceptEdits']),
+        : dangerFullAccess
+          ? ['--dangerously-skip-permissions']
+          : ['--permission-mode', 'acceptEdits']),
       '-p',
       prompt,
       '--output-format',
@@ -295,9 +297,9 @@ const RUNNERS = {
   },
   codex: {
     bin: process.env.CODEX_BIN || 'codex',
-    args: (prompt, cwd, { sessionId, readOnly, model, effort } = {}) => {
+    args: (prompt, cwd, { sessionId, readOnly, model, effort, dangerFullAccess } = {}) => {
       const globalFlags = [
-        '-s', readOnly ? 'read-only' : 'workspace-write',
+        '-s', readOnly ? 'read-only' : dangerFullAccess ? 'danger-full-access' : 'workspace-write',
         ...(model ? ['-m', model] : []),
         ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
       ];
@@ -705,7 +707,13 @@ function envForCliHome(cliHome) {
   };
 }
 
-function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server } = {}) {
+export function detectApprovalBlocked(text) {
+  const s = String(text || '');
+  if (!s) return false;
+  return /automatic approval\s+(?:rejected|denied|blocked)|approval\s+(?:was\s+)?(?:rejected|denied|blocked|required)|requires?\s+(?:(?:explicit|user|human|manual)\s+)*approval|blocked\s+by\s+(?:sandbox|approval|permission)|outside\s+the\s+(?:workspace|sandbox)\s+write/i.test(s);
+}
+
+function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess } = {}) {
   const runner = RUNNERS[name];
   if (!runner) return Promise.reject(new Error(`Unknown agent: ${name}`));
   const isRemote = server && server.type === 'ssh' && server.host;
@@ -713,7 +721,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
 
   const resolved = !model && !effort ? resolveTierModel(name, tier || 'balanced', 'eco') : { model, effort, tier: tier || 'balanced' };
   if (resolved.model === 'CLI default') resolved.model = undefined;
-  const cliArgs = runner.args(prompt.startsWith('-') ? ' ' + prompt : prompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort });
+  const cliArgs = runner.args(prompt.startsWith('-') ? ' ' + prompt : prompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort, dangerFullAccess });
 
   return new Promise((resolve) => {
     const startedAt = Date.now();
@@ -1475,6 +1483,7 @@ export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) 
     const res = await runAgent(conn.cliAgent, fullPrompt, cwd, {
       signal: opts.signal,
       readOnly: opts.readOnly,
+      dangerFullAccess: Boolean(opts.dangerFullAccess),
       sessionId: opts.sessionId,
       cliHome: opts.cliHome,
       server: opts.server,

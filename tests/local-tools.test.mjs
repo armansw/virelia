@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseLocalToolCall } from '../webapp-server.mjs';
+import { detectApprovalBlocked } from '../agents.mjs';
 
 test('parseLocalToolCall handles multiline [BASH: ...] with Python heredoc and inner brackets', () => {
   const raw = `[BASH: python3 - <<'EOF'
@@ -38,4 +39,10 @@ test('parseLocalToolCall handles [WRITE_FILE], [READ_FILE], [WEB_SEARCH], and re
   assert.equal(parseLocalToolCall('[WEB_SEARCH: test]', { allowWeb: false }), null);
 
   assert.equal(parseLocalToolCall('Here is a normal explanation with no tool tags.'), null);
+});
+
+test('detectApprovalBlocked catches headless Codex/Claude approval rejections', () => {
+  assert.equal(detectApprovalBlocked('The website deployment is still blocked. Automatic approval rejected the production upload and server configuration change.'), true);
+  assert.equal(detectApprovalBlocked('This action requires explicit user approval before modifying /etc/caddy/Caddyfile.'), true);
+  assert.equal(detectApprovalBlocked('Deployment completed cleanly and all checks passed.'), false);
 });

@@ -20,6 +20,7 @@ import {
   checkStatus,
   classifyTaskComplexity,
   DEFAULT_CWD,
+  detectApprovalBlocked,
   disconnectCliAuth,
   discoverModels,
   execOnServer,
@@ -562,6 +563,96 @@ export function startWebAppServer(deps) {
 
     const ownerUid = item.uid || user.id;
     const session = item.sessionId ? getSessionForUser(ownerUid, item.sessionId) : null;
+
+    if (item.kind === 'agent_retry') {
+      const targetMsg = session?.messages?.find((m) => (m.blocks || []).some((b) => b.type === 'approval' && b.approvalId === id));
+      if (!approved) {
+        if (targetMsg) {
+          for (const b of targetMsg.blocks || []) {
+            if (b.type === 'approval' && b.approvalId === id) {
+              b.status = 'rejected';
+              b.output = 'User declined elevated access.';
+            }
+          }
+          targetMsg.status = 'cancelled';
+          broadcast(ownerUid, 'message_delta', { sessionId: session.id, message: targetMsg });
+          persistUserStore(ownerUid);
+        }
+        broadcast(ownerUid, 'approvals_updated', listApprovalsForUser(user));
+        return { ok: true, approved: false, cmdOk: true, output: 'Declined.' };
+      }
+
+      const prof = vault.getUserProfile(ownerUid);
+      const conn = prof.connections.find((c) => c.id === item.connId);
+      const targetSrv = item.serverId ? resolveServerForUser(user, item.serverId) : null;
+      if (!conn || !session || !targetMsg) {
+        return { ok: false, error: 'Connection or session no longer available.' };
+      }
+      for (const b of targetMsg.blocks || []) {
+        if (b.type === 'approval' && b.approvalId === id) {
+          b.status = 'approved';
+          b.output = 'Approved — retrying with full access…';
+        }
+      }
+      targetMsg.status = 'running';
+      broadcast(ownerUid, 'message_delta', { sessionId: session.id, message: targetMsg });
+      persistUserStore(ownerUid);
+      broadcast(ownerUid, 'approvals_updated', listApprovalsForUser(user));
+
+      const retryCtrl = new AbortController();
+      const runKey = `${ownerUid}:${session.id}`;
+      activeRuns.set(runKey, { abort: retryCtrl, jobId: `ap-${id}`, messageId: targetMsg.id });
+      const startedAt = Date.now();
+      (async () => {
+        try {
+          const res = await runConnection(conn, item.prompt, item.cwd, {
+            signal: retryCtrl.signal,
+            readOnly: false,
+            dangerFullAccess: true,
+            cliHome: user.cliHome,
+            server: targetSrv,
+            sessionId: item.agentSessionId || null,
+            model: item.model || undefined,
+            thinking: item.thinking || 'auto',
+            onProgress: (_trace, snap) => {
+              if (snap) {
+                targetMsg.model = snap.model || targetMsg.model;
+                targetMsg.blocks = [
+                  ...(snap.blocks || []),
+                  { type: 'approval', approvalId: id, command: item.cmd, cwd: item.cwd, status: 'approved', output: 'Retrying with full access' },
+                ];
+                targetMsg.text = snap.text || targetMsg.text;
+                if (snap.tokens) targetMsg.tokens = snap.tokens;
+                if (snap.sessionId) targetMsg.sessionId = snap.sessionId;
+              }
+              targetMsg.elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+              broadcast(ownerUid, 'message_delta', { sessionId: session.id, message: targetMsg });
+            },
+          });
+          if (res.sessionId && conn.cliAgent) {
+            session.agentSessions = { ...(session.agentSessions || {}), [conn.cliAgent]: res.sessionId };
+          }
+          targetMsg.text = res.output;
+          targetMsg.blocks = [
+            ...(res.blocks || []),
+            { type: 'approval', approvalId: id, command: item.cmd, cwd: item.cwd, status: 'approved', output: 'Completed with approved full access' },
+          ];
+          targetMsg.tokens = res.tokens || targetMsg.tokens;
+          targetMsg.status = retryCtrl.signal.aborted ? 'cancelled' : res.ok ? 'done' : 'error';
+        } catch (err) {
+          targetMsg.status = retryCtrl.signal.aborted ? 'cancelled' : 'error';
+          targetMsg.text = `${targetMsg.text || ''}\n\n[Retry error: ${err.message}]`.trim();
+        } finally {
+          targetMsg.elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+          activeRuns.delete(runKey);
+          persistUserStore(ownerUid);
+          broadcast(ownerUid, 'message_delta', { sessionId: session.id, message: targetMsg });
+          broadcast(ownerUid, 'session_updated', summarizeSession(ownerUid, session));
+        }
+      })();
+      return { ok: true, approved: true, cmdOk: true, output: 'Approved — retrying with full access…' };
+    }
+
     let output = '';
     let cmdOk = true;
     if (approved) {
@@ -1179,6 +1270,43 @@ export function startWebAppServer(deps) {
           if (waitingApproval) {
             // Preserve the approval card / permission prompt cleanly
             assistantMsg.status = 'waiting_approval';
+          } else if (
+            modeConn.kind === 'cli' &&
+            (modeConn.cliAgent === 'codex' || modeConn.cliAgent === 'claude') &&
+            !session.readOnly &&
+            !abortCtrl.signal.aborted &&
+            detectApprovalBlocked(res.output)
+          ) {
+            const approvalId = randomBytes(4).toString('hex');
+            const approvalLabel = `Approve & retry "${modeConn.label}" with full access (outside workspace sandbox)`;
+            pendingApprovals.set(approvalId, {
+              id: approvalId,
+              uid: user.id,
+              kind: 'agent_retry',
+              connId: modeConn.id,
+              prompt: fullPrompt,
+              agentSessionId: res.sessionId || session.agentSessions?.[sessKey] || null,
+              model: session.modelOverrides?.[modeConn.id] || undefined,
+              thinking,
+              cmd: approvalLabel,
+              cwd: session.cwd || DEFAULT_CWD,
+              serverId: targetServer?.id || 'local',
+              sessionId: session.id,
+              createdAt: Date.now(),
+            });
+            assistantMsg.text = res.output;
+            assistantMsg.blocks = [
+              ...(res.blocks || []),
+              { type: 'approval', approvalId, command: approvalLabel, cwd: session.cwd || DEFAULT_CWD, status: 'pending' },
+            ];
+            waitingApproval = true;
+            broadcast(user.id, 'approvals_updated', listApprovalsForUser(user));
+            if (onNotifyTelegram && profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
+              onNotifyTelegram(
+                Number(user.id),
+                `⚠️ <b>Approval needed</b> in "${session.title}"\n${modeConn.label} was blocked by automatic approval — approve in Virelia to retry with full access.`,
+              ).catch(() => {});
+            }
           } else if (abortCtrl.signal.aborted) {
             const preservedText = (res.output && res.output !== 'Stopped before output.' ? res.output : '') || assistantMsg.text || '';
             const preservedBlocks = res.blocks?.length ? res.blocks : assistantMsg.blocks;
