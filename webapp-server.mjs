@@ -215,6 +215,65 @@ function autoTitle(text) {
   return clean.length > 48 ? `${clean.slice(0, 48)}…` : clean;
 }
 
+function stripOuterFence(s) {
+  const t = String(s || '').trim();
+  const m = t.match(/^```[^\r\n]*\r?\n([\s\S]*?)\r?\n?```$/);
+  return m ? m[1] : t;
+}
+
+function cleanArg(s) {
+  return String(s || '').trim().replace(/^`+|`+$/g, '').replace(/^["']|["']$/g, '').trim();
+}
+
+export function parseLocalToolCall(rawOut, { allowWeb = true, allowWrite = true } = {}) {
+  const trimmed = String(rawOut || '').trim();
+  if (!trimmed) return null;
+  const text = stripOuterFence(trimmed).trim();
+
+  if (allowWrite) {
+    const mWrite = text.match(/\[WRITE_FILE:\s*([^\r\n\]]+)\]\s*\r?\n([\s\S]*?)\r?\n?\[\/WRITE_FILE\]/i);
+    if (mWrite) {
+      return { type: 'write', path: cleanArg(mWrite[1]), content: stripOuterFence(mWrite[2]) };
+    }
+    const mBashClosed = text.match(/\[BASH\]\s*\r?\n([\s\S]*?)\r?\n?\[\/BASH\]/i);
+    if (mBashClosed) {
+      const command = stripOuterFence(mBashClosed[1]).trim();
+      if (command) return { type: 'bash', command };
+    }
+    const mBashMultiBracket = text.match(/\[BASH:\s*([\s\S]+)\]\s*$/i);
+    if (mBashMultiBracket) {
+      const command = stripOuterFence(mBashMultiBracket[1]).trim();
+      if (command) return { type: 'bash', command };
+    }
+    const mBashSingle = text.match(/\[BASH:\s*([^\r\n\]]+)\]/i);
+    if (mBashSingle) {
+      const command = cleanArg(mBashSingle[1]);
+      if (command) return { type: 'bash', command };
+    }
+    const mBashOpen = text.match(/^\[BASH\]\s*\r?\n([\s\S]+)$/i);
+    if (mBashOpen) {
+      const command = stripOuterFence(mBashOpen[1]).trim();
+      if (command) return { type: 'bash', command };
+    }
+  }
+
+  const mRead = text.match(/\[READ_FILE:\s*([^\r\n\]]+)\]/i);
+  if (mRead) {
+    const path = cleanArg(mRead[1]);
+    if (path) return { type: 'read', path };
+  }
+
+  if (allowWeb) {
+    const mWeb = text.match(/\[WEB_SEARCH:\s*([^\r\n\]]+)\]/i);
+    if (mWeb) {
+      const query = cleanArg(mWeb[1]);
+      if (query) return { type: 'web', query };
+    }
+  }
+
+  return null;
+}
+
 export function startWebAppServer(deps) {
   const {
     port = Number(process.env.WEBAPP_PORT || 8788),
@@ -969,19 +1028,15 @@ export function startWebAppServer(deps) {
           const canWriteTools = !session.readOnly && (user.role === 'admin' || user.allowShell || targetServer?.type === 'ssh');
           for (let step = 0; step < 24 && modeConn.provider === 'violet' && !abortCtrl.signal.aborted; step++) {
             const rawOut = String(res.output || '').trim();
-            const mWeb = webSearch !== 'off' ? rawOut.match(/\[WEB_SEARCH:\s*([^\]]+)\]/i) : null;
-            const mRead = rawOut.match(/\[READ_FILE:\s*([^\]]+)\]/i);
-            const mWrite = canWriteTools ? rawOut.match(/\[WRITE_FILE:\s*([^\]]+)\]\s*\n([\s\S]*?)\[\/WRITE_FILE\]/i) : null;
-            const mBash = canWriteTools
-              ? (rawOut.match(/\[BASH\]\s*\r?\n([\s\S]*?)\[\/BASH\]/i)
-                  || rawOut.match(/\[BASH:\s*([\s\S]+)\]\s*$/i)
-                  || rawOut.match(/\[BASH:\s*([^\r\n]+)\]/i))
-              : null;
-            if (!mWeb && !mRead && !mWrite && !mBash) break;
+            const call = parseLocalToolCall(rawOut, {
+              allowWeb: webSearch !== 'off',
+              allowWrite: canWriteTools,
+            });
+            if (!call) break;
 
             let toolFeedback = '';
-            if (mWeb) {
-              const q = mWeb[1].trim();
+            if (call.type === 'web') {
+              const q = call.query;
               const block = { type: 'sources', status: 'running', items: [] };
               accBlocks = [...accBlocks, block];
               assistantMsg.text = '';
@@ -1001,8 +1056,8 @@ export function startWebAppServer(deps) {
                 block.status = 'done';
                 toolFeedback = `Web Search failed: ${e.message}`;
               }
-            } else if (mRead) {
-              const p = resolve(session.cwd || DEFAULT_CWD, mRead[1].trim());
+            } else if (call.type === 'read') {
+              const p = resolve(session.cwd || DEFAULT_CWD, call.path);
               const block = { type: 'tool', id: `rd-${step}`, name: 'read_file', input: { path: p }, output: '', isError: false, status: 'running' };
               accBlocks = [...accBlocks, block];
               assistantMsg.text = '';
@@ -1019,9 +1074,9 @@ export function startWebAppServer(deps) {
                 block.status = 'error';
                 toolFeedback = `Failed to read ${p}: ${e.message}`;
               }
-            } else if (mWrite) {
-              const p = resolve(session.cwd || DEFAULT_CWD, mWrite[1].trim());
-              const content = mWrite[2];
+            } else if (call.type === 'write') {
+              const p = resolve(session.cwd || DEFAULT_CWD, call.path);
+              const content = call.content;
               const block = { type: 'tool', id: `wr-${step}`, name: 'write_file', input: { path: p }, output: '', isError: false, status: 'running' };
               accBlocks = [...accBlocks, block];
               assistantMsg.text = '';
@@ -1039,8 +1094,8 @@ export function startWebAppServer(deps) {
                 block.status = 'error';
                 toolFeedback = `Failed to write ${p}: ${e.message}`;
               }
-            } else if (mBash) {
-              const cmd = mBash[1].trim();
+            } else if (call.type === 'bash') {
+              const cmd = call.command;
               const block = { type: 'tool', id: `sh-${step}`, name: 'bash', input: { command: cmd }, output: '', isError: false, status: 'running' };
               accBlocks = [...accBlocks, block];
               assistantMsg.text = '';
@@ -1048,7 +1103,7 @@ export function startWebAppServer(deps) {
               pushDelta(true);
               try {
                 const { stdout, stderr } = await execOnServer(targetServer, cmd, session.cwd || DEFAULT_CWD, {
-                  timeoutMs: 60_000,
+                  timeoutMs: 600_000,
                   signal: abortCtrl.signal,
                 });
                 const combined = [stdout, stderr].filter(Boolean).join('\n').trim() || '(no output)';
