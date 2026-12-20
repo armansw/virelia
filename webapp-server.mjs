@@ -314,6 +314,29 @@ function htmlSecurityHeaders(rel) {
   };
 }
 
+/**
+ * What a client may see of an error. Errors raised on purpose carry a 4xx
+ * `status` and a message written for the user; anything else (fs, child
+ * process, bugs) is logged with a reference and answered generically, so
+ * paths, stack details and internal messages don't reach clients.
+ */
+export function clientError(err, fallbackStatus = 500) {
+  const status = Number(err?.status) || fallbackStatus;
+  if (status >= 400 && status < 500 && err?.message) {
+    return { status, body: { error: err.message, ...(err.code ? { code: err.code } : {}) } };
+  }
+  if (err?.code === 'VAULT_LOCKED') {
+    console.error('Vault locked:', err.message);
+    return {
+      status: 503,
+      body: { error: 'Encrypted settings for this account could not be opened. Nothing was overwritten; see the server log or Settings for recovery steps.', code: 'VAULT_LOCKED' },
+    };
+  }
+  const ref = randomBytes(4).toString('hex');
+  console.error(`WebApp error [${ref}]:`, err);
+  return { status: status >= 500 ? status : 500, body: { error: `Internal error (ref ${ref})` } };
+}
+
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -1668,7 +1691,7 @@ export function startWebAppServer(deps) {
     const targetServer = resolveServerForUser(user, session.serverId || 'local');
     const isRemoteServer = targetServer && targetServer.type === 'ssh';
     if (isShell && !isRemoteServer && !user.allowShell && user.role !== 'admin') {
-      throw new Error('Direct host VPS shell access is restricted to Admin or approved users. Connect your own SSH server in Connections to run shell commands.');
+      throw Object.assign(new Error('Direct host VPS shell access is restricted to Admin or approved users. Connect your own SSH server in Connections to run shell commands.'), { status: 403 });
     }
     const maxCap = Number(profile.orchestrator?.maxSessionTokens || 0);
     if (!isShell && maxCap > 0) {
@@ -2664,7 +2687,8 @@ export function startWebAppServer(deps) {
           });
           return sendJson(res, 202, { ok: true, userMsg, assistantMsg });
         } catch (err) {
-          return sendJson(res, err.status || 400, { error: err.message });
+          const out = clientError(err);
+          return sendJson(res, out.status, out.body);
         }
       }
 
@@ -2915,8 +2939,9 @@ export function startWebAppServer(deps) {
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       if (err.status === 413) res.setHeader('Connection', 'close');
-      else console.error('WebApp API error:', err);
-      sendJson(res, err.status || 500, { error: err.message || 'Internal error', ...(err.code ? { code: err.code } : {}) });
+      const out = clientError(err);
+      if (res.headersSent) return res.end();
+      sendJson(res, out.status, out.body);
     }
   });
 
