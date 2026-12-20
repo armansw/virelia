@@ -1,0 +1,16 @@
+# Never bake secrets or local state into the image.
+.env
+.env.*
+!.env.example
+data/
+jobs/
+state.json
+state.json.tmp.*
+*.log
+.git/
+node_modules/
+mobile/
+desktop/node_modules/
+desktop/dist/
+.venv/
+__pycache__/
