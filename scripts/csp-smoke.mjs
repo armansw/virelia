@@ -1,0 +1,270 @@
+#!/usr/bin/env node
+// Real-browser check of the web app's Content-Security-Policy.
+//
+// Boots the hub in standalone mode (throwaway HOME and data directory, bound
+// to 127.0.0.1 on a free port), signs in with a one-time link, opens the main
+// screens, renders HTML and SVG artifact previews in the sandboxed
+// /artifact-frame.html, and loads the Electron server picker. It fails if the
+// browser reports any CSP violation, console error or page error.
+//
+// Playwright is not a dependency of this repo. Point PLAYWRIGHT_PATH at an
+// installed copy (the package directory, or a node_modules that contains it)
+// with a Chromium build; without it the check is skipped:
+//
+//   PLAYWRIGHT_PATH=/path/to/node_modules/playwright node scripts/csp-smoke.mjs
+//
+// Requests to other origins (Telegram's script, Google Fonts) are answered
+// locally with empty bodies, so the check needs no network.
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function loadPlaywright() {
+  const p = process.env.PLAYWRIGHT_PATH;
+  if (!p) return null;
+  const require = createRequire(join(root, 'package.json'));
+  for (const candidate of [p, join(p, 'playwright')]) {
+    try {
+      return require(candidate);
+    } catch {
+      // try the next form
+    }
+  }
+  return null;
+}
+
+function freePort() {
+  return new Promise((ok, fail) => {
+    const s = createServer();
+    s.unref();
+    s.on('error', fail);
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => ok(port));
+    });
+  });
+}
+
+async function waitForHealth(base, child, ms = 20_000) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    if (child.exitCode !== null) throw new Error(`server exited early (code ${child.exitCode})`);
+    try {
+      const r = await fetch(`${base}/healthz`);
+      if (r.ok) return;
+    } catch {
+      // not listening yet
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error('server did not become healthy');
+}
+
+const ARTIFACT_HTML = [
+  '<!doctype html><html><head><style>body{background:#fff;color:#123}</style></head>',
+  '<body><h1 id="title" style="font-weight:600">Artifact</h1>',
+  '<script>document.body.dataset.ran = "yes"; document.getElementById("title").textContent = "Artifact ran";</script>',
+  '</body></html>',
+].join('\n');
+const ARTIFACT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle cx="20" cy="20" r="18" fill="#7c5cff"/></svg>';
+
+function seedChat(dataDir) {
+  const now = new Date().toISOString();
+  const session = {
+    id: 'c5f00d5e0001',
+    kind: 'chat',
+    title: 'CSP smoke',
+    serverId: 'local',
+    cwd: join(dataDir, 'workspace'),
+    mode: 'auto',
+    readOnly: false,
+    agentSessions: {},
+    createdAt: now,
+    updatedAt: now,
+    messages: [
+      { id: 'u1', role: 'user', text: 'Make a page', createdAt: now },
+      {
+        id: 'a1',
+        role: 'assistant',
+        agent: 'shell',
+        model: 'bash',
+        text: `Here it is:\n\`\`\`html\n${ARTIFACT_HTML}\n\`\`\`\nAnd an icon:\n\`\`\`svg\n${ARTIFACT_SVG}\n\`\`\``,
+        blocks: [],
+        media: [],
+        status: 'done',
+        createdAt: now,
+      },
+    ],
+  };
+  const dir = join(dataDir, 'users', 'local-admin');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, 'sessions.json'), JSON.stringify({ sessions: [session] }), { mode: 0o600 });
+  return session.id;
+}
+
+async function main() {
+  const playwright = loadPlaywright();
+  if (!playwright) {
+    console.log('csp-smoke: skipped (set PLAYWRIGHT_PATH to an installed playwright package with Chromium)');
+    return 0;
+  }
+
+  const tmp = mkdtempSync(join(tmpdir(), 'virelia-csp-'));
+  const home = join(tmp, 'home');
+  const dataDir = join(tmp, 'data');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(dataDir, 'workspace'), { recursive: true });
+  const sessionId = seedChat(dataDir);
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const env = {
+    PATH: process.env.PATH,
+    HOME: home,
+    AGENT_HUB_DIR: dataDir,
+    AGENT_HUB_CWD: join(dataDir, 'workspace'),
+    WEBAPP_PORT: String(port),
+    WEBAPP_HOST: '127.0.0.1',
+    WEBAPP_URL: base,
+  };
+  const server = spawn(process.execPath, [join(root, 'telegram-bot.mjs')], { cwd: tmp, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let serverLog = '';
+  server.stdout.on('data', (d) => (serverLog += d));
+  server.stderr.on('data', (d) => (serverLog += d));
+
+  const problems = [];
+  let browser;
+  try {
+    await waitForHealth(base, server);
+    const { password: passphrase } = JSON.parse(readFileSync(join(dataDir, '.standalone-auth.json'), 'utf8'));
+    const link = execFileSync(process.execPath, [join(root, 'open-local.mjs'), '--print', dataDir], { env, encoding: 'utf8' }).trim();
+
+    browser = await playwright.chromium.launch({ headless: true, args: ['--disable-dev-shm-usage', '--disable-gpu'] });
+    const context = await browser.newContext({ viewport: { width: 1360, height: 880 } });
+    const stubbed = new Set();
+    await context.route(
+      (url) => url.protocol !== 'file:' && url.origin !== base,
+      (route) => {
+        stubbed.add(new URL(route.request().url()).origin);
+        const type = route.request().resourceType();
+        const contentType = type === 'script' ? 'text/javascript' : type === 'stylesheet' ? 'text/css' : 'text/plain';
+        return route.fulfill({ status: 200, contentType, body: '' });
+      },
+    );
+    // Record violations in every frame, including the sandboxed preview.
+    await context.addInitScript(() => {
+      document.addEventListener('securitypolicyviolation', (e) => {
+        console.error(`[csp-violation] ${e.violatedDirective} blocked ${e.blockedURI || '(inline)'} at ${e.sourceFile || location.href}:${e.lineNumber}`);
+      });
+    });
+    const page = await context.newPage();
+    const where = () => page.url().replace(/#.*$/, '');
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' || /Content Security Policy|csp-violation/i.test(msg.text())) {
+        problems.push(`console ${msg.type()} (${where()}): ${msg.text()}`);
+      }
+    });
+    page.on('pageerror', (err) => problems.push(`page error (${where()}): ${err.message}`));
+    page.on('response', (res) => {
+      if (res.status() >= 400) problems.push(`HTTP ${res.status()} for ${res.url().replace(/[?#].*$/, '')}`);
+    });
+
+    const step = async (name, fn) => {
+      const before = problems.length;
+      await fn();
+      await page.waitForTimeout(300);
+      console.log(`  ${problems.length === before ? 'ok  ' : 'FAIL'} ${name}`);
+    };
+
+    await step('sign in with a one-time link', async () => {
+      await page.goto(link);
+      await page.locator('.side-nav-item[data-view="chat"]').waitFor({ state: 'visible', timeout: 15_000 });
+    });
+    // Make sure a violation would be noticed: an injected inline script must
+    // be blocked and reported, then that expected report is dropped.
+    {
+      const before = problems.length;
+      await page.evaluate(() => {
+        const s = document.createElement('script');
+        s.textContent = 'window.__cspSmokeInline = 1';
+        document.body.append(s);
+      });
+      await page.waitForTimeout(300);
+      const caught = problems.splice(before).filter((p) => /csp-violation|Content Security Policy/i.test(p));
+      const ran = await page.evaluate(() => window.__cspSmokeInline === 1);
+      if (!caught.length || ran) problems.push('self-test: an injected inline script was not blocked and reported');
+      console.log(`  ${caught.length && !ran ? 'ok  ' : 'FAIL'} violation detector (inline script blocked)`);
+    }
+    for (const view of ['code', 'connections', 'settings', 'chat']) {
+      await step(`open ${view}`, async () => {
+        await page.locator(`.side-nav-item[data-view="${view}"]`).click();
+      });
+    }
+    await step('open the seeded chat', async () => {
+      await page.locator(`[data-session-id="${sessionId}"]`).first().click();
+    });
+    await step('render the HTML artifact preview', async () => {
+      await page.locator('#btn-artifacts').click();
+      await page.locator('#art-preview-btn').click();
+      const frame = page.frameLocator('#artifact-frame');
+      await frame.locator('body[data-ran="yes"]').waitFor({ timeout: 10_000 });
+      const text = await frame.locator('#title').textContent();
+      if (text !== 'Artifact ran') problems.push(`artifact script did not run (title: ${text})`);
+    });
+    await step('render the SVG artifact preview', async () => {
+      await page.locator('[data-art-idx="1"]').click();
+      await page.frameLocator('#artifact-frame').locator('svg circle').waitFor({ timeout: 10_000 });
+    });
+    await step('reload with the saved session', async () => {
+      await page.reload();
+      await page.locator('.side-nav-item[data-view="chat"]').waitFor({ state: 'visible', timeout: 15_000 });
+    });
+
+    await step('sign in with the passphrase', async () => {
+      await page.evaluate(() => localStorage.clear());
+      await page.reload();
+      await page.locator('#auth-password-input').fill(passphrase);
+      await page.locator('#password-form button[type="submit"]').click();
+      await page.locator('.side-nav-item[data-view="chat"]').waitFor({ state: 'visible', timeout: 15_000 });
+    });
+
+    const picker = await context.newPage();
+    picker.on('console', (msg) => {
+      if (msg.type() === 'error') problems.push(`console error (desktop picker): ${msg.text()}`);
+    });
+    picker.on('pageerror', (err) => problems.push(`page error (desktop picker): ${err.message}`));
+    await picker.addInitScript(() => {
+      window.vireliaDesktop = { getConfig: async () => ({ serverUrl: 'http://127.0.0.1:8788' }), connect: async () => ({ ok: true }) };
+    });
+    const before = problems.length;
+    await picker.goto(pathToFileURL(join(root, 'desktop', 'connect.html')).toString());
+    await picker.waitForFunction(() => document.getElementById('url').value !== '');
+    await picker.waitForTimeout(300);
+    console.log(`  ${problems.length === before ? 'ok  ' : 'FAIL'} desktop server picker`);
+
+    if (stubbed.size) console.log(`  (answered locally, not fetched: ${[...stubbed].join(', ')})`);
+  } catch (err) {
+    problems.push(`check aborted: ${err.message}`);
+  } finally {
+    if (browser) await browser.close().catch(() => {});
+    server.kill('SIGTERM');
+    await new Promise((r) => (server.exitCode !== null ? r() : server.once('exit', r)));
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  if (problems.length) {
+    console.error(`csp-smoke: ${problems.length} problem(s):`);
+    for (const p of problems) console.error(`  - ${p}`);
+    if (process.env.CSP_SMOKE_VERBOSE) console.error(serverLog);
+    return 1;
+  }
+  console.log('csp-smoke: no CSP violations or console errors');
+  return 0;
+}
+
+process.exitCode = await main();
