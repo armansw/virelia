@@ -995,7 +995,9 @@ export function startWebAppServer(deps) {
       if (item.uid !== undefined && String(item.uid) === key) saved[id] = item;
     }
     store.approvals = saved;
-    persistUserStore(key);
+    // Written at once, not coalesced: an approval must not be lost to a
+    // crash right after it was asked for.
+    writeStoreNow(key);
   }
   function restoreApprovals(key, store) {
     const saved = store.approvals && typeof store.approvals === 'object' ? store.approvals : {};

@@ -5,6 +5,10 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { AGENT_ENV, checkStatus, DEFAULT_CWD, runAgent, runProcess, runTeam } from './agents.mjs';
 import { startWebAppServer } from './webapp-server.mjs';
+import { useJsonConsole } from './log.mjs';
+
+// VIRELIA_LOG_FORMAT=json: every line on stdout/stderr is a JSON object.
+useJsonConsole();
 
 const execFileAsync = promisify(execFile);
 

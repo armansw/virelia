@@ -45,16 +45,15 @@ export function logFormat(env = process.env) {
  * agree.
  */
 export function createLogger({ sink = null, format = null, now = () => new Date() } = {}) {
-  const write =
-    sink ||
-    ((level, line) => {
-      if (level === 'error') console.error(line);
-      else if (level === 'warn') console.warn(line);
-      else console.log(line);
-    });
+  // Default: text through console; JSON straight to stdout/stderr (console
+  // may be bridged to this logger by useJsonConsole()).
+  const toConsole = (level, line) => (level === 'error' ? console.error(line) : level === 'warn' ? console.warn(line) : console.log(line));
+  const toStream = (level, line) => (level === 'info' ? process.stdout : process.stderr).write(`${line}\n`);
   function emit(level, event, msg, fields) {
     const safe = scrubFields(fields);
-    if ((format || logFormat()) === 'json') {
+    const json = (format || logFormat()) === 'json';
+    const write = sink || (json ? toStream : toConsole);
+    if (json) {
       write(level, JSON.stringify({ ts: now().toISOString(), level, event, ...(msg ? { msg: scrubString(msg) } : {}), ...safe }));
       return;
     }
@@ -70,3 +69,32 @@ export function createLogger({ sink = null, format = null, now = () => new Date(
 }
 
 export const log = createLogger();
+
+/**
+ * In JSON mode, make the remaining console.log/warn/error calls (start-up
+ * banner, bot and updater messages) JSON lines too, so every line a log
+ * shipper sees parses. Blank and decoration-only lines are dropped.
+ */
+export function useJsonConsole(env = process.env) {
+  if (logFormat(env) !== 'json') return false;
+  const out = createLogger({ format: 'json' });
+  const bridge = (level) => (...args) => {
+    const text = args
+      .map((a) => (a instanceof Error ? `${a.name}: ${a.message}` : typeof a === 'string' ? a : (() => {
+        try {
+          return JSON.stringify(a);
+        } catch {
+          return String(a);
+        }
+      })()))
+      .join(' ')
+      .trim();
+    if (!text || /^[=\-\s]+$/.test(text)) return;
+    out[level]('console', text);
+  };
+  console.log = bridge('info');
+  console.info = bridge('info');
+  console.warn = bridge('warn');
+  console.error = bridge('error');
+  return true;
+}

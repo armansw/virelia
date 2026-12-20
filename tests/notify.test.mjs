@@ -101,3 +101,30 @@ test('JSON logs: one object per line, no content fields, secrets masked', () => 
   createLogger({ sink: (l, line) => t.push(line), format: 'text' }).info('listening', 'Listening on http://127.0.0.1:1', { port: 1 });
   assert.equal(t[0], 'Listening on http://127.0.0.1:1 port=1');
 });
+
+test('JSON mode turns leftover console lines into JSON and drops banner rules', async () => {
+  const { useJsonConsole } = await import('../log.mjs');
+  const saved = { log: console.log, info: console.info, warn: console.warn, error: console.error };
+  const writes = [];
+  const w = process.stdout.write;
+  const we = process.stderr.write;
+  process.stdout.write = (s) => (writes.push(String(s)), true);
+  process.stderr.write = (s) => (writes.push(String(s)), true);
+  try {
+    assert.equal(useJsonConsole({ VIRELIA_LOG_FORMAT: 'text' }), false);
+    assert.equal(useJsonConsole({ VIRELIA_LOG_FORMAT: 'json' }), true);
+    console.log('============');
+    console.log('');
+    console.log('  App URL:', 'http://127.0.0.1:1');
+    console.error('Bot error with key sk-proj-abcdefghijklmnop');
+  } finally {
+    Object.assign(console, saved);
+    process.stdout.write = w;
+    process.stderr.write = we;
+  }
+  assert.equal(writes.length, 2);
+  const a = JSON.parse(writes[0]);
+  assert.equal(a.event, 'console');
+  assert.equal(a.msg, 'App URL: http://127.0.0.1:1');
+  assert.doesNotMatch(writes[1], /sk-proj/);
+});
