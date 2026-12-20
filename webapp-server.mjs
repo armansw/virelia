@@ -42,7 +42,7 @@ import {
   startCliDeviceLogin,
   testConnection,
 } from './agents.mjs';
-import { createAuthStore, readSignedToken, signToken } from './auth.mjs';
+import { clientIp, createAuthStore, createRateLimiter, readSignedToken, signToken } from './auth.mjs';
 import {
   createVaultManager,
   loadOrCreateHubKeys,
@@ -55,6 +55,12 @@ const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEBAPP_DIR = join(__dirname, 'webapp');
 const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|mp4|mov|webm)$/i;
+
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a), 'utf8');
+  const y = Buffer.from(String(b), 'utf8');
+  return x.length === y.length && timingSafeEqual(x, y);
+}
 
 export function verifyTelegramInitData(initData, botToken, allowedUserId = null, maxAgeSec = 86_400) {
   if (!initData || !botToken) return { ok: false, error: 'Missing initData or bot token' };
@@ -128,25 +134,36 @@ export function saveSessionsStore(store, filePath) {
   renameSync(tmp, filePath);
 }
 
-function readJsonBody(req, maxBytes = 32 * 1024 * 1024) {
+// Bodies of unauthenticated requests are capped hard; authenticated JSON
+// bodies get a generous but bounded limit.
+export const PRE_AUTH_BODY_LIMIT = 16 * 1024;
+const JSON_BODY_LIMIT = 8 * 1024 * 1024;
+
+function readJsonBody(req, maxBytes = JSON_BODY_LIMIT) {
   return new Promise((resolveBody, reject) => {
     const chunks = [];
     let total = 0;
+    const declared = Number(req.headers['content-length'] || 0);
+    if (declared > maxBytes) {
+      reject(Object.assign(new Error('Request body too large'), { status: 413 }));
+      return;
+    }
     req.on('data', (c) => {
       total += c.length;
       if (total > maxBytes) {
-        req.destroy();
-        reject(new Error('Request body too large'));
+        req.pause();
+        reject(Object.assign(new Error('Request body too large'), { status: 413 }));
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (total > maxBytes) return;
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         resolveBody(raw ? JSON.parse(raw) : {});
       } catch {
-        reject(new Error('Invalid JSON body'));
+        reject(Object.assign(new Error('Invalid JSON body'), { status: 400 }));
       }
     });
     req.on('error', reject);
@@ -396,6 +413,7 @@ export function startWebAppServer(deps) {
   const signingSecret = hubKeys.signingKey;
   const effectiveAdminId = String(allowedUserId || 'local-admin');
   const auth = createAuthStore({ file: join(hubDir, 'auth-sessions.json'), signingKey: signingSecret });
+  const limiter = deps.rateLimiter || createRateLimiter();
   if (auth.syncPasswordFingerprint(adminPassword, effectiveAdminId)) {
     console.log('Admin passphrase changed: signed out all owner sessions.');
   }
@@ -1695,11 +1713,26 @@ export function startWebAppServer(deps) {
 
       // Auth endpoint (token + standalone passphrase + Telegram multi-user/invite)
       if (req.method === 'POST' && pathname === '/api/auth') {
-        const body = await readJsonBody(req);
+        const ip = `ip:${clientIp(req)}`;
+        const tooMany = (r) => {
+          res.setHeader('Retry-After', String(r.retryAfterSec));
+          res.setHeader('Connection', 'close');
+          return sendJson(res, 429, { error: `Too many failed sign-in attempts. Try again in ${r.retryAfterSec}s.`, retryAfterSec: r.retryAfterSec });
+        };
+        // Cheap rejection before reading anything; login links are exempt from
+        // the global cap (they are unguessable) so the owner keeps a way in.
+        const ipGate = limiter.check(ip, { global: false });
+        if (!ipGate.ok) return tooMany(ipGate);
+        const body = await readJsonBody(req, PRE_AUTH_BODY_LIMIT);
         const ua = String(req.headers['user-agent'] || '');
+        const gate = limiter.check(ip, { global: !(typeof body.loginTicket === 'string' && body.loginTicket) });
+        if (!gate.ok) return tooMany(gate);
         if (typeof body.loginTicket === 'string' && body.loginTicket) {
           const uid = auth.consumeLoginTicket(body.loginTicket);
-          if (!uid) return sendJson(res, 401, { error: 'This sign-in link has expired or was already used. Open a fresh one.' });
+          if (!uid) {
+            limiter.fail(ip);
+            return sendJson(res, 401, { error: 'This sign-in link has expired or was already used. Open a fresh one.' });
+          }
           const user = vault.getUser(uid);
           if (!user || user.status !== 'active') return sendJson(res, 403, { error: 'Account pending or disabled' });
           const { token } = auth.issueSession(user.id, { method: 'link', ua });
@@ -1707,7 +1740,10 @@ export function startWebAppServer(deps) {
         }
         if (body.token) {
           const v = auth.verifySession(String(body.token));
-          if (!v) return sendJson(res, 401, { error: 'Your session has ended. Sign in again.' });
+          if (!v) {
+            limiter.fail(ip);
+            return sendJson(res, 401, { error: 'Your session has ended. Sign in again.' });
+          }
           const user = vault.getUser(v.uid);
           if (!user || user.status !== 'active') return sendJson(res, 403, { error: 'Account pending or disabled' });
           return sendJson(res, 200, { ok: true, token: body.token, user });
@@ -1717,11 +1753,11 @@ export function startWebAppServer(deps) {
           if (!adminPassword) {
             return sendJson(res, 403, { error: 'Passphrase login is disabled. Set VIRELIA_ADMIN_PASSWORD or use Telegram.' });
           }
-          const a = Buffer.from(body.password.trim(), 'utf8');
-          const b = Buffer.from(String(adminPassword).trim(), 'utf8');
-          if (a.length !== b.length || !timingSafeEqual(a, b)) {
+          if (!safeEqual(body.password.trim(), String(adminPassword).trim())) {
+            limiter.fail(ip);
             return sendJson(res, 401, { error: 'Invalid passphrase' });
           }
+          limiter.succeed(ip);
           const user = vault.getUser(effectiveAdminId);
           if (!user) return sendJson(res, 500, { error: 'Admin user not initialized' });
           const { token } = auth.issueSession(user.id, { method: 'password', ua });
@@ -1736,11 +1772,21 @@ export function startWebAppServer(deps) {
         }
 
         const v = verifyTelegramInitData(body.initData, botToken);
-        if (!v.ok) return sendJson(res, 401, { error: v.error });
+        if (!v.ok) {
+          limiter.fail(ip);
+          return sendJson(res, 401, { error: v.error });
+        }
+        // Invite guesses are throttled per address and per Telegram account
+        // (anyone can obtain valid initData for their own account).
+        const tgKey = `tg:${v.user.id}`;
+        const inviteCode = String(body.inviteCode || '').trim().slice(0, 64);
+        if (inviteCode) {
+          const tgGate = limiter.check([ip, tgKey]);
+          if (!tgGate.ok) return tooMany(tgGate);
+        }
 
-        const { user } = vault.registerOrUpdateUser(v.user, {
-          inviteCode: body.inviteCode || '',
-        });
+        const { user } = vault.registerOrUpdateUser(v.user, { inviteCode });
+        if (inviteCode && user.status === 'pending') limiter.fail([ip, tgKey]);
 
         if (user.status === 'blocked') {
           return sendJson(res, 403, { ok: false, error: 'Your account has been disabled by the workspace owner.' });
@@ -1751,7 +1797,7 @@ export function startWebAppServer(deps) {
             needsInvite: true,
             pending: true,
             user: { id: user.id, firstName: user.firstName, username: user.username },
-            error: body.inviteCode
+            error: inviteCode
               ? 'Invalid or expired invite code. Your access request has been logged for approval.'
               : 'This hub is invite-only. Enter an invite code or wait for the owner to approve your request.',
           });
@@ -2490,7 +2536,8 @@ export function startWebAppServer(deps) {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      console.error('WebApp API error:', err);
+      if (err.status === 413) res.setHeader('Connection', 'close');
+      else console.error('WebApp API error:', err);
       sendJson(res, err.status || 500, { error: err.message || 'Internal error', ...(err.code ? { code: err.code } : {}) });
     }
   });

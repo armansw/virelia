@@ -191,3 +191,77 @@ export function createAuthStore({ file, signingKey }) {
     syncPasswordFingerprint,
   };
 }
+
+// Per-key exponential backoff for credential checks (passphrase, invite codes,
+// login links, elevation). After `freeAttempts` failures each further failure
+// doubles the wait, up to `maxDelayMs`. A global window caps total failures so
+// a distributed guesser is slowed down too; callers may exempt unguessable
+// credentials (login tickets) from the global cap so the owner keeps a way in.
+export function createRateLimiter({
+  freeAttempts = 5,
+  baseDelayMs = 2000,
+  maxDelayMs = 15 * 60_000,
+  forgetAfterMs = 60 * 60_000,
+  globalWindowMs = 10 * 60_000,
+  globalMaxFailures = 200,
+} = {}) {
+  const entries = new Map(); // key -> { failures, lockedUntil, lastAt }
+  let globalFailures = [];
+
+  function sweep(now) {
+    if (entries.size > 10_000) {
+      for (const [k, e] of entries) if (now - e.lastAt > forgetAfterMs) entries.delete(k);
+    }
+    globalFailures = globalFailures.filter((t) => now - t < globalWindowMs);
+  }
+
+  function check(keys, { global = true } = {}) {
+    const now = Date.now();
+    sweep(now);
+    let wait = 0;
+    for (const key of [].concat(keys).filter(Boolean)) {
+      const e = entries.get(key);
+      if (e && now - e.lastAt > forgetAfterMs) entries.delete(key);
+      else if (e && e.lockedUntil > now) wait = Math.max(wait, e.lockedUntil - now);
+    }
+    if (global && globalFailures.length >= globalMaxFailures) {
+      wait = Math.max(wait, globalWindowMs - (now - globalFailures[0]));
+    }
+    return wait > 0 ? { ok: false, retryAfterSec: Math.ceil(wait / 1000) } : { ok: true };
+  }
+
+  function fail(keys) {
+    const now = Date.now();
+    globalFailures.push(now);
+    for (const key of [].concat(keys).filter(Boolean)) {
+      const e = entries.get(key) || { failures: 0, lockedUntil: 0, lastAt: now };
+      e.failures += 1;
+      e.lastAt = now;
+      if (e.failures >= freeAttempts) {
+        e.lockedUntil = now + Math.min(maxDelayMs, baseDelayMs * 2 ** (e.failures - freeAttempts));
+      }
+      entries.set(key, e);
+    }
+  }
+
+  function succeed(keys) {
+    for (const key of [].concat(keys).filter(Boolean)) entries.delete(key);
+  }
+
+  return { check, fail, succeed };
+}
+
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+// The client address for rate limiting. Behind the local reverse proxy / SSH
+// tunnel every request comes from loopback, so only then is the right-most
+// X-Forwarded-For entry (the one the proxy appended) trusted.
+export function clientIp(req, { trustProxy = process.env.VIRELIA_TRUST_PROXY !== '0' } = {}) {
+  const remote = String(req.socket?.remoteAddress || '');
+  const xff = String(req.headers?.['x-forwarded-for'] || '');
+  if (trustProxy && LOOPBACK.has(remote) && xff) {
+    const last = xff.split(',').map((s) => s.trim()).filter(Boolean).pop();
+    if (last) return last;
+  }
+  return remote || 'unknown';
+}

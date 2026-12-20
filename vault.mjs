@@ -549,7 +549,9 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
   }
 
   function createInvite({ maxUses = 5, ttlHours = 168 } = {}) {
-    const code = randomBytes(4).toString('hex').toUpperCase();
+    // 128-bit codes. Shorter codes issued by older versions keep working until
+    // they expire (consumeInvite compares whole codes).
+    const code = randomBytes(16).toString('hex').toUpperCase();
     const invite = {
       code,
       maxUses: Math.max(1, Number(maxUses || 5)),
