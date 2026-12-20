@@ -1,17 +1,60 @@
 import { spawn } from 'node:child_process';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 
-const PORT = Number(process.env.AGY_BRIDGE_PORT || 11435);
-const HOST = process.env.AGY_BRIDGE_HOST || '127.0.0.1';
-const TOKEN = process.env.AGY_BRIDGE_TOKEN || '';
 const LOCAL_BIN = join(homedir(), '.local', 'bin');
-const AGY_BIN = process.env.AGY_BIN || join(LOCAL_BIN, 'agy');
 const DEFAULT_MODEL = process.env.AGY_DEFAULT_MODEL || 'gemini-4-carbon-medium';
-const DEFAULT_CWD = process.env.AGY_BRIDGE_CWD || '/tmp';
+export const BRIDGE_ENV_FILE = join(homedir(), '.config', 'virelia', 'agy-bridge.env');
 
-function readJson(req, maxBytes = 10 * 1024 * 1024) {
+/**
+ * The bridge always requires a bearer token. It comes from AGY_BRIDGE_TOKEN,
+ * else from ~/.config/virelia/agy-bridge.env (where Virelia's desktop mode
+ * also reads it), else a new random token is generated and saved there (0600).
+ */
+export function resolveBridgeToken({ env = process.env, file = BRIDGE_ENV_FILE } = {}) {
+  if (env.AGY_BRIDGE_TOKEN) return { token: env.AGY_BRIDGE_TOKEN, source: 'env' };
+  try {
+    const t = parseEnv(readFileSync(file, 'utf8')).AGY_BRIDGE_TOKEN;
+    if (t) return { token: t, source: file };
+  } catch {}
+  const token = randomBytes(32).toString('hex');
+  mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+  let existing = '';
+  try {
+    existing = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  } catch {}
+  writeFileSync(file, `${existing}${existing && !existing.endsWith('\n') ? '\n' : ''}AGY_BRIDGE_TOKEN=${token}\n`, { mode: 0o600 });
+  return { token, source: file, created: true };
+}
+
+function tokenMatches(header, token) {
+  const a = Buffer.from(String(header || ''));
+  const b = Buffer.from(`Bearer ${token}`);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function killGroup(child) {
+  if (!child?.pid) return;
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {}
+  }
+  setTimeout(() => {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {}
+  }, 5_000).unref();
+}
+
+function readJson(req, maxBytes = 4 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -58,11 +101,18 @@ function buildPromptFromMessages(messages = []) {
   return parts.join('\n\n');
 }
 
-function authorized(req) {
-  if (!TOKEN) return true;
-  const auth = req.headers.authorization || '';
-  return auth === `Bearer ${TOKEN}`;
-}
+export function createBridgeServer({
+  token,
+  agyBin = process.env.AGY_BIN || join(LOCAL_BIN, 'agy'),
+  cwd = process.env.AGY_BRIDGE_CWD || '/tmp',
+  maxConcurrent = Number(process.env.AGY_BRIDGE_MAX_CONCURRENT || 2),
+  timeoutMs = Number(process.env.AGY_BRIDGE_TIMEOUT_MS || 30 * 60_000),
+} = {}) {
+  if (!token) throw new Error('agy-bridge requires a token');
+  const AGY_BIN = agyBin;
+  const DEFAULT_CWD = cwd;
+  let running = 0;
+  const childEnv = () => ({ ...process.env, AGY_BRIDGE_TOKEN: '', PATH: `${LOCAL_BIN}:${process.env.PATH || ''}` });
 
 let agyModelsCache = { at: 0, data: null };
 async function fetchAgyModels() {
@@ -71,12 +121,12 @@ async function fetchAgyModels() {
   try {
     const out = await new Promise((resolve, reject) => {
       const ch = spawn(AGY_BIN, ['models'], {
-        env: { ...process.env, PATH: `${LOCAL_BIN}:${process.env.PATH || ''}` },
+        env: childEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       let buf = '';
       const timer = setTimeout(() => { ch.kill(); reject(new Error('timeout')); }, 10_000);
-      ch.stdout.on('data', (c) => { buf += c.toString('utf8'); });
+      ch.stdout.on('data', (c) => { if (buf.length < 1024 * 1024) buf += c.toString('utf8'); });
       ch.on('error', (err) => { clearTimeout(timer); reject(err); });
       ch.on('close', () => { clearTimeout(timer); resolve(buf); });
     });
@@ -114,7 +164,7 @@ const server = createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, provider: 'antigravity-local', model: DEFAULT_MODEL });
     }
 
-    if (!authorized(req)) {
+    if (!tokenMatches(req.headers.authorization, token)) {
       return sendJson(res, 401, { error: { message: 'Unauthorized' } });
     }
 
@@ -158,11 +208,31 @@ const server = createServer(async (req, res) => {
         'stream-json',
       ];
 
-      const child = spawn(AGY_BIN, args, {
-        cwd: DEFAULT_CWD,
-        env: { ...process.env, PATH: `${LOCAL_BIN}:${process.env.PATH || ''}` },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      if (running >= maxConcurrent) {
+        res.setHeader('Retry-After', '5');
+        return sendJson(res, 429, { error: { message: `Bridge busy: ${running} request(s) running (AGY_BRIDGE_MAX_CONCURRENT=${maxConcurrent}).` } });
+      }
+      running += 1;
+      let released = false;
+      const release = () => {
+        if (!released) {
+          released = true;
+          running -= 1;
+        }
+      };
+      let child;
+      try {
+        child = spawn(AGY_BIN, args, {
+          cwd: DEFAULT_CWD,
+          env: childEnv(),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true, // own process group, so cancel stops everything it started
+        });
+      } catch (err) {
+        release();
+        throw err;
+      }
+      const runTimer = timeoutMs > 0 ? setTimeout(() => killGroup(child), timeoutMs) : null;
 
       const completionId = `chatcmpl-agy-${Date.now()}`;
       const created = Math.floor(Date.now() / 1000);
@@ -204,7 +274,7 @@ const server = createServer(async (req, res) => {
           const su = obj.step_update;
           if (su.thinking_delta) emitChunk({ reasoning_content: su.thinking_delta });
           if (su.text_delta) {
-            fullText += su.text_delta;
+            if (fullText.length < 8 * 1024 * 1024) fullText += su.text_delta;
             emitChunk({ content: su.text_delta });
           }
           if (su.usage) {
@@ -243,20 +313,21 @@ const server = createServer(async (req, res) => {
       });
 
       child.stderr.on('data', (buf) => {
-        errText += buf.toString('utf8');
+        errText = (errText + buf.toString('utf8')).slice(-16_000);
+      });
+      child.stdout.on('data', () => {
+        if (lineBuf.length > 8 * 1024 * 1024) lineBuf = '';
       });
 
-      req.on('close', () => {
-        if (!ended) {
-          try {
-            child.kill('SIGTERM');
-          } catch {}
-        }
+      res.on('close', () => {
+        if (!ended) killGroup(child);
       });
 
       const finish = (code) => {
         if (ended) return;
         ended = true;
+        release();
+        clearTimeout(runTimer);
         if (lineBuf.trim()) handleLine(lineBuf.trim());
         if (stream) {
           if (code !== 0 && !fullText) {
@@ -291,10 +362,21 @@ const server = createServer(async (req, res) => {
 
     sendJson(res, 404, { error: { message: 'Not found' } });
   } catch (err) {
-    sendJson(res, 500, { error: { message: err.message || 'Bridge error' } });
+    if (!res.headersSent) sendJson(res, err.message === 'Body too large' ? 413 : 500, { error: { message: err.message === 'Body too large' || err.message === 'Invalid JSON' ? err.message : 'Bridge error' } });
+    else res.end();
   }
 });
+  return server;
+}
 
-server.listen(PORT, HOST, () => {
-  console.log(`Virelia Antigravity Bridge listening on http://${HOST}:${PORT} (model=${DEFAULT_MODEL})`);
-});
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const PORT = Number(process.env.AGY_BRIDGE_PORT || 11435);
+  const HOST = process.env.AGY_BRIDGE_HOST || '127.0.0.1';
+  const { token, source, created } = resolveBridgeToken();
+  const server = createBridgeServer({ token });
+  server.listen(PORT, HOST, () => {
+    console.log(`Virelia Antigravity Bridge listening on http://${HOST}:${PORT} (model=${DEFAULT_MODEL})`);
+    console.log(created ? `Generated a bridge token in ${source} (paste it into Virelia's Antigravity connection).` : `Bridge token from ${source}.`);
+  });
+}
