@@ -389,6 +389,7 @@ function ensureAcc(acc) {
   if (!acc.tokens) acc.tokens = { input: 0, output: 0, cached: 0 };
   if (acc.model === undefined) acc.model = null;
   if (acc._activeIdx === undefined) acc._activeIdx = -1;
+  if (!Array.isArray(acc.denials)) acc.denials = [];
   return acc;
 }
 
@@ -484,6 +485,12 @@ export function parseGrokStreamLine(line, acc) {
     }
   } else if (obj.type === 'result') {
     if (typeof obj.result === 'string' && obj.result.trim()) acc.final = obj.result.trim();
+    // Structured record from the CLI harness of tool calls it refused to run.
+    if (Array.isArray(obj.permission_denials)) {
+      for (const d of obj.permission_denials) {
+        if (d && typeof d.tool_name === 'string') acc.denials.push({ tool: d.tool_name, input: d.tool_input || {} });
+      }
+    }
     const u = obj.usage || {};
     if (u.input_tokens || u.output_tokens) {
       acc.tokens = {
@@ -563,6 +570,11 @@ export function parseCodexJsonLine(line, acc) {
         block.output = out.slice(0, 16_000);
         block.isError = typeof it.exit_code === 'number' && it.exit_code !== 0;
         block.status = block.isError ? 'error' : 'done';
+        if (it.status === 'declined' && it.command) {
+          acc.denials.push({ tool: 'bash', input: { command: it.command } });
+          block.isError = true;
+          block.status = 'error';
+        }
       }
     } else if (it.type === 'file_change' || it.type === 'mcp_tool_call' || it.type === 'web_search') {
       const id = it.id || `${it.type}-${acc.blocks.length}`;
@@ -754,8 +766,10 @@ export async function bootstrapServer(server) {
   }
 }
 
+// The owner's CLI home is /root, the desktop user's HOME or AGENT_HUB_CWD;
+// members always get <hubDir>/users/<id>/home and a reduced environment.
 export function envForCliHome(cliHome) {
-  if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME) return AGENT_ENV;
+  if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME || cliHome === DEFAULT_CWD) return AGENT_ENV;
   mkdirSync(cliHome, { recursive: true });
   return {
     ...buildAgentEnv(process.env, { owner: false }),
@@ -795,10 +809,25 @@ export function hasRepetitionLoop(text) {
   return false;
 }
 
-export function detectApprovalBlocked(text) {
-  const s = String(text || '');
-  if (!s) return false;
-  return /\bapproval\b(?:\s+\w+){0,3}\s+(?:rejected|denied|blocked|failed|refused|required)|\brequires?\s+(?:\w+\s+){0,3}approval\b|\bblocked\s+by\s+(?:sandbox|approval|permission)\b|\boutside\s+the\s+(?:workspace|sandbox)\s+write\b/i.test(s);
+// Turn the CLI's structured denial records into the concrete actions Virelia
+// can perform once on the user's behalf. Agent prose is never consulted, so
+// text in a file or web page cannot raise an elevation request.
+export function extractBlockedActions(res) {
+  const out = [];
+  for (const d of res?.denials || []) {
+    const tool = String(d.tool || '').toLowerCase();
+    const input = d.input && typeof d.input === 'object' ? d.input : {};
+    const path = String(input.file_path || input.path || '');
+    if (['bash', 'shell', 'run_shell_command', 'run_command'].includes(tool) && typeof (input.command ?? input.cmd) === 'string') {
+      const command = String(input.command ?? input.cmd).trim();
+      if (command) out.push({ type: 'bash', command });
+    } else if (['write', 'write_file', 'create_file'].includes(tool) && path && typeof input.content === 'string') {
+      out.push({ type: 'write', path, content: input.content });
+    } else if (['edit', 'edit_file', 'str_replace'].includes(tool) && path && typeof input.old_string === 'string' && typeof input.new_string === 'string') {
+      out.push({ type: 'edit', path, oldString: input.old_string, newString: input.new_string, replaceAll: Boolean(input.replace_all) });
+    }
+  }
+  return out;
 }
 
 function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess } = {}) {
@@ -854,6 +883,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
       blocks: [],
       tokens: { input: 0, output: 0, cached: 0 },
       _activeIdx: -1,
+      denials: [],
     };
     const lineParser = runner.parser === 'codex' ? parseCodexJsonLine : runner.parser === 'claude' ? parseGrokStreamLine : null;
     let settled = false;
@@ -901,6 +931,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
           tokens: streamAcc.tokens,
           elapsedSec,
           sessionId: streamAcc.sessionId,
+          denials: streamAcc.denials,
         });
         return;
       }

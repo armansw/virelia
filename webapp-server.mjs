@@ -27,10 +27,10 @@ import {
   checkStatus,
   classifyTaskComplexity,
   DEFAULT_CWD,
-  detectApprovalBlocked,
   disconnectCliAuth,
   discoverModels,
   execOnServer,
+  extractBlockedActions,
   getCliDeviceLoginState,
   MODEL_TIERS,
   orchestrateDynamic,
@@ -702,12 +702,12 @@ export function startWebAppServer(deps) {
       }
       if (!item.uid) continue; // Telegram /sh confirmations are handled in the bot
       if (user.role !== 'admin' && String(item.uid) !== String(user.id)) continue;
-      out.push({ id, cmd: item.cmd, cwd: item.cwd, sessionId: item.sessionId || null, createdAt: ts });
+      out.push({ id, cmd: item.cmd, cwd: item.cwd, sessionId: item.sessionId || null, createdAt: ts, elevated: item.kind === 'elevated_action' });
     }
     return out;
   }
 
-  async function resolveApprovalForUser(user, id, approved) {
+  async function resolveApprovalForUser(user, id, approved, body = {}, ip = '') {
     const item = pendingApprovals.get(id);
     if (!item || !item.uid) return { ok: false, error: 'Approval expired or not found' };
     if (user.role !== 'admin' && String(item.uid) !== String(user.id)) {
@@ -723,6 +723,10 @@ export function startWebAppServer(deps) {
     if (approved && item.sessionId && activeRuns.has(`${owner.id}:${item.sessionId}`)) {
       return { ok: false, status: 409, error: 'This session is running another turn. Stop it first, then approve.' };
     }
+    if (approved && item.kind === 'elevated_action') {
+      const denied = checkElevation(user, owner, item, body, ip);
+      if (denied) return denied;
+    }
     pendingApprovals.delete(id);
 
     if (item.kind === 'local_tool') return resumeLocalTool(owner, id, item, approved);
@@ -730,94 +734,7 @@ export function startWebAppServer(deps) {
     const ownerUid = owner.id;
     const session = item.sessionId ? getSessionForUser(ownerUid, item.sessionId) : null;
 
-    if (item.kind === 'agent_retry') {
-      const targetMsg = session?.messages?.find((m) => (m.blocks || []).some((b) => b.type === 'approval' && b.approvalId === id));
-      if (!approved) {
-        if (targetMsg) {
-          for (const b of targetMsg.blocks || []) {
-            if (b.type === 'approval' && b.approvalId === id) {
-              b.status = 'rejected';
-              b.output = 'User declined elevated access.';
-            }
-          }
-          targetMsg.status = 'cancelled';
-          broadcast(ownerUid, 'message_delta', { sessionId: session.id, message: targetMsg });
-          persistUserStore(ownerUid);
-        }
-        broadcast(ownerUid, 'approvals_updated', listApprovalsForUser(owner));
-        return { ok: true, approved: false, cmdOk: true, output: 'Declined.' };
-      }
-
-      const prof = vault.getUserProfile(ownerUid);
-      const conn = prof.connections.find((c) => c.id === item.connId);
-      const targetSrv = serverForUser(owner, item.serverId);
-      if (!conn || !session || !targetMsg || !targetSrv) {
-        return { ok: false, error: 'Connection or session no longer available.' };
-      }
-      for (const b of targetMsg.blocks || []) {
-        if (b.type === 'approval' && b.approvalId === id) {
-          b.status = 'approved';
-          b.output = 'Approved — retrying with full access…';
-        }
-      }
-      targetMsg.status = 'running';
-      broadcast(ownerUid, 'message_delta', { sessionId: session.id, message: targetMsg });
-      persistUserStore(ownerUid);
-      broadcast(ownerUid, 'approvals_updated', listApprovalsForUser(owner));
-
-      const retryCtrl = new AbortController();
-      const runKey = `${ownerUid}:${session.id}`;
-      activeRuns.set(runKey, { abort: retryCtrl, jobId: `ap-${id}`, messageId: targetMsg.id });
-      const startedAt = Date.now();
-      (async () => {
-        try {
-          const res = await runConnection(conn, item.prompt, item.cwd, {
-            signal: retryCtrl.signal,
-            readOnly: false,
-            dangerFullAccess: true,
-            cliHome: owner.cliHome,
-            server: targetSrv,
-            sessionId: item.agentSessionId || null,
-            model: item.model || undefined,
-            thinking: item.thinking || 'auto',
-            onProgress: (_trace, snap) => {
-              if (snap) {
-                targetMsg.model = snap.model || targetMsg.model;
-                targetMsg.blocks = [
-                  ...(snap.blocks || []),
-                  { type: 'approval', approvalId: id, command: item.cmd, cwd: item.cwd, status: 'approved', output: 'Retrying with full access' },
-                ];
-                targetMsg.text = snap.text || targetMsg.text;
-                if (snap.tokens) targetMsg.tokens = snap.tokens;
-                if (snap.sessionId) targetMsg.sessionId = snap.sessionId;
-              }
-              targetMsg.elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-              broadcast(ownerUid, 'message_delta', { sessionId: session.id, message: targetMsg });
-            },
-          });
-          if (res.sessionId && conn.cliAgent) {
-            session.agentSessions = { ...(session.agentSessions || {}), [conn.cliAgent]: res.sessionId };
-          }
-          targetMsg.text = res.output;
-          targetMsg.blocks = [
-            ...(res.blocks || []),
-            { type: 'approval', approvalId: id, command: item.cmd, cwd: item.cwd, status: 'approved', output: 'Completed with approved full access' },
-          ];
-          targetMsg.tokens = res.tokens || targetMsg.tokens;
-          targetMsg.status = retryCtrl.signal.aborted ? 'cancelled' : res.ok ? 'done' : 'error';
-        } catch (err) {
-          targetMsg.status = retryCtrl.signal.aborted ? 'cancelled' : 'error';
-          targetMsg.text = `${targetMsg.text || ''}\n\n[Retry error: ${err.message}]`.trim();
-        } finally {
-          targetMsg.elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-          activeRuns.delete(runKey);
-          persistUserStore(ownerUid);
-          broadcast(ownerUid, 'message_delta', { sessionId: session.id, message: targetMsg });
-          broadcast(ownerUid, 'session_updated', summarizeSession(ownerUid, session));
-        }
-      })();
-      return { ok: true, approved: true, cmdOk: true, output: 'Approved — retrying with full access…' };
-    }
+    if (item.kind === 'elevated_action') return runElevatedAction(owner, id, item, approved);
 
     let output = '';
     let cmdOk = true;
@@ -974,7 +891,7 @@ export function startWebAppServer(deps) {
         onProgress: (_trace, snap) => {
           if (snap) {
             assistantMsg.model = snap.model || modeConn.model || modeConn.label;
-            assistantMsg.blocks = snap.blocks || [];
+            assistantMsg.blocks = [...(lc.priorBlocks || []), ...(snap.blocks || [])];
             assistantMsg.text = snap.text || assistantMsg.text;
             if (snap.tokens) assistantMsg.tokens = snap.tokens;
             if (snap.sessionId) assistantMsg.sessionId = snap.sessionId;
@@ -1223,9 +1140,185 @@ export function startWebAppServer(deps) {
     return { ok: true, approved: true, cmdOk: true, output: 'Approved — running…' };
   }
 
+  // ---- Elevated actions (Approve & Retry) ----
+  const elevationLog = new Map(); // uid -> [timestamps]
+  const ELEVATIONS_PER_HOUR = 20;
+
+  function elevationMethod(user) {
+    if (adminPassword && String(user.id) === effectiveAdminId) return 'password';
+    if (botToken && /^\d+$/.test(String(user.id))) return 'telegram';
+    return 'unavailable';
+  }
+
+  function describeElevatedAction(a) {
+    if (a.type === 'bash') return `Run once outside the sandbox:\n${a.command}`;
+    if (a.type === 'write') {
+      const body = a.content.length > 1500 ? `${a.content.slice(0, 1500)}\n… (${a.content.length} characters total)` : a.content;
+      return `Write ${a.path} outside the sandbox:\n\n${body}`;
+    }
+    return `Edit ${a.path} outside the sandbox:\n- ${a.oldString.slice(0, 600)}\n+ ${a.newString.slice(0, 600)}`;
+  }
+
+  // Elevation needs a fresh second factor from the approver: the admin
+  // passphrase, or freshly signed Telegram initData for Telegram accounts.
+  // Failures back off like sign-in attempts; successes are rate-limited.
+  function checkElevation(approver, owner, item, body, ip) {
+    const keys = [`elev:${approver.id}`, ip];
+    const gate = limiter.check(keys, { global: false });
+    if (!gate.ok) return { ok: false, status: 429, error: `Too many failed confirmations. Try again in ${gate.retryAfterSec}s.` };
+    const target = serverForUser(owner, item.serverId);
+    if (!target) return { ok: false, error: 'The server for this action no longer exists.' };
+    if (target.type !== 'ssh' && owner.role !== 'admin' && !owner.allowShell) {
+      return { ok: false, status: 403, error: 'This account may not run actions on the host outside the sandbox.' };
+    }
+    const method = elevationMethod(approver);
+    let ok = false;
+    if (method === 'password') {
+      ok = typeof body.password === 'string' && safeEqual(body.password.trim(), String(adminPassword).trim());
+    } else if (method === 'telegram') {
+      const v = verifyTelegramInitData(String(body.initData || ''), botToken, approver.id, 15 * 60);
+      ok = v.ok;
+    } else {
+      return { ok: false, status: 403, needsReauth: true, method, error: 'Allowing actions outside the sandbox needs an admin passphrase. Set VIRELIA_ADMIN_PASSWORD and restart.' };
+    }
+    if (!ok) {
+      limiter.fail(keys);
+      return {
+        ok: false,
+        status: 403,
+        needsReauth: true,
+        method,
+        error: method === 'password' ? 'Enter your Virelia passphrase to allow this action.' : 'Reopen Virelia from Telegram to confirm this action.',
+      };
+    }
+    limiter.succeed(keys);
+    const now = Date.now();
+    const recent = (elevationLog.get(String(approver.id)) || []).filter((t) => now - t < 3600_000);
+    if (recent.length >= ELEVATIONS_PER_HOUR) return { ok: false, status: 429, error: 'Too many elevated actions this hour.' };
+    elevationLog.set(String(approver.id), [...recent, now]);
+    return null;
+  }
+
+  async function readTextOn(server, path) {
+    if (server?.type === 'ssh') {
+      const { stdout } = await execOnServer(server, `cat -- ${shellQuote(path)}`, server.defaultCwd || '/root', { timeoutMs: 30_000 });
+      return stdout;
+    }
+    return readFileSync(path, 'utf8');
+  }
+
+  async function writeTextOn(server, path, content) {
+    if (server?.type === 'ssh') {
+      const b64 = Buffer.from(String(content), 'utf8').toString('base64');
+      await execOnServer(server, `mkdir -p -- "$(dirname -- ${shellQuote(path)})" && printf %s ${shellQuote(b64)} | base64 -d > ${shellQuote(path)}`, server.defaultCwd || '/root', { timeoutMs: 60_000 });
+      return;
+    }
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, String(content));
+  }
+
+  // Perform exactly the approved action, once, on the requester's target.
+  async function performElevatedAction(server, cwd, a) {
+    if (a.type === 'bash') {
+      try {
+        const { stdout, stderr } = await execOnServer(server, a.command, cwd, { timeoutMs: 600_000 });
+        return { ok: true, output: [stdout, stderr].filter(Boolean).join('\n').trim() || '(no output)' };
+      } catch (err) {
+        return { ok: false, output: [err.stdout, err.stderr, err.message].filter(Boolean).join('\n').trim() };
+      }
+    }
+    const path = server?.type === 'ssh' ? a.path : resolve(cwd, a.path);
+    try {
+      if (a.type === 'write') {
+        await writeTextOn(server, path, a.content);
+        return { ok: true, output: `Wrote ${a.content.length} characters to ${path}` };
+      }
+      const current = await readTextOn(server, path);
+      const count = current.split(a.oldString).length - 1;
+      if (count === 0) return { ok: false, output: `The text to replace was not found in ${path}` };
+      if (count > 1 && !a.replaceAll) return { ok: false, output: `The text to replace occurs ${count} times in ${path}; refusing an ambiguous edit` };
+      const next = a.replaceAll ? current.split(a.oldString).join(a.newString) : current.replace(a.oldString, () => a.newString);
+      await writeTextOn(server, path, next);
+      return { ok: true, output: `Edited ${path}` };
+    } catch (err) {
+      return { ok: false, output: String(err.stderr || err.message || err).trim() };
+    }
+  }
+
+  function runElevatedAction(owner, id, item, approved) {
+    const session = getSessionForUser(owner.id, item.sessionId);
+    const msg = session?.messages?.find((m) => m.id === item.messageId);
+    if (!session || !msg) return { ok: false, error: 'Session or message no longer available.' };
+    const setBlock = (status, output) => {
+      for (const b of msg.blocks || []) {
+        if (b.type === 'approval' && b.approvalId === id) Object.assign(b, { status, output });
+      }
+    };
+    if (!approved) {
+      setBlock('rejected', 'Declined. Nothing ran outside the sandbox.');
+      msg.status = 'cancelled';
+      persistUserStore(owner.id);
+      broadcast(owner.id, 'message_delta', { sessionId: session.id, message: msg });
+      broadcast(owner.id, 'approvals_updated', listApprovalsForUser(owner));
+      return { ok: true, approved: false, cmdOk: true, output: 'Declined.' };
+    }
+    const profile = runtimeProfile(owner);
+    const conn = profile.connections.find((c) => c.id === item.connId);
+    const targetServer = serverForUser(owner, item.serverId);
+    if (!conn || !targetServer) return { ok: false, error: 'The connection or server for this action no longer exists.' };
+    setBlock('approved', 'Allowed once — running…');
+    msg.status = 'running';
+    const abortCtrl = new AbortController();
+    const startedAt = Date.now();
+    const runKey = `${owner.id}:${session.id}`;
+    activeRuns.set(runKey, { abort: abortCtrl, jobId: item.jobId, messageId: msg.id });
+    const progress = makeTurnProgress(owner.id, session, msg, abortCtrl.signal, startedAt);
+    broadcast(owner.id, 'message_delta', { sessionId: session.id, message: msg });
+    broadcast(owner.id, 'session_updated', summarizeSession(owner.id, session));
+    broadcast(owner.id, 'approvals_updated', listApprovalsForUser(owner));
+    (async () => {
+      try {
+        const cwd = item.cwd || session.cwd || DEFAULT_CWD;
+        const result = await performElevatedAction(targetServer, cwd, item.action);
+        setBlock(result.ok ? 'approved' : 'error', result.output.slice(0, 16_000));
+        progress.pushDelta(true);
+        if (abortCtrl.signal.aborted) throw Object.assign(new Error('Stopped'), { aborted: true });
+        // Resume the same agent session, still sandboxed, with the result.
+        if (item.agentSessionId) session.agentSessions = { ...(session.agentSessions || {}), [item.sessKey]: item.agentSessionId };
+        const prompt =
+          `With the user's explicit approval, Virelia performed the action your sandbox blocked, exactly once, outside the sandbox:\n` +
+          `${describeElevatedAction(item.action)}\n\nResult (${result.ok ? 'succeeded' : 'failed'}):\n\`\`\`\n${result.output.slice(0, 8000)}\n\`\`\`\n` +
+          `Do not try to repeat that action yourself. Continue the original task from here.`;
+        const lc = makeConnContext({
+          user: owner, session, assistantMsg: msg, modeConn: conn, targetServer, profile, progress, startedAt,
+          jobId: item.jobId, grokHome: join(owner.cliHome || '/root', '.grok'), signal: abortCtrl.signal,
+          webSearch: 'off', thinking: item.thinking || 'auto', effectiveTier: item.effectiveTier, budgetProfile: profile.orchestrator?.budgetProfile || 'eco',
+          sessKey: item.sessKey, fullPrompt: prompt, priorBlocks: (msg.blocks || []).map((b) => ({ ...b })),
+          state: { history: [], prompt, sys: '', blocks: [], step: 0, sawFileContent: false, res: null },
+        });
+        lc.state.res = await lc.pass();
+        finishConnectionTurn(lc, false);
+      } catch (err) {
+        msg.status = abortCtrl.signal.aborted ? 'cancelled' : 'error';
+        if (!err.aborted) msg.text = `${msg.text || ''}\n\n[Error: ${err.message}]`.trim();
+      } finally {
+        progress.stop();
+        msg.elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+        session.updatedAt = new Date().toISOString();
+        activeRuns.delete(runKey);
+        persistUserStore(owner.id);
+        broadcast(owner.id, 'message_delta', { sessionId: session.id, message: msg });
+        broadcast(owner.id, 'session_updated', summarizeSession(owner.id, session));
+        broadcast(owner.id, 'job_finished', { jobId: item.jobId, sessionId: session.id, status: msg.status });
+      }
+    })();
+    return { ok: true, approved: true, cmdOk: true, output: 'Allowed once — running…' };
+  }
+
   function finishConnectionTurn(lc, waitingApproval) {
     const { user, session, assistantMsg, modeConn, targetServer, profile, signal, thinking, effectiveTier, sessKey, fullPrompt, jobId, startedAt, grokHome } = lc;
     const res = lc.state.res || { ok: false, output: '', blocks: lc.state.blocks, tokens: null };
+    let blockedAction = null;
     if (res.sessionId) {
       session.agentSessions = { ...(session.agentSessions || {}), [sessKey]: res.sessionId };
     }
@@ -1237,40 +1330,48 @@ export function startWebAppServer(deps) {
       // Preserve the approval card / permission prompt cleanly
       assistantMsg.status = 'waiting_approval';
     } else if (
-      ((modeConn.kind === 'cli' && (modeConn.cliAgent === 'codex' || modeConn.cliAgent === 'claude' || modeConn.cliAgent === 'grok')) ||
-        modeConn.provider === 'antigravity') &&
+      modeConn.kind === 'cli' &&
+      ['codex', 'claude', 'grok'].includes(modeConn.cliAgent) &&
       !session.readOnly &&
       !signal.aborted &&
-      detectApprovalBlocked(res.output)
+      (blockedAction = extractBlockedActions(res)[0])
     ) {
-      const approvalId = randomBytes(4).toString('hex');
-      const approvalLabel = `Approve & retry "${modeConn.label}" with full access (outside workspace sandbox)`;
+      // The CLI reported (in its structured events) a specific action its
+      // sandbox refused. Offer to run exactly that action once; never a
+      // blanket full-access re-run, and never because of what the agent wrote.
+      const approvalId = randomBytes(8).toString('hex');
+      const label = describeElevatedAction(blockedAction);
+      const cwd = session.cwd || DEFAULT_CWD;
       pendingApprovals.set(approvalId, {
         id: approvalId,
         uid: user.id,
-        kind: 'agent_retry',
+        kind: 'elevated_action',
+        action: blockedAction,
         connId: modeConn.id,
-        prompt: fullPrompt,
+        sessKey,
         agentSessionId: res.sessionId || session.agentSessions?.[sessKey] || null,
-        model: session.modelOverrides?.[modeConn.id] || undefined,
         thinking,
-        cmd: approvalLabel,
-        cwd: session.cwd || DEFAULT_CWD,
+        effectiveTier,
+        cmd: label,
+        cwd,
         serverId: targetServer?.id || 'local',
         sessionId: session.id,
+        messageId: assistantMsg.id,
+        jobId,
         createdAt: Date.now(),
       });
       assistantMsg.text = res.output;
       assistantMsg.blocks = [
+        ...(lc.priorBlocks || []),
         ...(res.blocks || []),
-        { type: 'approval', approvalId, command: approvalLabel, cwd: session.cwd || DEFAULT_CWD, status: 'pending' },
+        { type: 'approval', approvalId, command: label, cwd, status: 'pending', elevated: true },
       ];
       waitingApproval = true;
       broadcast(user.id, 'approvals_updated', listApprovalsForUser(user));
       if (onNotifyTelegram && profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
         onNotifyTelegram(
           Number(user.id),
-          `⚠️ <b>Approval needed</b> in "${session.title}"\n${modeConn.label} was blocked by automatic approval — approve in Virelia to retry with full access.`,
+          `⚠️ <b>Approval needed</b> in "${session.title}"\n${modeConn.label} was blocked from one action. Open Virelia to review it; allowing it needs your confirmation.`,
         ).catch(() => {});
       }
     } else if (signal.aborted) {
@@ -1278,12 +1379,12 @@ export function startWebAppServer(deps) {
       const preservedBlocks = res.blocks?.length ? res.blocks : assistantMsg.blocks;
       const hasThink = (preservedBlocks || []).some((b) => b.type === 'thinking' && String(b.text || '').trim());
       assistantMsg.text = preservedText || (hasThink ? '' : 'Stopped before output.');
-      assistantMsg.blocks = (preservedBlocks || []).map((b) =>
+      assistantMsg.blocks = [...(res.blocks?.length ? lc.priorBlocks || [] : []), ...(preservedBlocks || [])].map((b) =>
         b.status === 'running' ? { ...b, status: 'done' } : b
       );
     } else {
       assistantMsg.text = res.output;
-      assistantMsg.blocks = res.blocks || [];
+      assistantMsg.blocks = [...(lc.priorBlocks || []), ...(res.blocks || [])];
     }
     assistantMsg.tokens = res.tokens || { input: 0, output: 0, cached: 0 };
     assistantMsg.sessionId = res.sessionId || null;
@@ -1857,6 +1958,7 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, {
           user,
           vaultError: vaultStatus.ok ? null : vaultStatus.error,
+          elevation: elevationMethod(user),
           botUsername,
           presets: PROVIDER_PRESETS,
           localPresets: LOCAL_MODEL_PRESETS,
@@ -2530,7 +2632,8 @@ export function startWebAppServer(deps) {
       }
       const apprMatch = pathname.match(/^\/api\/approvals\/([a-f0-9]+)\/(approve|reject)$/);
       if (req.method === 'POST' && apprMatch) {
-        const result = await resolveApprovalForUser(user, apprMatch[1], apprMatch[2] === 'approve');
+        const body = await readJsonBody(req, 64 * 1024).catch(() => ({}));
+        const result = await resolveApprovalForUser(user, apprMatch[1], apprMatch[2] === 'approve', body, `ip:${clientIp(req)}`);
         return sendJson(res, result.ok ? 200 : result.status || 404, result);
       }
 

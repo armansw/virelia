@@ -495,15 +495,20 @@ function renderBlockHtml(msgId, idx, b) {
   }
   if (b.type === 'approval') {
     const pending = b.status === 'pending';
+    const elevated = Boolean(b.elevated);
     const statusCls = b.status === 'approved' ? ' is-approved' : b.status === 'rejected' ? ' is-rejected' : '';
-    const statusLabel = b.status === 'approved' ? 'Approved' : b.status === 'rejected' ? 'Declined' : pending ? 'Pending' : b.status;
+    const statusLabel = b.status === 'approved' ? (elevated ? 'Allowed once' : 'Approved') : b.status === 'rejected' ? 'Declined' : pending ? 'Pending' : b.status;
     return (
       `<div class="approval-card${statusCls}">` +
-        `<div class="approval-head"><span>Permission requested</span><span class="approval-status">${esc(statusLabel)}</span></div>` +
+        `<div class="approval-head"><span>${elevated ? 'Allow one blocked action' : 'Permission requested'}</span><span class="approval-status">${esc(statusLabel)}</span></div>` +
         `<pre class="approval-cmd"><code>${esc(b.command)}</code></pre>` +
+        (pending && elevated
+          ? `<p class="approval-note">The agent's sandbox blocked this. Allowing it runs only this action, once, then the agent continues inside its sandbox.</p>`
+          : '') +
         (pending
           ? `<div class="approval-actions">` +
-              `<button class="btn btn-primary" type="button" data-approve="${esc(b.approvalId)}">Approve &amp; continue</button>` +
+              (elevated ? elevationFieldHtml(b.approvalId) : '') +
+              `<button class="btn btn-primary" type="button" data-approve="${esc(b.approvalId)}"${elevated && appState.elevation === 'unavailable' ? ' disabled' : ''}>${elevated ? 'Allow once' : 'Approve &amp; continue'}</button>` +
               `<button class="btn btn-secondary" type="button" data-reject="${esc(b.approvalId)}">Decline</button>` +
             `</div>`
           : b.output ? `<pre class="tool-pre">${esc(b.output)}</pre>` : '') +
@@ -1037,7 +1042,14 @@ function renderMessages(forceScroll = false) {
     return;
   }
 
+  const typed = [...container.querySelectorAll('[data-approval-pass]')].filter((el) => el.value);
+  const hadFocus = document.activeElement?.dataset?.approvalPass;
   container.innerHTML = s.messages.map(renderMessageHtml).join('');
+  for (const el of typed) {
+    const fresh = container.querySelector(`[data-approval-pass="${CSS.escape(el.dataset.approvalPass)}"]`);
+    if (fresh) fresh.value = el.value;
+  }
+  if (hadFocus) container.querySelector(`[data-approval-pass="${CSS.escape(hadFocus)}"]`)?.focus();
   hydrateMedia();
   if (typeof refreshArtifactsFromSession === 'function') refreshArtifactsFromSession();
   if (forceScroll || nearBottom) {
@@ -1506,8 +1518,8 @@ function renderSchedulesAndApprovals() {
         .map(
           (a) =>
             `<div class="list-card">` +
-              `<div><div class="mono" style="font-size:0.84rem">${esc(a.cmd)}</div><div class="picker-option-sub">${esc(a.cwd)}</div></div>` +
-              `<div class="approval-actions"><button class="btn btn-danger btn-sm" type="button" data-approve="${esc(a.id)}">Approve</button><button class="btn btn-secondary btn-sm" type="button" data-reject="${esc(a.id)}">Reject</button></div>` +
+              `<div><div class="mono" style="font-size:0.84rem;white-space:pre-wrap">${esc(a.cmd)}</div><div class="picker-option-sub">${esc(a.cwd)}</div></div>` +
+              `<div class="approval-actions">${a.elevated ? elevationFieldHtml(a.id) : ''}<button class="btn btn-danger btn-sm" type="button" data-approve="${esc(a.id)}">${a.elevated ? 'Allow once' : 'Approve'}</button><button class="btn btn-secondary btn-sm" type="button" data-reject="${esc(a.id)}">Reject</button></div>` +
             `</div>`,
         )
         .join('');
@@ -1686,9 +1698,34 @@ async function selectSession(id, { openView = true } = {}) {
   closeDrawer();
 }
 
-async function resolveApproval(id, approve) {
+// Elevated actions (a step the agent's sandbox blocked) need a fresh
+// confirmation: the admin passphrase, or freshly signed Telegram data.
+function elevationFieldHtml(id) {
+  if (appState.elevation === 'password') {
+    return `<input class="approval-pass mono" type="password" data-approval-pass="${esc(id)}" placeholder="Virelia passphrase" autocomplete="current-password" aria-label="Virelia passphrase" />`;
+  }
+  if (appState.elevation === 'unavailable') {
+    return `<span class="approval-note">Set VIRELIA_ADMIN_PASSWORD to allow actions outside the sandbox.</span>`;
+  }
+  return '';
+}
+
+async function resolveApproval(id, approve, scope = document) {
+  const body = {};
+  if (approve) {
+    const pass = scope.querySelector(`[data-approval-pass="${CSS.escape(id)}"]`);
+    if (pass) {
+      if (!pass.value.trim()) {
+        pass.focus();
+        showToast('Enter your Virelia passphrase to allow this action.');
+        return false;
+      }
+      body.password = pass.value;
+    }
+    if (appState.elevation === 'telegram' && tg?.initData) body.initData = tg.initData;
+  }
   try {
-    await api(`/api/approvals/${encodeURIComponent(id)}/${approve ? 'approve' : 'reject'}`, { method: 'POST' });
+    await api(`/api/approvals/${encodeURIComponent(id)}/${approve ? 'approve' : 'reject'}`, { method: 'POST', json: body });
     showToast(approve ? 'Approved' : 'Declined');
     return true;
   } catch (err) {
@@ -2236,6 +2273,7 @@ async function bootAuthorizedSession() {
     return;
   }
   appState.user = me.user;
+  appState.elevation = me.elevation || 'unavailable';
   appState.botUsername = me.botUsername || '';
   appState.presets = me.presets || [];
   appState.localPresets = me.localPresets || [];
@@ -2867,7 +2905,7 @@ function bindEvents() {
     }
     const approveBtn = e.target.closest('[data-approve]');
     if (approveBtn) {
-      await resolveApproval(approveBtn.dataset.approve, true);
+      await resolveApproval(approveBtn.dataset.approve, true, approveBtn.closest('.approval-card') || document);
       return;
     }
     const rejectBtn = e.target.closest('[data-reject]');
@@ -4154,7 +4192,8 @@ function bindEvents() {
     const approveBtn = e.target.closest('[data-approve]');
     const rejectBtn = e.target.closest('[data-reject]');
     if (!approveBtn && !rejectBtn) return;
-    await resolveApproval(approveBtn ? approveBtn.dataset.approve : rejectBtn.dataset.reject, Boolean(approveBtn));
+    const btn = approveBtn || rejectBtn;
+    await resolveApproval(approveBtn ? approveBtn.dataset.approve : rejectBtn.dataset.reject, Boolean(approveBtn), btn.closest('.list-card') || document);
     await refreshSchedulesAndApprovals().catch(() => {});
   });
 }

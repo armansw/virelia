@@ -1288,7 +1288,20 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 }
 .approval-head { display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 0.92rem; }
 .approval-cmd { margin: 0; padding: 12px 14px; border-radius: var(--r-sm); background: var(--code-bg); border: 1px solid var(--border); font-size: 0.86rem; overflow-x: auto; }
-.approval-actions { display: flex; gap: 10px; }
+.approval-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.approval-note { margin: 0; font-size: 0.84rem; color: var(--muted); }
+.approval-pass {
+  flex: 1 1 200px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 0.9rem;
+  min-width: 0;
+}
+.approval-pass:focus { border-color: var(--primary); outline: none; }
 
 /* Rendered Markdown Prose */
 .prose {
