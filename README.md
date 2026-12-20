@@ -65,6 +65,9 @@ Open `http://localhost:8788` and sign in with `VIRELIA_ADMIN_PASSWORD`. Host **O
 
 The port is published on `127.0.0.1` only. To reach it from other machines, put a TLS reverse proxy (Caddy, nginx) in front; set `WEBAPP_BIND=0.0.0.0` only on a trusted private network. Upgrading from an image that ran as root: run the `chown` above once on your existing `data` folder. The agent working folder inside the container is `/data/workspace`.
 
+### Native apps (Android APK, macOS DMG)
+Built by GitHub Actions on version tags. Release builds must be signed with the project's own Android key (and optionally an Apple Developer ID); see [RELEASING.md](RELEASING.md) for the secrets to add and how to create the keystore.
+
 ### Bridging a Home GPU / Laptop to a Remote VPS
 Run Ollama or LM Studio on your laptop/desktop and expose it securely to your VPS over SSH:
 ```bash

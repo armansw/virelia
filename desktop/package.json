@@ -30,7 +30,7 @@
       "category": "public.app-category.developer-tools",
       "icon": "build/icon.icns",
       "darkModeSupport": true,
-      "identity": null,
+      "hardenedRuntime": true,
       "target": [
         {
           "target": "dmg",
