@@ -1251,6 +1251,35 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     saveUserProfile(userId, profile);
   }
 
+  // ---- deep health (/healthz?deep=1): the keys file still matches the key
+  // in use, and data encrypted with it can be read back. A small canary file
+  // is written once and decrypted on every check, plus the owner's profile
+  // (read only; never migrated or rewritten here). Errors carry no secrets.
+  const CANARY_FILE = '.virelia-canary.json';
+  function selfCheck() {
+    const out = { keys: { ok: true }, vault: { ok: true } };
+    try {
+      const k = readHubKeys(hubDir);
+      if (!k) out.keys = vaultKey ? { ok: true, note: 'key supplied by the host' } : { ok: false, error: 'keys file missing' };
+      else if (vaultKeyId(k.vaultKey) !== kid) out.keys = { ok: false, error: 'keys file does not match the key in use' };
+    } catch (err) {
+      out.keys = { ok: false, error: String(err.message).replace(hubDir, '<data>').slice(0, 200) };
+    }
+    try {
+      const file = join(hubDir, CANARY_FILE);
+      if (!existsSync(file)) writeAtomic(file, encryptWithKey({ canary: 'virelia' }, key), { fsync: true });
+      if (decryptWithKey(readFileSync(file, 'utf8'), key)?.canary !== 'virelia') throw new Error('canary mismatch');
+      const pf = adminId ? profileFile(adminId) : '';
+      if (pf && existsSync(pf)) {
+        const parsed = JSON.parse(readFileSync(pf, 'utf8'));
+        if (parsed?.v === 2) decryptWithKey(parsed, key);
+      }
+    } catch (err) {
+      out.vault = { ok: false, error: String(err.message).replace(hubDir, '<data>').slice(0, 200) };
+    }
+    return out;
+  }
+
   // ---- ntfy / webhook notification hooks (notify-hooks.mjs), stored with
   // the encrypted profile. Tokens and secrets never leave the server.
   function getNotifyHooks(userId) {
@@ -1289,6 +1318,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     listPushSubscriptions,
     getNotifyHooks,
     setNotifyHooks,
+    selfCheck,
     addPushSubscription,
     removePushSubscription,
     touchPushSubscription,

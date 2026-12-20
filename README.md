@@ -113,6 +113,7 @@ Versions older than the update checker can't update themselves: update once by h
 ## Health and logs
 
 - `GET /healthz` (no sign-in) answers `{"ok":true,"version":"…"}` for load balancers and the updater; nothing else is exposed there.
+- `GET /healthz?deep=1` is for the owner (signed in) or a monitor that sends `X-Virelia-Health-Token: $VIRELIA_HEALTH_TOKEN` (16+ characters, set in `.env`). It checks that the data directory is writable, the keys file is readable and matches the key in use, the vault can decrypt a canary (`.virelia-canary.json`) and the owner's profile, and that at least `VIRELIA_HEALTH_MIN_FREE_MB` (200) MB of disk are free; it answers 503 when any of those fail. It also lists each of the owner's connections with its last status and breaker state, without calling any provider. `&probe=1` (owner's session only, once a minute) also runs Test on each enabled API connection.
 - **Connections → Provider health** (signed in, your own connections) shows each connection's status, Auto's circuit breaker, the last error kind, median latency and today's calls, errors, tokens and cost (`GET /api/providers/health`).
 - **Logs.** `VIRELIA_LOG_FORMAT=json` writes one JSON object per line (`ts`, `level`, `event`, fields) instead of plain text, e.g. a `provider_call` line per model call with the account, chat and turn ids, connection, model, role, error kind, tokens and milliseconds. Logs never contain prompts, answers, commands or keys: such fields are dropped and key-like strings masked.
 
