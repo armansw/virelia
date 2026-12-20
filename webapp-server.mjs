@@ -374,7 +374,9 @@ export function remoteWriteScript(cwd, p, content) {
 }
 
 export function wrapUntrusted(label, text) {
-  return `<${label}>\n${String(text || '')}\n</${label}>`;
+  // Untrusted text cannot close the wrapper early.
+  const body = String(text || '').split(`</${label}>`).join(`<\\/${label}>`);
+  return `<${label}>\n${body}\n</${label}>`;
 }
 
 const WEB_RESULTS_RULES =
