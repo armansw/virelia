@@ -1241,7 +1241,7 @@ export function startWebAppServer(deps) {
     const abortCtrl = new AbortController();
     const startedAt = Date.now();
     const runKey = `${owner.id}:${session.id}`;
-    activeRuns.set(runKey, { abort: abortCtrl, jobId: item.jobId, messageId: msg.id });
+    claimRun(runKey, { abort: abortCtrl, jobId: item.jobId, messageId: msg.id });
     const progress = makeTurnProgress(owner.id, session, msg, abortCtrl.signal, startedAt);
     const lc = makeConnContext({
       user: owner, session, assistantMsg: msg, modeConn, targetServer, profile, progress, startedAt,
@@ -1408,7 +1408,7 @@ export function startWebAppServer(deps) {
     const abortCtrl = new AbortController();
     const startedAt = Date.now();
     const runKey = `${owner.id}:${session.id}`;
-    activeRuns.set(runKey, { abort: abortCtrl, jobId: item.jobId, messageId: msg.id });
+    claimRun(runKey, { abort: abortCtrl, jobId: item.jobId, messageId: msg.id });
     const progress = makeTurnProgress(owner.id, session, msg, abortCtrl.signal, startedAt);
     broadcast(owner.id, 'message_delta', { sessionId: session.id, message: msg });
     broadcast(owner.id, 'session_updated', summarizeSession(owner.id, session));
@@ -1539,7 +1539,20 @@ export function startWebAppServer(deps) {
     recordJob({ id: jobId, uid: user.id, agent: modeConn.label, ok: res.ok, elapsedSec: res.elapsedSec, cwd: session.cwd, at: new Date().toISOString(), logFile });
   }
 
+  // One run per session. Checked and claimed synchronously (no await between
+  // the check and the set), so two requests can't both start a turn and an
+  // older run's cancel handle is never overwritten.
+  function claimRun(runKey, entry) {
+    if (activeRuns.has(runKey)) {
+      throw Object.assign(new Error('This session is already running a turn. Stop it first.'), { status: 409 });
+    }
+    activeRuns.set(runKey, entry);
+  }
+
   async function runSessionTurn(user, session, promptText, { isShell = false, attachments = [], forceTier = null, thinking = 'auto', webSearch = 'auto' } = {}) {
+    if (activeRuns.has(`${user.id}:${session.id}`)) {
+      throw Object.assign(new Error('Session is already running a turn'), { status: 409 });
+    }
     const profile = runtimeProfile(user);
     const targetServer = resolveServerForUser(user, session.serverId || 'local');
     const isRemoteServer = targetServer && targetServer.type === 'ssh';
@@ -1637,7 +1650,7 @@ export function startWebAppServer(deps) {
 
     const runKey = `${user.id}:${session.id}`;
     const abortCtrl = new AbortController();
-    activeRuns.set(runKey, { abort: abortCtrl, jobId, messageId: assistantMsg.id });
+    claimRun(runKey, { abort: abortCtrl, jobId, messageId: assistantMsg.id });
     broadcast(user.id, 'session_updated', summarizeSession(user.id, session));
     broadcast(user.id, 'message_delta', { sessionId: session.id, message: userMsg });
     broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
