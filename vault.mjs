@@ -3,6 +3,7 @@ import { violetConnections, VIOLET_URL } from './violet.mjs';
 import { urlOrigin } from './netguard.mjs';
 import { parseHostEntry, sanitizeModelMeta } from './local-discovery.mjs';
 import { ensureMemberDirs, isIsolatedHome, memberDirs, memberIsolation } from './isolation.mjs';
+import { generateVapidKeys, isValidVapidKeys, subscriptionError } from './webpush.mjs';
 import { execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
 import {
@@ -242,6 +243,26 @@ export function loadOrCreateHubKeys(hubDir) {
   return { ...readHubKeys(hubDir), created: true };
 }
 
+/**
+ * VAPID keys for Web Push, kept in the same keys file as the vault and
+ * signing keys. Added to an existing file on first use (the previous file is
+ * kept as a backup); the vault and signing keys are never touched.
+ */
+export function loadOrCreateVapidKeys(hubDir) {
+  const base = loadOrCreateHubKeys(hubDir);
+  const file = join(hubDir, HUB_KEYS_FILE);
+  const parsed = JSON.parse(readFileSync(file, 'utf8'));
+  if (isValidVapidKeys(parsed.vapid)) return { publicKey: parsed.vapid.publicKey, privateKey: parsed.vapid.privateKey };
+  const vapid = { ...generateVapidKeys(), createdAt: new Date().toISOString() };
+  // Same vault/signing keys, plus vapid: re-check before writing.
+  if (parsed.vaultKey !== base.vaultKey.toString('hex') || parsed.signingKey !== base.signingKey) throw new Error(`${file} changed while adding push keys`);
+  try {
+    copyFileSync(file, `${file}.bak-vapid-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+  } catch {}
+  writeAtomic(file, JSON.stringify({ ...parsed, vapid }, null, 2), { fsync: true });
+  return { publicKey: vapid.publicKey, privateKey: vapid.privateKey };
+}
+
 export function vaultKeyId(key) {
   return createHash('sha256').update(key).digest('hex').slice(0, 16);
 }
@@ -439,6 +460,16 @@ export function sanitizePrices(input) {
   return out;
 }
 
+export const NOTIFY_DEFAULTS = Object.freeze({ done: true, failed: true, approval: true, minDoneSec: 15 });
+/** Notification settings with defaults filled in. */
+export function notifySettings(orchestrator = {}) {
+  const n = orchestrator?.notify && typeof orchestrator.notify === 'object' ? orchestrator.notify : {};
+  const out = { ...NOTIFY_DEFAULTS };
+  for (const k of ['done', 'failed', 'approval']) if (typeof n[k] === 'boolean') out[k] = n[k];
+  if (Number.isFinite(Number(n.minDoneSec)) && n.minDoneSec !== null && n.minDoneSec !== '') out.minDoneSec = Math.max(0, Math.min(3600, Math.round(Number(n.minDoneSec))));
+  return out;
+}
+
 export function defaultOrchestratorConfig(connections) {
   const enabledIds = connections.filter((c) => c.enabled).map((c) => c.id);
   return {
@@ -462,6 +493,10 @@ export function defaultOrchestratorConfig(connections) {
     // Price overrides, USD per 1M tokens: { "<model id or prefix*>": {in, out, cached?, cacheWrite?} }
     prices: {},
     notifyTelegramLongJobs: true,
+    // Which events notify (browser, Web Push, desktop, Telegram). Finished
+    // and failed replies only when they took at least minDoneSec; approvals
+    // always.
+    notify: { ...NOTIFY_DEFAULTS },
     // Web search: 'off' | 'ask' (offer it when a message looks like it needs
     // current information) | 'auto' (search those automatically). A provider
     // must be set up either way (websearch.mjs).
@@ -801,6 +836,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
           connections: normalizedConns,
           orchestrator: { ...defaultOrchestratorConfig(normalizedConns), ...dec.orchestrator },
           servers,
+          pushSubscriptions: Array.isArray(dec.pushSubscriptions) ? dec.pushSubscriptions : [],
         };
       }
       // Decrypted but structurally unusable: keep a copy before resetting.
@@ -1142,6 +1178,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     }
     if (patch.prices && typeof patch.prices === 'object' && !Array.isArray(patch.prices)) o.prices = sanitizePrices(patch.prices);
     if (typeof patch.notifyTelegramLongJobs === 'boolean') o.notifyTelegramLongJobs = patch.notifyTelegramLongJobs;
+    if (patch.notify && typeof patch.notify === 'object' && !Array.isArray(patch.notify)) o.notify = notifySettings({ notify: { ...notifySettings(o), ...patch.notify } });
     if (['off', 'ask', 'auto'].includes(patch.webSearch)) o.webSearch = patch.webSearch;
     const isOwner = getUser(userId)?.role === 'admin';
     if (isOwner && typeof patch.searxngUrl === 'string') {
@@ -1164,7 +1201,60 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     return join(usersDir, String(userId), 'sessions.json');
   }
 
+  // ---- Web Push subscriptions: one per browser/device, stored encrypted
+  // with the profile. Clients only ever see id, label, service host and dates.
+  const MAX_PUSH_SUBSCRIPTIONS = 10;
+  function pushHost(endpoint) {
+    try {
+      return new URL(endpoint).hostname;
+    } catch {
+      return '';
+    }
+  }
+  function listPushSubscriptions(userId, { withKeys = false } = {}) {
+    const subs = getUserProfile(userId).pushSubscriptions || [];
+    return withKeys ? subs : subs.map((s) => ({ id: s.id, label: s.label || '', service: pushHost(s.endpoint), createdAt: s.createdAt || '', lastOkAt: s.lastOkAt || '' }));
+  }
+  function addPushSubscription(userId, sub, label = '') {
+    const err = subscriptionError(sub);
+    if (err) throw Object.assign(new Error(err), { status: 400 });
+    const profile = getUserProfile(userId);
+    const list = (profile.pushSubscriptions || []).filter((s) => s.endpoint !== sub.endpoint);
+    const entry = {
+      id: randomBytes(6).toString('hex'),
+      endpoint: String(sub.endpoint),
+      keys: { p256dh: String(sub.keys.p256dh), auth: String(sub.keys.auth) },
+      label: String(label || '').replace(/[\u0000-\u001f]/g, ' ').slice(0, 60),
+      createdAt: new Date().toISOString(),
+    };
+    profile.pushSubscriptions = [...list, entry].slice(-MAX_PUSH_SUBSCRIPTIONS);
+    saveUserProfile(userId, profile);
+    return { id: entry.id, label: entry.label, service: pushHost(entry.endpoint), createdAt: entry.createdAt };
+  }
+  /** Remove by id or endpoint. Returns true when something was removed. */
+  function removePushSubscription(userId, { id = '', endpoint = '' } = {}) {
+    const profile = getUserProfile(userId);
+    const before = (profile.pushSubscriptions || []).length;
+    profile.pushSubscriptions = (profile.pushSubscriptions || []).filter((s) => !((id && s.id === id) || (endpoint && s.endpoint === endpoint)));
+    if (profile.pushSubscriptions.length === before) return false;
+    saveUserProfile(userId, profile);
+    return true;
+  }
+  function touchPushSubscription(userId, id) {
+    const profile = getUserProfile(userId);
+    const s = (profile.pushSubscriptions || []).find((x) => x.id === id);
+    if (!s) return;
+    // At most one write per hour per device.
+    if (s.lastOkAt && Date.now() - Date.parse(s.lastOkAt) < 3600_000) return;
+    s.lastOkAt = new Date().toISOString();
+    saveUserProfile(userId, profile);
+  }
+
   return {
+    listPushSubscriptions,
+    addPushSubscription,
+    removePushSubscription,
+    touchPushSubscription,
     getRegistry: () => ({ policy: registry.policy, invites: registry.invites, users: listUsers() }),
     getUser,
     registerOrUpdateUser,

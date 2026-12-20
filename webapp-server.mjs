@@ -53,15 +53,19 @@ import { clientIp, createAuthStore, createRateLimiter, readSignedToken, signToke
 import { connAllowsPrivate, urlOrigin } from './netguard.mjs';
 import { createUpdater } from './updater.mjs';
 import { contextWindowFor, eligibleHistory, foldIntoSummary, historyBudget, historyTokens, planFold } from './context.mjs';
-import { estimateTokens } from './provider-errors.mjs';
+import { estimateTokens, userMessage } from './provider-errors.mjs';
 import { createUsageLog, makeRecord, priceFor, PRICES_AS_OF, summarizeUsage } from './usage.mjs';
 import { connectionHealth } from './health.mjs';
 import { checkLocalRuntime } from './local-discovery.mjs';
 import { resolveSearchProvider, searchDecision, webSearch as runWebSearch } from './websearch.mjs';
 import { ensureMemberDirs, ensureMemberRoot, isIsolatedHome, memberIsolation, privateDirProblems, setMemberIsolation } from './isolation.mjs';
+import { log } from './log.mjs';
+import { createNotifier } from './notify.mjs';
 import {
   createVaultManager,
   loadOrCreateHubKeys,
+  loadOrCreateVapidKeys,
+  notifySettings,
   LOCAL_MODEL_PRESETS,
   LOCAL_PROVIDERS,
   PROVIDER_PRESETS,
@@ -366,14 +370,14 @@ export function clientError(err, fallbackStatus = 500) {
     return { status, body: { error: err.message, ...(err.code ? { code: err.code } : {}) } };
   }
   if (err?.code === 'VAULT_LOCKED') {
-    console.error('Vault locked:', err.message);
+    log.error('vault_locked', 'Vault locked', { error: err.message });
     return {
       status: 503,
       body: { error: 'Encrypted settings for this account could not be opened. Nothing was overwritten; see the server log or Settings for recovery steps.', code: 'VAULT_LOCKED' },
     };
   }
   const ref = randomBytes(4).toString('hex');
-  console.error(`WebApp error [${ref}]:`, err);
+  log.error('request_error', `WebApp error [${ref}]`, { ref, err, stack: String(err?.stack || '').split('\n').slice(0, 4).join(' | ') });
   return { status: status >= 500 ? status : 500, body: { error: `Internal error (ref ${ref})` } };
 }
 
@@ -686,7 +690,7 @@ export function startWebAppServer(deps) {
     });
   let lastManualCheck = 0;
   if (auth.syncPasswordFingerprint(adminPassword, effectiveAdminId)) {
-    console.log('Admin passphrase changed: signed out all owner sessions.');
+    log.info('auth_reset', 'Admin passphrase changed: signed out all owner sessions.');
   }
 
   let standaloneLegacySecret = '';
@@ -701,12 +705,12 @@ export function startWebAppServer(deps) {
     legacySecrets: [process.env.HUB_VAULT_SECRET, authSecret, botToken, standaloneLegacySecret],
   });
   const vaultSummary = vault.migrateAllProfiles();
-  if (vaultSummary.migrated) console.log(`Vault: migrated ${vaultSummary.migrated} profile(s) to the dedicated vault key (backups kept as *.bak-v1-*).`);
-  for (const l of vaultSummary.locked) console.error(`Vault: profile for user ${l.uid} is locked: ${l.error}`);
+  if (vaultSummary.migrated) log.info('vault_migrated', `Vault: migrated ${vaultSummary.migrated} profile(s) to the dedicated vault key (backups kept as *.bak-v1-*).`, { count: vaultSummary.migrated });
+  for (const l of vaultSummary.locked) log.error('vault_profile_locked', `Vault: profile for user ${l.uid} is locked: ${l.error}`, { uid: l.uid });
   {
     const hasMembers = vault.getRegistry().users.some((u) => u.role !== 'admin');
     const warning = memberIsolationWarning({ multiUser: Boolean(botToken) || hasMembers });
-    if (warning) console.warn(warning);
+    if (warning) log.warn('member_isolation', warning);
   }
 
   const personal = user => process.env.VIRELIA_VIOLET === '1' && user?.id === 'local-admin' && user.role === 'admin';
@@ -746,7 +750,7 @@ export function startWebAppServer(deps) {
         vault.saveUserProfile(owner.id,p);
       }
     } catch (err) {
-      console.error(`Vault: ${err.message}`);
+      log.error('vault_error', `Vault: ${err.message}`);
     }
   }
 
@@ -787,13 +791,15 @@ export function startWebAppServer(deps) {
               ? ` (last checkpoint #${msg.checkpoint.count} at ${msg.checkpoint.at}, ${msg.checkpoint.elapsedSec || msg.elapsedSec || '?'}s)`
               : '';
             const hasPartial = Boolean(String(msg.text || '').trim()) || (msg.blocks || []).some((b) => b.type === 'thinking' && String(b.text || '').trim());
-            msg.text = hasPartial
-              ? `${msg.text || ''}\n\nThe service restarted before the reply finished. Partial progress was preserved${cpNote}.`.trimStart()
-              : `The service restarted before the reply finished${cpNote}.`;
+            // A typed error, so the chat shows the interrupted-turn card with Retry.
+            msg.errorKind = 'interrupted';
+            msg.error = `The service restarted before the reply finished${hasPartial ? '; the partial reply above was saved' : ''}${cpNote}.`;
+            msg.text = hasPartial ? String(msg.text || '').trimEnd() : msg.error;
           }
         }
       }
       userStores.set(key,store);
+      restoreApprovals(key, store);
     }
     return userStores.get(key);
   }
@@ -811,7 +817,7 @@ export function startWebAppServer(deps) {
     try {
       saveSessionsStore(store, file);
     } catch (err) {
-      console.error(`History: could not save sessions for ${key}: ${err.message}`);
+      log.error('history_save_failed', `History: could not save sessions for ${key}: ${err.message}`, { uid: key });
     }
   }
   function flushStores() {
@@ -952,6 +958,90 @@ export function startWebAppServer(deps) {
     }
   }
 
+  // ---- notifications (notify.mjs): in-app, Web Push and Telegram
+  let vapidKeys = deps.vapidKeys || null;
+  const getVapid = () => (vapidKeys ||= loadOrCreateVapidKeys(hubDir));
+  const notifier = createNotifier({
+    vault,
+    getVapid,
+    broadcast,
+    telegram: onNotifyTelegram,
+    ...(deps.pushFetch ? { fetchImpl: deps.pushFetch } : {}),
+    ...(deps.pushExtraHosts ? { pushExtraHosts: deps.pushExtraHosts } : {}),
+  });
+  function notifyUser(user, ev) {
+    let profile = null;
+    try {
+      profile = vault.getUserProfile(user.id);
+    } catch {
+      return;
+    }
+    notifier.notify(user, profile, ev).catch((err) => log.warn('notify_failed', { uid: user.id, error: err.message }));
+  }
+  function notifyApproval(user, session, telegramText) {
+    notifyUser(user, { type: 'approval', sessionId: session?.id, sessionTitle: session?.title, telegramText });
+  }
+
+  // ---- pending approvals survive restarts: each user's web approvals are
+  // saved in their sessions store (same private file as the chats they
+  // belong to) and loaded back with it. They expire after
+  // VIRELIA_APPROVAL_TTL_MIN (default 24 h); the user is told when one does.
+  const APPROVAL_TTL_MS = Math.max(1, Number(deps.approvalTtlMin ?? process.env.VIRELIA_APPROVAL_TTL_MIN ?? 24 * 60) || 24 * 60) * 60_000;
+  function persistApprovals(uid) {
+    const key = String(uid);
+    const store = getUserStore(key);
+    const saved = {};
+    for (const [id, item] of pendingApprovals.entries()) {
+      if (item.uid !== undefined && String(item.uid) === key) saved[id] = item;
+    }
+    store.approvals = saved;
+    persistUserStore(key);
+  }
+  function restoreApprovals(key, store) {
+    const saved = store.approvals && typeof store.approvals === 'object' ? store.approvals : {};
+    for (const [id, item] of Object.entries(saved)) {
+      if (!item || String(item.uid) !== key || pendingApprovals.has(id)) continue;
+      pendingApprovals.set(id, { ...item, restored: true });
+    }
+  }
+  function markApprovalExpired(item) {
+    const store = getUserStore(String(item.uid));
+    const session = (store.sessions || []).find((x) => x.id === item.sessionId);
+    if (!session) return null;
+    for (const m of session.messages || []) {
+      for (const b of m.blocks || []) {
+        if (b.type === 'approval' && b.approvalId === item.id && b.status === 'pending') {
+          b.status = 'expired';
+          if (m.status === 'waiting_approval') {
+            m.status = 'cancelled';
+            m.text = `${m.text ? `${m.text}\n\n` : ''}This approval expired without an answer, so nothing was run.`;
+          }
+          broadcast(item.uid, 'message_delta', { sessionId: session.id, message: m });
+        }
+      }
+    }
+    return session;
+  }
+  function sweepApprovals(now = Date.now()) {
+    const touched = new Set();
+    for (const [id, item] of pendingApprovals.entries()) {
+      if (item.uid === undefined || item.source === 'telegram') continue;
+      if (now - (item.createdAt || item.at || 0) <= APPROVAL_TTL_MS) continue;
+      pendingApprovals.delete(id);
+      touched.add(String(item.uid));
+      const session = markApprovalExpired({ ...item, id });
+      const user = vault.getUser(item.uid);
+      if (user) notifyUser(user, { type: 'approval_expired', sessionId: session?.id, sessionTitle: session?.title });
+    }
+    for (const uid of touched) {
+      persistApprovals(uid);
+      const user = vault.getUser(uid);
+      if (user) broadcast(uid, 'approvals_updated', listApprovalsForUser(user));
+    }
+  }
+  const approvalSweepTimer = setInterval(() => sweepApprovals(), Math.min(60_000, APPROVAL_TTL_MS));
+  approvalSweepTimer.unref?.();
+
   function closeStreams(match) {
     for (const [res, meta] of sseClients.entries()) {
       if (!match(meta)) continue;
@@ -1063,6 +1153,23 @@ export function startWebAppServer(deps) {
     const rec = makeRecord({ conn, res, role, sessionId: session?.id || '', ms });
     if (!rec.i && !rec.o && rec.ek === 'budget') return; // refused before the call
     usageLog.record(user.id, rec);
+    // One structured line per provider call: ids, kinds, counts and timing
+    // only (log.mjs drops anything that looks like content or a secret).
+    const turn = session ? activeRuns.get(`${user.id}:${session.id}`)?.jobId || '' : '';
+    (rec.ok ? log.info : log.warn)('provider_call', {
+      uid: user.id,
+      session: rec.s,
+      turn,
+      conn: rec.c,
+      provider: rec.p,
+      model: rec.m,
+      role: rec.r,
+      ok: Boolean(rec.ok),
+      ...(rec.ek ? { errorKind: rec.ek } : {}),
+      ms: rec.ms,
+      tokensIn: rec.i,
+      tokensOut: rec.o,
+    });
     if (session) {
       const used = sessionTokensUsed(session);
       session.usage = {
@@ -1429,6 +1536,56 @@ export function startWebAppServer(deps) {
     await Promise.race([Promise.all(jobs), new Promise((r) => setTimeout(r, 2500).unref?.())]);
   }
 
+  function providerHealth(user) {
+    const today = new Date().toISOString().slice(0, 10);
+    const records = usageLog.readRecords(user.id).filter((r) => new Date(r.t).toISOString().slice(0, 10) === today);
+    const o = vault.getUserProfile(user.id).orchestrator || {};
+    const per = {};
+    for (const r of records) {
+      const e = (per[r.c || 'unknown'] ||= { calls: 0, errors: 0, tokensIn: 0, tokensOut: 0, ms: [], kinds: {} });
+      e.calls++;
+      if (!r.ok) {
+        e.errors++;
+        if (r.ek) e.kinds[r.ek] = (e.kinds[r.ek] || 0) + 1;
+      } else if (r.ms) e.ms.push(r.ms);
+      e.tokensIn += r.i || 0;
+      e.tokensOut += r.o || 0;
+    }
+    const todayUsage = summarizeUsage(records, { days: 1, overrides: o.prices || {} }).byConnection;
+    const p50 = (arr) => {
+      if (!arr.length) return 0;
+      const a = [...arr].sort((x, y) => x - y);
+      return a[Math.floor((a.length - 1) / 2)];
+    };
+    const connections = enrichedConnections(user).map((c) => {
+      const u = per[c.id] || { calls: 0, errors: 0, tokensIn: 0, tokensOut: 0, ms: [], kinds: {} };
+      const last = c.lastResult || null;
+      return {
+        id: c.id,
+        label: c.label,
+        provider: c.provider,
+        kind: c.kind,
+        model: c.model || '',
+        enabled: Boolean(c.enabled),
+        status: c.status || (c.connected ? 'ok' : 'not_configured'),
+        statusDetail: c.statusDetail || '',
+        breaker: c.health || { state: 'closed' },
+        lastErrorKind: last && !last.ok ? last.errorKind || 'unknown' : c.health?.kind || '',
+        lastAt: last?.at || '',
+        latencyMs: { p50: p50(u.ms), lastTest: Number(c.lastResult?.latencyMs || 0) },
+        today: {
+          calls: u.calls,
+          errors: u.errors,
+          tokensIn: u.tokensIn,
+          tokensOut: u.tokensOut,
+          usd: todayUsage[c.id]?.usd ?? 0,
+          errorKinds: u.kinds,
+        },
+      };
+    });
+    return { day: today, version: updater.version || '', connections };
+  }
+
   function enrichedConnections(user) {
     const profile = runtimeProfile(user);
     return profile.connections.map((c) => {
@@ -1486,21 +1643,28 @@ export function startWebAppServer(deps) {
 
   function listApprovalsForUser(user) {
     const out = [];
-    const now = Date.now();
+    getUserStore(user.id); // loads (and so restores) this user's saved approvals
     for (const [id, item] of pendingApprovals.entries()) {
       const ts = item.createdAt || item.at || 0;
-      if (now - ts > 10 * 60_000) {
-        pendingApprovals.delete(id);
-        continue;
-      }
       if (!item.uid) continue; // Telegram /sh confirmations are handled in the bot
       if (user.role !== 'admin' && String(item.uid) !== String(user.id)) continue;
-      out.push({ id, cmd: item.cmd, cwd: item.cwd, sessionId: item.sessionId || null, createdAt: ts, elevated: item.kind === 'elevated_action' });
+      out.push({
+        id,
+        cmd: item.cmd,
+        cwd: item.cwd,
+        sessionId: item.sessionId || null,
+        sessionTitle: item.sessionId ? getSessionForUser(item.uid, item.sessionId)?.title || '' : '',
+        createdAt: ts,
+        expiresAt: ts + APPROVAL_TTL_MS,
+        elevated: item.kind === 'elevated_action',
+        restored: Boolean(item.restored),
+      });
     }
     return out;
   }
 
   async function resolveApprovalForUser(user, id, approved, body = {}, ip = '') {
+    getUserStore(user.id);
     const item = pendingApprovals.get(id);
     if (!item || !item.uid) return { ok: false, error: 'Approval expired or not found' };
     if (user.role !== 'admin' && String(item.uid) !== String(user.id)) {
@@ -1511,6 +1675,7 @@ export function startWebAppServer(deps) {
     const owner = vault.getUser(item.uid);
     if (!owner || owner.status !== 'active') {
       pendingApprovals.delete(id);
+      persistApprovals(item.uid);
       return { ok: false, error: 'The account that requested this action is no longer active.' };
     }
     if (approved && item.sessionId && activeRuns.has(`${owner.id}:${item.sessionId}`)) {
@@ -1521,6 +1686,7 @@ export function startWebAppServer(deps) {
       if (denied) return denied;
     }
     pendingApprovals.delete(id);
+    persistApprovals(owner.id);
 
     if (item.kind === 'local_tool') return resumeLocalTool(owner, id, item, approved);
 
@@ -1626,6 +1792,9 @@ export function startWebAppServer(deps) {
     return withSshPolicy(user, vault.getUserProfile(user.id).servers.find((s) => s.id === (serverId || 'local')) || null);
   }
 
+  // Partial replies are saved this often while streaming (the writes are
+  // coalesced), so a crash or restart loses at most a few seconds of text.
+  const STREAM_CHECKPOINT_MS = Math.max(500, Number(deps.checkpointMs ?? process.env.VIRELIA_CHECKPOINT_MS ?? 2500) || 2500);
   function makeTurnProgress(uid, session, msg, signal, startedAt) {
     let lastPush = 0;
     let lastSave = startedAt;
@@ -1641,13 +1810,13 @@ export function startWebAppServer(deps) {
       broadcast(uid, 'message_delta', { sessionId: session.id, message: msg });
     };
     const timer = setInterval(() => {
-      if (!signal.aborted) saveCheckpoint('auto');
-    }, 30_000);
+      if (!signal.aborted && Date.now() - lastSave >= STREAM_CHECKPOINT_MS) saveCheckpoint('auto');
+    }, STREAM_CHECKPOINT_MS);
     const pushDelta = (force = false) => {
       const now = Date.now();
       if (!force && now - lastPush < 140) return;
       lastPush = now;
-      if (now - lastSave > 15000) {
+      if (now - lastSave > STREAM_CHECKPOINT_MS) {
         saveCheckpoint('stream');
         return;
       }
@@ -1892,10 +2061,9 @@ export function startWebAppServer(deps) {
       : `${lc.modeConn.label} wants to ${what}. Review it and approve to continue.`;
     assistantMsg.status = 'waiting_approval';
     lc.progress.saveCheckpoint(`approval-${st.step + 1}`);
+    persistApprovals(user.id);
     broadcast(user.id, 'approvals_updated', listApprovalsForUser(user));
-    if (onNotifyTelegram && lc.profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
-      onNotifyTelegram(Number(user.id), `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n<code>${tgEsc(summary.slice(0, 140))}</code>`).catch(() => {});
-    }
+    notifyApproval(user, session, `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n<code>${tgEsc(summary.slice(0, 140))}</code>`);
   }
 
   async function runVioletLoop(lc) {
@@ -2224,13 +2392,13 @@ export function startWebAppServer(deps) {
         { type: 'approval', approvalId, command: label, cwd, status: 'pending', elevated: true },
       ];
       waitingApproval = true;
+      persistApprovals(user.id);
       broadcast(user.id, 'approvals_updated', listApprovalsForUser(user));
-      if (onNotifyTelegram && profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
-        onNotifyTelegram(
-          Number(user.id),
-          `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n${tgEsc(modeConn.label)} was blocked from one action. Open Virelia to review it; allowing it needs your confirmation.`,
-        ).catch(() => {});
-      }
+      notifyApproval(
+        user,
+        session,
+        `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n${tgEsc(modeConn.label)} was blocked from one action. Open Virelia to review it; allowing it needs your confirmation.`,
+      );
     } else if (signal.aborted) {
       const preservedText = (res.output && res.output !== 'Stopped before output.' ? res.output : '') || assistantMsg.text || '';
       const preservedBlocks = res.blocks?.length ? res.blocks : assistantMsg.blocks;
@@ -2275,8 +2443,15 @@ export function startWebAppServer(deps) {
       return;
     }
     msg.errorKind = res.errorKind;
-    msg.error = res.error || '';
+    // CLI runs report a kind but no sentence: write one, and keep the CLI's
+    // own output as the details.
+    const raw = `${res.output || ''}\n${res.trace || ''}`;
+    const label = res.label || msg.agent || 'The provider';
+    msg.error =
+      res.error ||
+      (/\bENOENT\b|command not found|not installed/i.test(raw) ? `${label} isn't installed on this server.` : userMessage(res.errorKind, label, res.model || ''));
     if (res.providerMessage) msg.providerMessage = String(res.providerMessage).slice(0, 2000);
+    else if (!res.error && raw.trim()) msg.providerMessage = raw.trim().slice(-2000);
     if (res.incomplete) msg.incomplete = true;
   }
 
@@ -2360,10 +2535,9 @@ export function startWebAppServer(deps) {
       broadcast(user.id, 'session_updated', summarizeSession(user.id, session));
       broadcast(user.id, 'message_delta', { sessionId: session.id, message: userMsg });
       broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
+      persistApprovals(user.id);
       broadcast(user.id, 'approvals_updated', listApprovalsForUser(user));
-      if (onNotifyTelegram && profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
-        onNotifyTelegram(Number(user.id), `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n<code>${tgEsc(promptText.slice(0, 140))}</code>`).catch(() => {});
-      }
+      notifyApproval(user, session, `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n<code>${tgEsc(promptText.slice(0, 140))}</code>`);
       return { userMsg, assistantMsg };
     }
 
@@ -2664,7 +2838,11 @@ export function startWebAppServer(deps) {
           }
         } else {
           assistantMsg.status = 'error';
-          assistantMsg.text = assistantMsg.text ? `${assistantMsg.text}\n\n[Error: ${err.message}]` : `Execution error: ${err.message}`;
+          assistantMsg.errorKind = assistantMsg.errorKind || 'unknown';
+          assistantMsg.error = assistantMsg.error || 'The turn failed inside Virelia before the model could answer.';
+          assistantMsg.providerMessage = String(err.message || '').slice(0, 2000);
+          log.error('turn_failed', { uid: user.id, session: session.id, turn: jobId, error: err.message });
+          if (!assistantMsg.text) assistantMsg.text = `Execution error: ${err.message}`;
         }
       } finally {
         progress.stop();
@@ -2677,19 +2855,19 @@ export function startWebAppServer(deps) {
         broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
         broadcast(user.id, 'session_updated', summarizeSession(user.id, session));
         broadcast(user.id, 'job_finished', { jobId, sessionId: session.id, status: assistantMsg.status });
-        if (
-          onNotifyTelegram &&
-          origin !== 'telegram' &&
-          elapsedMs >= 15_000 &&
-          profile.orchestrator?.notifyTelegramLongJobs !== false &&
-          /^\d+$/.test(String(user.id))
-        ) {
-          const icon = assistantMsg.status === 'done' ? '✅' : assistantMsg.status === 'cancelled' ? '🛑' : '❌';
-          const snippet = String(assistantMsg.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-          onNotifyTelegram(
-            Number(user.id),
-            `${icon} <b>${tgEsc(assistantMsg.agent || 'Orchestrator')}</b> finished in "${tgEsc(session.title)}" (${tgEsc(assistantMsg.elapsedSec)}s)\n${tgEsc(snippet)}`,
-          ).catch(() => {});
+        // Finished or failed (a stop by the user, or a wait for approval,
+        // which notifies on its own, are not news).
+        if (origin !== 'telegram' && ['done', 'error'].includes(assistantMsg.status)) {
+          const failed = assistantMsg.status === 'error';
+          const snippet = String(failed ? assistantMsg.error || assistantMsg.text || '' : assistantMsg.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+          notifyUser(user, {
+            type: failed ? 'failed' : 'done',
+            sessionId: session.id,
+            sessionTitle: session.title,
+            elapsedSec: elapsedMs / 1000,
+            origin,
+            telegramText: `${failed ? '❌' : '✅'} <b>${tgEsc(assistantMsg.agent || 'Orchestrator')}</b> finished in "${tgEsc(session.title)}" (${tgEsc(assistantMsg.elapsedSec)}s)\n${tgEsc(snippet)}`,
+          });
         }
       }
     })();
@@ -2740,7 +2918,8 @@ export function startWebAppServer(deps) {
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end();
         }
-        return sendJson(res, 200, { ok: true });
+        // Unauthenticated and minimal on purpose: liveness and version only.
+        return sendJson(res, 200, { ok: true, version: updater.version || '' });
       }
 
       if ((req.method === 'GET' || req.method === 'HEAD') && !pathname.startsWith('/api/')) {
@@ -2750,7 +2929,9 @@ export function startWebAppServer(deps) {
         if (existsSync(full) && statSync(full).isFile()) {
           res.writeHead(200, {
             'Content-Type': mimeForFile(full),
-            'Cache-Control': rel === 'index.html' ? 'no-cache' : 'public, max-age=300',
+            // The service worker must never be served stale (it controls push).
+            'Cache-Control': rel === 'index.html' || rel === 'sw.js' ? 'no-cache' : 'public, max-age=300',
+            ...(rel === 'sw.js' ? { 'Service-Worker-Allowed': '/' } : {}),
             ...(rel.endsWith('.html') ? htmlSecurityHeaders(rel) : {}),
           });
           if (req.method === 'HEAD') return res.end();
@@ -3771,6 +3952,46 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, { ok: true });
       }
 
+      // ---- provider health panel: per connection status, breaker state,
+      // last error kind, latency and today's usage (signed-in users, own
+      // connections only; no keys or URLs with credentials).
+      if (req.method === 'GET' && pathname === '/api/providers/health') {
+        return sendJson(res, 200, providerHealth(user));
+      }
+
+      // ---- notifications: settings, this user's push devices, test
+      if (req.method === 'GET' && pathname === '/api/notifications') {
+        const o = vault.getUserProfile(user.id).orchestrator || {};
+        let vapidPublicKey = '';
+        try {
+          vapidPublicKey = getVapid().publicKey;
+        } catch (err) {
+          log.warn('push_keys_unavailable', { error: err.message });
+        }
+        return sendJson(res, 200, {
+          settings: notifySettings(o),
+          telegram: Boolean(onNotifyTelegram) && /^\d+$/.test(String(user.id)) && o.notifyTelegramLongJobs !== false,
+          vapidPublicKey,
+          devices: vault.listPushSubscriptions(user.id),
+        });
+      }
+      if (req.method === 'POST' && pathname === '/api/notifications/subscribe') {
+        const body = await readJsonBody(req, 16 * 1024);
+        const device = vault.addPushSubscription(user.id, body.subscription, body.label);
+        log.info('push_subscribed', { uid: user.id, device: device.id, service: device.service });
+        return sendJson(res, 201, { ok: true, device, devices: vault.listPushSubscriptions(user.id) });
+      }
+      if (req.method === 'POST' && pathname === '/api/notifications/unsubscribe') {
+        const body = await readJsonBody(req, 16 * 1024);
+        const removed = vault.removePushSubscription(user.id, { id: String(body.id || ''), endpoint: String(body.endpoint || '') });
+        return sendJson(res, 200, { ok: true, removed, devices: vault.listPushSubscriptions(user.id) });
+      }
+      if (req.method === 'POST' && pathname === '/api/notifications/test') {
+        const r = await notifier.pushToDevices(user, { type: 'test', sessionTitle: 'Test notification' });
+        broadcast(user.id, 'notify', { type: 'test', title: 'Notifications are on', body: 'Test notification', sessionId: '', tag: 'virelia-test' });
+        return sendJson(res, 200, { ok: true, ...r });
+      }
+
       if (req.method === 'GET' && pathname === '/api/approvals') {
         return sendJson(res, 200, { approvals: listApprovalsForUser(user) });
       }
@@ -3791,7 +4012,7 @@ export function startWebAppServer(deps) {
   });
 
   server.listen(port, host, () => {
-    console.log(`Telegram Mini App server listening on http://${host}:${port}`);
+    log.info('listening', `Telegram Mini App server listening on http://${host}:${port}`, { host, port, version: updater.version });
     updater.markBooted().catch(() => {});
     if (deps.updateAutoStart !== false) updater.start();
   });
@@ -3806,9 +4027,11 @@ export function startWebAppServer(deps) {
       `${baseUrl.replace(/\/+$/, '')}/#login=${encodeURIComponent(auth.issueLoginTicket(uid, ttlSec))}`,
     flushHistory: flushStores,
     runTelegramAuto,
+    sweepApprovals,
     close: () => {
       for (const run of activeRuns.values()) run.abort.abort();
       clearInterval(evictTimer);
+      clearInterval(approvalSweepTimer);
       if (localHealthTimer) clearInterval(localHealthTimer);
       updater.stop();
       closed = true;
