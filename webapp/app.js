@@ -424,6 +424,13 @@ function renderBlockHtml(msgId, idx, b) {
   const detailKey = `${msgId}:${idx}`;
   const isOpen = appState.openDetails.has(detailKey) ? ' open' : '';
 
+  if (b.type === 'context') {
+    // Earlier turns were summarised for the models (see context.mjs).
+    if (!b.summarisedTurns && !b.toTurn) return '';
+    const how = b.method === 'model' ? `by ${esc(b.model || 'a model')}` : b.method === 'legacy' ? 'by an earlier compaction' : 'by extraction';
+    const range = b.fromTurn && b.toTurn ? `Turns ${b.fromTurn}–${b.toTurn}` : 'Earlier turns';
+    return `<div class="step-divider" title="Models get a summary of these turns instead of the full messages."><span>${range} summarised ${how} · ${b.verbatimTurns || 0} recent turn${b.verbatimTurns === 1 ? '' : 's'} sent in full</span></div>`;
+  }
   if (b.type === 'step') {
     return `<div class="step-divider"><span>${b.ok ? '✓' : '!'} ${esc(b.agent)}${b.model && b.model !== b.agent ? ` (${esc(b.model)})` : ''} · ${esc(b.elapsedSec)}s</span></div>`;
   }
@@ -1340,26 +1347,62 @@ function renderOrchestratorView() {
   });
 
   if ($('orch-budget')) $('orch-budget').value = orch.budgetProfile || 'eco';
-  if ($('orch-token-cap')) $('orch-token-cap').value = String(orch.maxSessionTokens || 0);
+  // Selects with preset values: keep a value set elsewhere (API, older UI).
+  const setSelect = (id, value, label) => {
+    const el = $(id);
+    if (!el) return;
+    const v = String(value);
+    if (![...el.options].some((o) => o.value === v)) el.add(new Option(label(v), v));
+    el.value = v;
+  };
+  setSelect('orch-token-cap', orch.maxSessionTokens || 0, (v) => `${Number(v).toLocaleString()} tokens`);
+  setSelect('orch-daily-cap', orch.maxDailyTokens || 0, (v) => `${Number(v).toLocaleString()} tokens`);
+  setSelect('orch-history-budget', orch.historyTokenBudget || 0, (v) => `${Number(v).toLocaleString()} tokens`);
+  if ($('orch-summary-conn')) {
+    const apiConns = (appState.connections || []).filter((c) => c.kind !== 'cli');
+    $('orch-summary-conn').innerHTML =
+      `<option value="">Automatic (the chat's own API model)</option><option value="off">No model: extract key lines</option>` +
+      apiConns.map((c) => `<option value="${esc(c.id)}">${esc(c.label)}${c.fastModel ? ` (${esc(c.fastModel)})` : ''}</option>`).join('');
+    $('orch-summary-conn').value = orch.summaryConnId || '';
+  }
+  if ($('orch-prices') && document.activeElement !== $('orch-prices')) {
+    $('orch-prices').value = orch.prices && Object.keys(orch.prices).length ? JSON.stringify(orch.prices, null, 2) : '';
+  }
   if ($('orch-skip-planner')) $('orch-skip-planner').checked = orch.skipPlannerOnSimple !== false;
   if ($('orch-notify-tg')) $('orch-notify-tg').checked = orch.notifyTelegramLongJobs !== false;
 
   const usageEl = $('orch-usage-stats');
   if (usageEl) {
     const u = appState.usageStats;
-    if (!u || !u.turns) {
+    if (!u || (!u.turns && !u.calls)) {
       usageEl.innerHTML = `<div class="empty-inline">Usage metrics appear here after your first turn.</div>`;
     } else {
-      const fmt = (n) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+      const fmt = (n) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n || 0));
+      const usd = (b) => (b.calls && b.priceUnknownCalls === b.calls ? 'price unknown' : `$${Number(b.usd ?? b.costUsd ?? 0).toFixed(Number(b.usd ?? b.costUsd ?? 0) < 1 ? 4 : 2)}${b.priceUnknownCalls ? ' + unknown' : ''}`);
       const fpPct = u.turns ? Math.round((u.fastPathTurns / u.turns) * 100) : 0;
+      const t = u.today || { calls: 0, input: 0, output: 0, usd: 0, priceUnknownCalls: 0 };
+      const rows = (obj, limit = 8) =>
+        Object.entries(obj || {})
+          .slice(0, limit)
+          .map(([k, b]) => `<div class="conn-card-meta"><span><code class="mono">${esc(k)}</code></span><span>·</span><span>${b.calls} call${b.calls === 1 ? '' : 's'}${b.errors ? ` (${b.errors} failed)` : ''}</span><span>·</span><span>${fmt(b.input)} in / ${fmt(b.output)} out${b.cached ? ` / ${fmt(b.cached)} cached` : ''}</span><span>·</span><span>${esc(usd(b))}</span></div>`)
+          .join('');
+      const days = Object.entries(u.byDay || {}).slice(-7).reverse();
       usageEl.innerHTML =
         `<div class="list-card">` +
-          `<div><div style="font-weight:600">${u.turns} turns across ${u.sessionsCount} session${u.sessionsCount === 1 ? '' : 's'}</div>` +
+          `<div><div style="font-weight:600">${u.calls || 0} model calls · ${u.turns} turns across ${u.sessionsCount} chat${u.sessionsCount === 1 ? '' : 's'} (last ${u.days || 'all'} days)</div>` +
           `<div class="conn-card-meta"><span>Input: <code class="mono">${fmt(u.inputTokens)}</code></span><span>·</span>` +
           `<span>Output: <code class="mono">${fmt(u.outputTokens)}</code></span><span>·</span>` +
           `<span>Cache hit: <code class="mono">${u.cacheHitPct}%</code></span><span>·</span>` +
-          `<span>Fast-path skips: <code class="mono">${fpPct}%</code></span></div></div>` +
-          `<div class="conn-card-meta"><span class="step-chip">fast ${u.byTier?.fast || 0}</span><span class="step-chip">bal ${u.byTier?.balanced || 0}</span><span class="step-chip">deep ${u.byTier?.deep || 0}</span></div>` +
+          `<span>Spend: <code class="mono">${esc(usd({ calls: u.calls, usd: u.costUsd, priceUnknownCalls: u.priceUnknownCalls }))}</code></span><span>·</span>` +
+          `<span>Fast-path skips: <code class="mono">${fpPct}%</code></span></div>` +
+          `<div class="conn-card-meta"><span>Today: <code class="mono">${fmt((t.input || 0) + (t.output || 0))}</code> tokens${u.caps?.maxDailyTokens ? ` of ${fmt(u.caps.maxDailyTokens)} cap` : ''}, <code class="mono">${esc(usd(t))}</code></span>` +
+          `${u.estimatedCalls ? `<span>·</span><span>${u.estimatedCalls} call${u.estimatedCalls === 1 ? '' : 's'} with estimated tokens</span>` : ''}</div></div>` +
+          `<div class="conn-card-meta"><span class="step-chip">fast ${u.byTier?.fast || 0}</span><span class="step-chip">bal ${u.byTier?.balanced || 0}</span><span class="step-chip">deep ${u.byTier?.deep || 0}</span>` +
+          Object.entries(u.byRole || {}).map(([r, b]) => `<span class="step-chip">${esc(r)} ${b.calls}</span>`).join('') + `</div>` +
+          (days.length ? `<div style="font-weight:600;margin-top:8px">By day</div>${rows(Object.fromEntries(days), 7)}` : '') +
+          (Object.keys(u.byProvider || {}).length ? `<div style="font-weight:600;margin-top:8px">By provider</div>${rows(u.byProvider)}` : '') +
+          (Object.keys(u.byModel || {}).length ? `<div style="font-weight:600;margin-top:8px">By model</div>${rows(u.byModel)}` : '') +
+          `<div class="picker-option-sub">Prices: built-in list prices (${esc(u.pricesAsOf || '')}) or your overrides; local runtimes are free, subscriptions are not priced per token.</div>` +
         `</div>`;
     }
   }
@@ -3970,6 +4013,18 @@ function bindEvents() {
     const skipPlannerOnSimple = Boolean($('orch-skip-planner')?.checked);
     const notifyTelegramLongJobs = Boolean($('orch-notify-tg')?.checked);
     const maxSessionTokens = Number($('orch-token-cap')?.value || 0);
+    const maxDailyTokens = Number($('orch-daily-cap')?.value || 0);
+    const historyTokenBudget = Number($('orch-history-budget')?.value || 0);
+    const summaryConnId = $('orch-summary-conn')?.value || '';
+    let prices;
+    const pricesText = ($('orch-prices')?.value || '').trim();
+    try {
+      prices = pricesText ? JSON.parse(pricesText) : {};
+      if (!prices || typeof prices !== 'object' || Array.isArray(prices)) throw new Error();
+    } catch {
+      showToast('Model prices must be a JSON object like {"model": {"in": 1, "out": 2}}');
+      return;
+    }
     const plannerId = $('orch-planner').value;
     const fb = $('orch-fallback').value;
     const workerIds = [...document.querySelectorAll('input[name="orch-worker"]:checked')].map((el) => el.value);
@@ -3983,6 +4038,10 @@ function bindEvents() {
           skipPlannerOnSimple,
           notifyTelegramLongJobs,
           maxSessionTokens,
+          maxDailyTokens,
+          historyTokenBudget,
+          summaryConnId,
+          prices,
           plannerId,
           workerIds,
           pipelineIds: workerIds,

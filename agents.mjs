@@ -14,6 +14,7 @@ import {
   userMessage,
 } from './provider-errors.mjs';
 import { ensureMemberHome, isIsolatedHome, memberIsolation } from './isolation.mjs';
+import { contextWindowFor, fitHistory, historyBudget } from './context.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
@@ -462,23 +463,14 @@ export function classifyTaskComplexity(goal, { budgetProfile = 'eco', skipPlanne
   return { tier, domain, skipPlanner, reason };
 }
 
-export function compactApiHistory(history = [], { keepRecent = 4, maxSummaryChars = 1600 } = {}) {
-  const valid = (history || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text);
-  if (valid.length <= keepRecent) {
-    return valid.map((m) => ({ role: m.role, content: String(m.text).slice(0, 6000) }));
-  }
-  const older = valid.slice(0, -keepRecent);
-  const recent = valid.slice(-keepRecent);
-  const summaryLines = older.map((m) => {
-    const clean = String(m.text).replace(/\s+/g, ' ').trim().slice(0, 220);
-    return `- ${m.role === 'user' ? 'User' : 'Assistant'}: ${clean}`;
-  });
-  const summary = `Earlier conversation summary (compacted to save tokens):\n${summaryLines.join('\n').slice(0, maxSummaryChars)}`;
-  return [
-    { role: 'user', content: summary },
-    { role: 'assistant', content: 'Understood, continuing with that context.' },
-    ...recent.map((m) => ({ role: m.role, content: String(m.text).slice(0, 6000) })),
-  ];
+/**
+ * Provider messages for stored history, fitted to `budgetTokens` (see
+ * context.mjs: a session summary first when there is one, recent turns
+ * verbatim, older turns folded into a digest that names them, nothing
+ * dropped silently). Kept under this name for older callers.
+ */
+export function compactApiHistory(history = [], { budgetTokens = Infinity } = {}) {
+  return fitHistory(history, budgetTokens).messages.map(({ role, content }) => ({ role, content }));
 }
 
 export function compressHandoff(text, maxChars = 4200) {
@@ -1861,7 +1853,7 @@ function failedResult(conn, model, kind, providerMessage, { startedAt, status = 
   };
 }
 
-async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [], probe = false, maxRetries } = {}) {
+async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [], probe = false, maxRetries, historyTokenBudget = 0, historyShare = 1, cacheKey = '' } = {}) {
   const startedAt = Date.now();
   const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
   const model = conn.model || 'gpt-4.1';
@@ -1873,24 +1865,53 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
   const retryLimit = probe ? 0 : maxRetries ?? envMs('VIRELIA_API_MAX_RETRIES', RETRY_DEFAULTS.maxRetries);
 
   // ---- request
+  // History is budgeted against this model's context window (context.mjs).
+  // The order is fixed and append-only between summary folds: system prompt,
+  // session summary, older turns, newest turns, then the new message, so
+  // provider prefix caches (OpenAI, DeepSeek, Gemini automatic; Anthropic via
+  // cache_control below) match on everything but the tail.
+  const budget = Math.floor(
+    historyBudget(contextWindowFor(conn, model), {
+      systemTokens: estimateTokens(systemPrompt),
+      promptTokens: estimateTokens(prompt),
+      cap: historyTokenBudget,
+    }) * Math.min(1, Math.max(0.1, Number(historyShare) || 1)),
+  );
+  const fitted = probe ? { messages: [] } : fitHistory(history, violet ? Infinity : budget);
+  const historyMessages = fitted.messages.map(({ role, content }) => ({ role, content }));
   let url;
   let messages;
   const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
   let makeBody;
   if (anthropic) {
     url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
-    messages = probe ? [{ role: 'user', content: 'Reply OK' }] : [...compactApiHistory(history), { role: 'user', content: prompt }];
+    messages = probe ? [{ role: 'user', content: 'Reply OK' }] : [...historyMessages, { role: 'user', content: prompt }];
     headers['anthropic-version'] = '2023-06-01';
     if (conn.apiKey) headers['x-api-key'] = conn.apiKey;
     const think = probe ? {} : thinkingParams(conn, model, thinking);
+    // Prompt caching: breakpoints on the system prompt, the session summary
+    // and the new message. The next turn re-sends this request's messages
+    // unchanged as its prefix, so it reads them from the cache (0.1x input
+    // or less) instead of paying full price. Too-short prefixes are simply
+    // not cached by the API. VIRELIA_ANTHROPIC_CACHE=0 turns it off.
+    const cache = !probe && process.env.VIRELIA_ANTHROPIC_CACHE !== '0';
+    const mark = (text) => [{ type: 'text', text, cache_control: { type: 'ephemeral' } }];
+    const sendMessages = cache
+      ? messages.map((m, i) =>
+          (i === messages.length - 1 || fitted.messages[i]?.summary) && typeof m.content === 'string' && m.content
+            ? { role: m.role, content: mark(m.content) }
+            : m,
+        )
+      : messages;
+    const system = systemPrompt && !probe ? (cache ? mark(systemPrompt) : systemPrompt) : null;
     makeBody = () =>
       JSON.stringify({
         model,
         max_tokens: probe ? 1 : 16384,
         stream: true,
-        ...(systemPrompt && !probe ? { system: systemPrompt } : {}),
+        ...(system ? { system } : {}),
         ...think,
-        messages,
+        messages: sendMessages,
       });
   } else {
     // OpenAI-compatible streaming (OpenAI, xAI, Gemini OpenAI endpoint, OpenRouter, DeepSeek, Ollama, Custom)
@@ -1900,8 +1921,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       messages.push({ role: 'user', content: 'Reply OK' });
     } else {
       if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      messages.push(...(violet ? history.filter(m => ['user','assistant'].includes(m.role) && m.text)
-        .map(m => ({role:m.role, content:String(m.text)})) : compactApiHistory(history)));
+      messages.push(...historyMessages);
       messages.push({ role: 'user', content: prompt });
     }
     if (conn.apiKey) headers.Authorization = `Bearer ${conn.apiKey}`;
@@ -1946,6 +1966,8 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
             : {}),
         ...think,
         ...probeLimit,
+        // OpenAI routes requests with the same key to the same cache.
+        ...(cacheKey && conn.provider === 'openai' && !probe ? { prompt_cache_key: cacheKey } : {}),
         messages,
       });
   }
@@ -2060,6 +2082,8 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       tokens.output = Number(usage.completion_tokens || tokens.output);
       const reasoningTok = Number(usage.completion_tokens_details?.reasoning_tokens || 0);
       if (reasoningTok) tokens.reasoning = reasoningTok;
+      // OpenRouter reports the exact charge in credits (USD).
+      if (usage.cost !== undefined && Number.isFinite(Number(usage.cost))) tokens.cost = Number(usage.cost);
     }
     const choice = ev.choices?.[0];
     if (choice?.finish_reason) {
@@ -2311,8 +2335,45 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
   };
 }
 
+/**
+ * Run one call on a connection. Besides the provider options:
+ *   beforeCall(conn)  return a message to refuse the call (token caps); the
+ *                     result is then a failure with errorKind "budget"
+ *   onUsage(conn, res, {role, ms})  called after every call, for usage records
+ *   usageRole         single | worker | planner | synthesis | summary
+ */
 export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) {
   if (!conn) throw new Error('Connection not found');
+  const refused = opts.beforeCall ? opts.beforeCall(conn) : '';
+  if (refused) {
+    return {
+      ok: false,
+      agent: conn.id,
+      connId: conn.id,
+      label: conn.label,
+      model: conn.model || '',
+      cwd: '',
+      output: refused,
+      trace: `[budget] ${refused}`,
+      blocks: Array.isArray(opts.initialBlocks) ? opts.initialBlocks : [],
+      tokens: { input: 0, output: 0, cached: 0 },
+      elapsedSec: '0.0',
+      sessionId: null,
+      errorKind: 'budget',
+      error: refused,
+    };
+  }
+  const t0 = Date.now();
+  const res = await runConnectionOnce(conn, prompt, cwd, opts);
+  if (opts.onUsage) {
+    try {
+      opts.onUsage(conn, res, { role: opts.usageRole || 'single', ms: Date.now() - t0 });
+    } catch {}
+  }
+  return res;
+}
+
+async function runConnectionOnce(conn, prompt, cwd, opts) {
   const tier = opts.tier || 'balanced';
   const budgetProfile = opts.budgetProfile || 'eco';
   if (conn.kind === 'cli') {
@@ -2712,6 +2773,17 @@ function pickBestWorkerForDomain(activeWorkers, domain) {
   return activeWorkers[0];
 }
 
+// The session summary (if any) and the last user/assistant exchange: enough
+// for a reviewer step to resolve "it" / "that" without the whole history.
+export function lastExchange(history = []) {
+  const items = Array.isArray(history) ? history : [];
+  const summary = items.filter((m) => m.role === 'summary');
+  const live = items.filter((m) => m.role === 'user' || m.role === 'assistant');
+  let i = live.length - 1;
+  while (i >= 0 && live[i].role !== 'user') i--;
+  return [...summary, ...(i >= 0 ? live.slice(i) : [])];
+}
+
 export function isStickyFollowUp(goal) {
   const text = String(goal || '').trim();
   if (!text || text.length > 170) return false;
@@ -2738,8 +2810,14 @@ export async function orchestrateDynamic(
     signal,
     onPlan,
     onStep,
+    onUsage,
+    beforeCall,
+    cacheKey = '',
   } = {},
 ) {
+  // Every call below (workers, fallbacks, planner, synthesis) is counted in
+  // usage and checked against the token caps before it is made.
+  const accounting = (role) => ({ onUsage, beforeCall, usageRole: role, historyTokenBudget: orchestrator.historyTokenBudget || 0 });
   const isRemoteServer = server && server.type === 'ssh' && server.host;
   const enabled = connections.filter(
     (c) => c.enabled && (c.kind !== 'cli' || isRemoteServer || checkCliAuthStatus(c.cliAgent, cliHome).connected),
@@ -2777,15 +2855,23 @@ export async function orchestrateDynamic(
     classification.tier = forceTier;
   }
 
-  const runWithFallback = async (conn, taskPrompt, stepTier) => {
+  // `ctx` narrows what a step sees (S13): council members take a share of
+  // the history budget, later pipeline steps only the last exchange (they get
+  // the previous step's output as a handoff).
+  const runWithFallback = async (conn, taskPrompt, stepTier, ctx = {}) => {
     const effectiveTier = forceTier || stepTier || classification.tier;
     const sessKey = conn.kind === 'cli' ? conn.cliAgent : conn.id;
+    const stepHistory = ctx.history || history;
+    const share = ctx.historyShare || 1;
     let res = await runConnection(conn, taskPrompt, cwd, {
+      ...accounting('worker'),
+      historyShare: share,
+      cacheKey,
       signal,
       readOnly,
       cliHome,
       server,
-      history,
+      history: stepHistory,
       systemPrompt,
       tier: effectiveTier,
       budgetProfile,
@@ -2793,17 +2879,20 @@ export async function orchestrateDynamic(
       onProgress: (t, snap) => onStep && onStep(conn.label, t, snap),
     });
     if (res.sessionId) nextSessions[sessKey] = res.sessionId;
-    if (!res.ok && !signal?.aborted) {
+    if (!res.ok && !signal?.aborted && res.errorKind !== 'budget') {
       for (const fb of fallbackPool) {
         if (fb.id === conn.id) continue;
         if (onStep) await onStep(fb.label, `${conn.label} unavailable, failing over to ${fb.label}...`, null);
         const fbKey = fb.kind === 'cli' ? fb.cliAgent : fb.id;
         res = await runConnection(fb, taskPrompt, cwd, {
+          ...accounting('worker'),
+          historyShare: share,
+          cacheKey,
           signal,
           readOnly,
           cliHome,
           server,
-          history,
+          history: stepHistory,
           systemPrompt,
           tier: effectiveTier,
           budgetProfile,
@@ -2881,6 +2970,7 @@ export async function orchestrateDynamic(
       `{"strategy":"single"|"parallel"|"pipeline","reason":"short reason","steps":[{"agent":"<worker_id>","tier":"fast"|"balanced"|"deep","task":"concise sub-prompt"}]}\n\n` +
       `User request:\n${goal}`;
     const planRes = await runConnection(planner, plannerPrompt, cwd, {
+      ...accounting('planner'),
       signal,
       readOnly: true,
       cliHome,
@@ -2918,7 +3008,8 @@ export async function orchestrateDynamic(
     results = await Promise.all(
       plan.steps.map((s) => {
         const conn = byId.get(s.agent) || activeWorkers[0];
-        const run = () => runWithFallback(conn, s.task, s.tier);
+        // Members share one turn's budget: each gets half the history room.
+        const run = () => runWithFallback(conn, s.task, s.tier, { historyShare: 0.5 });
         if (conn.provider !== 'violet') return run();
         gpu = gpu.then(run);
         return gpu;
@@ -2933,7 +3024,7 @@ export async function orchestrateDynamic(
       const stepPrompt = prev
         ? `${step.task}\n\nConcise handoff from previous step:\n${compressHandoff(prev)}`
         : step.task;
-      const r = await runWithFallback(conn, stepPrompt, step.tier);
+      const r = await runWithFallback(conn, stepPrompt, step.tier, i > 0 ? { history: lastExchange(history) } : {});
       results.push(r);
       prev = r.output;
     }
@@ -2945,13 +3036,19 @@ export async function orchestrateDynamic(
     return { plan, results, final: results[0].output, sessions: nextSessions, lastWorkerId: finalWorkerId };
   }
 
-  if (onStep) await onStep(planner.label, `Synthesizing final answer (fast tier)...`, null);
   const combined = results.map((r) => `## ${r.label || r.agent} (${r.ok ? 'ok' : 'err'})\n${compressHandoff(r.output, 3200)}`).join('\n\n');
+  // Nothing to reconcile when at most one step succeeded: use it as is
+  // instead of paying for a synthesis call.
+  const succeeded = results.filter((r) => r.ok);
+  if (plan.strategy === 'parallel' && succeeded.length <= 1) {
+    return { plan, results, final: succeeded[0]?.output || combined, sessions: nextSessions, lastWorkerId: succeeded[0]?.connId || finalWorkerId };
+  }
+  if (onStep) await onStep(planner.label, `Synthesizing final answer (fast tier)...`, null);
   const synth = await runConnection(
     planner,
     `Synthesize these outputs into one clear, accurate final answer.\n\nOriginal request:\n${goal}\n\nOutputs:\n${combined}`,
     cwd,
-    { signal, readOnly: true, cliHome, systemPrompt, tier: 'fast', budgetProfile: 'always_fast' },
+    { ...accounting('synthesis'), signal, readOnly: true, cliHome, systemPrompt, tier: 'fast', budgetProfile: 'always_fast' },
   );
   return { plan, results, final: synth.ok ? synth.output : combined, sessions: nextSessions, lastWorkerId: finalWorkerId };
 }

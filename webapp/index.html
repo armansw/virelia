@@ -675,7 +675,35 @@
                     <option value="1000000">1M tokens</option>
                   </select>
                 </label>
+                <label class="field">
+                  <span>Daily token cap (all chats, UTC day)</span>
+                  <select id="orch-daily-cap">
+                    <option value="0">Unlimited</option>
+                    <option value="1000000">1M tokens</option>
+                    <option value="5000000">5M tokens</option>
+                    <option value="20000000">20M tokens</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>History sent per request</span>
+                  <select id="orch-history-budget">
+                    <option value="0">Automatic (fits each model, up to 24k)</option>
+                    <option value="8000">8k tokens</option>
+                    <option value="16000">16k tokens</option>
+                    <option value="32000">32k tokens</option>
+                    <option value="128000">128k tokens</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Summaries of older turns made by</span>
+                  <select id="orch-summary-conn"></select>
+                </label>
               </div>
+              <details class="field">
+                <summary>Model prices (USD per 1M tokens)</summary>
+                <p class="picker-option-sub">Built-in list prices cover common models; others show tokens with "price unknown". Override or add models as JSON, e.g. <code class="mono">{"gpt-4.1": {"in": 2, "out": 8, "cached": 0.5}, "my-model*": {"in": 1, "out": 2}}</code></p>
+                <textarea id="orch-prices" rows="4" spellcheck="false" class="mono"></textarea>
+              </details>
 
               <label class="worker-check">
                 <div class="worker-check-left">

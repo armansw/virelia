@@ -289,8 +289,9 @@ test('classifyTaskComplexity and resolveTierModel optimize model selection and a
   const compacted = compactApiHistory(
     Array.from({ length: 8 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: `Turn ${i} content` })),
   );
-  assert.equal(compacted.length, 6); // summary pair + 4 recent turns
-  assert.match(compacted[0].content, /Earlier conversation summary/);
+  // History that fits is sent whole (budgeting is covered in context.test.mjs).
+  assert.equal(compacted.length, 8);
+  assert.equal(compacted[7].content, 'Turn 7 content');
   assert.ok(compressHandoff('x'.repeat(8000), 1000).length <= 1020);
   assert.equal(isStickyFollowUp('now add tests for it'), true);
   assert.equal(isStickyFollowUp('make it darker'), true);

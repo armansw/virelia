@@ -46,6 +46,9 @@ import {
 import { clientIp, createAuthStore, createRateLimiter, readSignedToken, signToken } from './auth.mjs';
 import { connAllowsPrivate, urlOrigin } from './netguard.mjs';
 import { createUpdater } from './updater.mjs';
+import { contextWindowFor, eligibleHistory, foldIntoSummary, historyBudget, historyTokens, planFold } from './context.mjs';
+import { estimateTokens } from './provider-errors.mjs';
+import { createUsageLog, makeRecord, priceFor, PRICES_AS_OF, summarizeUsage } from './usage.mjs';
 import { ensureMemberDirs, ensureMemberRoot, isIsolatedHome, memberIsolation, privateDirProblems, setMemberIsolation } from './isolation.mjs';
 import {
   createVaultManager,
@@ -1005,7 +1008,7 @@ export function startWebAppServer(deps) {
     const msgs = s.messages || [];
     const last = msgs[msgs.length - 1];
     const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant');
-    const totalTokens = msgs.reduce((sum, m) => sum + Number(m.tokens?.input || 0) + Number(m.tokens?.output || 0), 0);
+    const totalTokens = sessionTokensUsed(s);
     return {
       id: s.id,
       kind: inferThreadKind(s),
@@ -1023,6 +1026,182 @@ export function startWebAppServer(deps) {
       running: activeRuns.has(`${uid}:${s.id}`),
       preview: last ? String(last.text || '').slice(0, 110) : '',
     };
+  }
+
+
+  // ---------------------------------------------------------------- usage
+  // One record per provider call (usage.mjs), plus running totals on the
+  // session for the per-session token cap.
+  const usageLog = createUsageLog((uid) => join(dirname(vault.userSessionsFile(uid)), 'usage.jsonl'));
+
+  // Messages after the last manual compaction (which resets the counters).
+  function messagesSinceCompaction(session) {
+    const msgs = session.messages || [];
+    let i = msgs.length - 1;
+    while (i >= 0 && !msgs[i].compaction) i--;
+    return msgs.slice(i + 1);
+  }
+  function sessionTokensUsed(session) {
+    if (session.usage && Number.isFinite(session.usage.tokens)) return session.usage.tokens;
+    // Older chats: seed from the stored per-message counts (not the running reply).
+    return messagesSinceCompaction(session)
+      .filter((m) => m.status !== 'running')
+      .reduce((sum, m) => sum + Number(m.tokens?.input || 0) + Number(m.tokens?.output || 0), 0);
+  }
+  function recordUsage(user, session, conn, res, { role = 'single', ms = 0 } = {}) {
+    const rec = makeRecord({ conn, res, role, sessionId: session?.id || '', ms });
+    if (!rec.i && !rec.o && rec.ek === 'budget') return; // refused before the call
+    usageLog.record(user.id, rec);
+    if (session) {
+      const used = sessionTokensUsed(session);
+      session.usage = {
+        tokens: used + rec.i + rec.o,
+        calls: Number(session.usage?.calls || 0) + 1,
+        estimated: Boolean(session.usage?.estimated || rec.e),
+      };
+    }
+  }
+  // Why a model call must not be made now, or '' when it may. Checked before
+  // each turn and again before every call inside it (Auto makes several).
+  function tokenCapProblem(user, session, profile) {
+    const o = profile?.orchestrator || {};
+    const cap = Number(o.maxSessionTokens || 0);
+    if (cap > 0 && session) {
+      const used = sessionTokensUsed(session);
+      if (used >= cap) {
+        return `This chat reached its ${fmtK(cap)} token cap (${fmtK(used)} used). Compact it to reset the counter, start a new chat, or raise the cap in Settings.`;
+      }
+    }
+    const daily = Number(o.maxDailyTokens || 0);
+    if (daily > 0) {
+      const used = usageLog.todayTokens(user.id);
+      if (used >= daily) {
+        return `The daily token cap of ${fmtK(daily)} is used up (${fmtK(used)} today). It resets at 00:00 UTC, or raise it in Settings.`;
+      }
+    }
+    return '';
+  }
+  const fmtK = (n) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+  function usageHooks(user, session, profile) {
+    return {
+      onUsage: (conn, res, meta) => recordUsage(user, session, conn, res, meta),
+      beforeCall: () => tokenCapProblem(user, session, profile),
+    };
+  }
+
+  // ---------------------------------------------------------------- context
+  // History for API models (context.mjs): finished turns only, a running
+  // summary of older turns stored on the session, recent turns verbatim.
+  // CLI subscriptions keep their own sessions and get no history from here.
+
+  // The connection that writes summaries: the one chosen in Settings, else
+  // one of the API connections this chat already uses (its fast model when it
+  // has one), so the conversation is never sent to a provider the chat does
+  // not use. 'off', or no API connection, means extractive summaries only.
+  function summaryConnFor(profile, targets = []) {
+    const o = profile.orchestrator || {};
+    if (o.summaryConnId === 'off') return null;
+    const usable = (c) => c && c.enabled && c.kind !== 'cli' && c.provider !== 'violet';
+    const chosen = profile.connections.find((c) => c.id === o.summaryConnId);
+    if (usable(chosen)) return chosen;
+    const api = targets.filter(usable);
+    return api.find((c) => c.fastModel) || api[0] || null;
+  }
+
+  // API connections a chat sends its history to: its own model, or Auto's workers.
+  function chatTargets(profile, session) {
+    const enabled = profile.connections.filter((c) => c.enabled);
+    if (session.mode !== 'auto') return enabled.filter((c) => c.id === session.mode);
+    const ids = profile.orchestrator?.workerIds;
+    return Array.isArray(ids) && ids.length ? enabled.filter((c) => ids.includes(c.id)) : enabled;
+  }
+
+  function sessionSummary(session) {
+    if (session.contextSummary?.text) return session.contextSummary;
+    // Chats compacted by older versions start with a "compactor" message.
+    const first = (session.messages || [])[0];
+    if (first?.model === 'compactor' && first.text) {
+      return { text: String(first.text).slice(0, 16_000), fromTurn: 0, toTurn: 0, coveredTurns: 0, upTo: first.id, method: 'legacy' };
+    }
+    return null;
+  }
+
+  // Items not yet covered by the summary.
+  function liveItems(items, summary) {
+    if (!summary?.upTo) return items;
+    const idx = items.findIndex((m) => m.id === summary.upTo);
+    if (idx >= 0) return items.slice(idx + 1);
+    // The summarised messages are no longer stored (trimmed): rely on turns.
+    return summary.toTurn ? items.filter((m) => m.turn > summary.toTurn) : items;
+  }
+
+  async function summariseWith(user, session, profile, prompt, signal, targets) {
+    const conn = summaryConnFor(profile, targets);
+    if (!conn) return null;
+    const ctl = AbortSignal.any([signal, AbortSignal.timeout(Number(process.env.VIRELIA_SUMMARY_TIMEOUT_MS) || 45_000)].filter(Boolean));
+    const res = await runConnection(conn, prompt, session.cwd, {
+      signal: ctl,
+      readOnly: true,
+      cliHome: user.cliHome,
+      tier: 'fast',
+      budgetProfile: 'always_fast',
+      model: conn.fastModel || undefined,
+      history: [],
+      usageRole: 'summary',
+      ...usageHooks(user, session, profile),
+    });
+    return { ok: res.ok, text: res.ok ? res.output : '', model: res.model };
+  }
+
+  /**
+   * History for this turn plus a "context" block for the UI. `targets` are
+   * the API connections that may run it; the budget is the smallest of
+   * theirs, so one summary serves every model in the chat.
+   */
+  async function prepareHistory(user, session, profile, targets, promptText, signal) {
+    const items = eligibleHistory(session.messages.slice(0, -2));
+    let summary = sessionSummary(session);
+    let live = liveItems(items, summary);
+    const apiTargets = targets.filter((c) => c && c.kind !== 'cli' && c.provider !== 'violet');
+    const o = profile.orchestrator || {};
+    const sys = estimateTokens(o.systemPrompt || '');
+    const prompt = estimateTokens(promptText);
+    const budget = apiTargets.length
+      ? Math.min(...apiTargets.map((c) => historyBudget(contextWindowFor(c, session.modelOverrides?.[c.id] || c.model), { systemTokens: sys, promptTokens: prompt, cap: o.historyTokenBudget || 0 })))
+      : Infinity;
+    let folded = 0;
+    let method = summary?.method || '';
+    if (Number.isFinite(budget)) {
+      const plan = planFold(summary?.text || '', live, budget);
+      if (plan) {
+        const fromModel = (p) => summariseWith(user, session, profile, p, signal, apiTargets);
+        const next = await foldIntoSummary(summary?.method === 'legacy' ? { ...summary, fromTurn: plan.fold[0].turn } : summary, plan.fold, { budget, summarise: fromModel });
+        session.contextSummary = next;
+        summary = next;
+        live = plan.keep;
+        folded = new Set(plan.fold.map((m) => m.turn)).size;
+        method = next.method;
+      }
+    }
+    const history = [
+      ...(summary ? [{ role: 'summary', text: summary.text, fromTurn: summary.fromTurn, toTurn: summary.toTurn }] : []),
+      ...live.map(({ role, text, turn }) => ({ role, text, turn })),
+    ];
+    const block = summary
+      ? {
+          type: 'context',
+          summarisedTurns: summary.coveredTurns || 0,
+          fromTurn: summary.fromTurn || 0,
+          toTurn: summary.toTurn || 0,
+          verbatimTurns: new Set(live.map((m) => m.turn)).size,
+          method: method || summary.method,
+          ...(summary.model ? { model: summary.model } : {}),
+          ...(folded ? { foldedNow: folded } : {}),
+          historyTokens: historyTokens(live) + estimateTokens(summary.text),
+          ...(Number.isFinite(budget) ? { budgetTokens: budget } : {}),
+        }
+      : null;
+    return { history, block };
   }
 
   // Members' SSH servers must authenticate with their own key, never with the
@@ -1314,6 +1493,11 @@ export function startWebAppServer(deps) {
     const { modeConn, session, assistantMsg, user, targetServer, signal, thinking, effectiveTier, budgetProfile, sessKey } = lc;
     lc.pass = () =>
       runConnection(modeConn, lc.state.prompt, session.cwd, {
+        // Usage records and token caps; rebuilt for turns resumed after an
+        // approval (the stored context has no functions).
+        ...(lc.hooks || usageHooks(user, session, lc.profile || runtimeProfile(user))),
+        cacheKey: lc.cacheKey || '',
+        historyTokenBudget: lc.historyTokenBudget || 0,
         signal,
         readOnly: session.readOnly,
         cliHome: user.cliHome,
@@ -1904,17 +2088,12 @@ export function startWebAppServer(deps) {
     if (!isRemoteServer && isIsolatedHome(user.cliHome) && !isPathAllowedForUser(user, session.cwd)) {
       session.cwd = user.workspaceDir;
     }
-    const maxCap = Number(profile.orchestrator?.maxSessionTokens || 0);
-    if (!isShell && maxCap > 0) {
-      const used = (session.messages || []).reduce(
-        (sum, m) => sum + Number(m.tokens?.input || 0) + Number(m.tokens?.output || 0),
-        0,
-      );
-      if (used >= maxCap) {
-        const err = new Error(`Session reached its ${Math.round(maxCap / 1000)}k token cap (${Math.round(used / 1000)}k used). Compact this session or start a new one.`);
-        err.status = 409;
-        throw err;
-      }
+    // Session and daily token caps, counted from real or estimated usage of
+    // every call (planner, synthesis and summaries included). Checked here
+    // and again before each model call of the turn.
+    if (!isShell) {
+      const capProblem = tokenCapProblem(user, session, profile);
+      if (capProblem) throw Object.assign(new Error(capProblem), { status: 409, code: 'TOKEN_CAP' });
     }
 
     const nowIso = new Date().toISOString();
@@ -2001,11 +2180,6 @@ export function startWebAppServer(deps) {
     broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
     broadcast(user.id, 'job_started', { jobId, sessionId: session.id, agent: assistantMsg.agent, cwd: session.cwd });
 
-    const historyForApi = session.messages.slice(0, -2)
-      .filter((m,i,all) => (modeConn?.provider !== 'violet' && session.mode !== 'auto') ||
-        (m.role === 'assistant' ? m.status === 'done' : all[i+1]?.status === 'done'))
-      .map((m) => ({ role: m.role, text: m.text }));
-
     (async () => {
       const startedAt = Date.now();
       const progress = makeTurnProgress(user.id, session, assistantMsg, abortCtrl.signal, startedAt);
@@ -2050,13 +2224,22 @@ export function startWebAppServer(deps) {
           ? `\n\nAttached files saved on the host:\n${shared.map((a) => `- ${a.path} (${a.name})`).join('\n')}`
           : '';
         const fullPrompt = `${promptText}${attachNote}`;
+        const hooks = usageHooks(user, session, profile);
+        // Provider prompt caches (OpenAI) are keyed per chat.
+        const cacheKey = `virelia-${createHmac('sha256', 'virelia-cache').update(`${user.id}:${session.id}`).digest('hex').slice(0, 24)}`;
 
         if (session.mode === 'auto' || (personal(user) && session.mode === 'team')) {
           const orchCfg = { ...(profile.orchestrator || {}) };
-          const orchBlocks = [];
+          const ctx = await prepareHistory(user, session, profile, chatTargets(profile, { mode: 'auto' }), fullPrompt, abortCtrl.signal);
+          const historyForApi = ctx.history;
+          const orchBlocks = ctx.block ? [ctx.block] : [];
+          if (ctx.block) {
+            assistantMsg.blocks = orchBlocks.map((b) => ({ ...b }));
+            pushDelta(true);
+          }
           let orchPrompt = fullPrompt;
           if (shouldSearchLocalWeb(promptText, webSearch)) {
-            assistantMsg.blocks = [{ type: 'sources', status: 'running', items: [] }];
+            assistantMsg.blocks = [...orchBlocks, { type: 'sources', status: 'running', items: [] }];
             pushDelta(true);
             try {
               const found = await runLocalWebSearch(promptText, abortCtrl.signal);
@@ -2087,6 +2270,8 @@ export function startWebAppServer(deps) {
             readOnly: session.readOnly,
             cliHome: user.cliHome,
             signal: abortCtrl.signal,
+            ...hooks,
+            cacheKey,
             onPlan: (p) => {
               assistantMsg.plan = p;
               pushDelta(true);
@@ -2198,15 +2383,25 @@ export function startWebAppServer(deps) {
           if (profile.orchestrator?.systemPrompt) sysParts.push(profile.orchestrator.systemPrompt);
           let initialBlocks = [];
           let firstPrompt = fullPrompt;
+          let historyForApi = [];
+          if (modeConn.kind !== 'cli') {
+            const ctx = await prepareHistory(user, session, profile, [modeConn], fullPrompt, abortCtrl.signal);
+            historyForApi = ctx.history;
+            if (ctx.block) {
+              initialBlocks = [ctx.block];
+              assistantMsg.blocks = [ctx.block];
+              pushDelta(true);
+            }
+          }
           if (modeConn.provider === 'violet') {
             sysParts.push(violetSystemPrompt(user, session, modeConn, targetServer, webSearch));
             if (shouldSearchLocalWeb(promptText, webSearch)) {
-              assistantMsg.blocks = [{ type: 'sources', status: 'running', items: [] }];
+              assistantMsg.blocks = [...initialBlocks, { type: 'sources', status: 'running', items: [] }];
               pushDelta(true);
               try {
                 const found = await runLocalWebSearch(promptText, abortCtrl.signal);
                 if (found) {
-                  initialBlocks = [{ type: 'sources', status: 'done', items: found.items }];
+                  initialBlocks = [...initialBlocks, { type: 'sources', status: 'done', items: found.items }];
                   assistantMsg.blocks = initialBlocks.map((b) => ({ ...b }));
                   pushDelta(true);
                   sysParts.push(`Today's date is ${found.date}. ${WEB_RESULTS_RULES}`);
@@ -2219,7 +2414,8 @@ export function startWebAppServer(deps) {
           }
           const lc = makeConnContext({
             user, session, assistantMsg, modeConn, targetServer, profile, progress, jobId, startedAt, grokHome,
-            signal: abortCtrl.signal, webSearch, thinking, effectiveTier, budgetProfile, sessKey, fullPrompt,
+            signal: abortCtrl.signal, webSearch, thinking, effectiveTier, budgetProfile, sessKey, fullPrompt, hooks, cacheKey,
+            historyTokenBudget: profile.orchestrator?.historyTokenBudget || 0,
             state: { history: historyForApi, prompt: firstPrompt, sys: sysParts.join('\n\n'), blocks: [...initialBlocks], step: 0, sawFileContent: false, res: null },
           });
           lc.state.res = await lc.pass();
@@ -2992,17 +3188,38 @@ export function startWebAppServer(deps) {
         const s = getSessionForUser(user.id, compactMatch[1]);
         if (!s) return sendJson(res, 404, { error: 'Session not found' });
         if (activeRuns.has(`${user.id}:${s.id}`)) return sendJson(res, 409, { error: 'Stop active run before compacting' });
-        const summaryLines = (s.messages || [])
-          .filter((m) => m.text)
-          .slice(-16)
-          .map((m) => `- **${m.role === 'user' ? 'User' : m.agent || 'Assistant'}:** ${String(m.text).replace(/\s+/g, ' ').trim().slice(0, 220)}`);
+        // Same summariser as automatic compaction (context.mjs): every finished
+        // turn not yet summarised is folded into the chat's running summary,
+        // by a cheap model when one is set up, else extractively. Messages
+        // stay visible; models get the summary instead of them, CLI sessions
+        // start fresh and the chat's token counter resets.
+        const profile = runtimeProfile(user);
+        const items = eligibleHistory(s.messages || []);
+        const prev = sessionSummary(s);
+        const live = liveItems(items, prev);
+        let summary = prev;
+        if (live.length) {
+          const budget = historyBudget(32_768, { cap: profile.orchestrator?.historyTokenBudget || 0 });
+          const ctl = new AbortController();
+          summary = await foldIntoSummary(prev?.method === 'legacy' ? { ...prev, fromTurn: live[0].turn } : prev, live, {
+            budget,
+            summarise: (prompt) => summariseWith(user, s, profile, prompt, ctl.signal, chatTargets(profile, s)),
+          });
+          s.contextSummary = summary;
+        }
+        const covered = summary ? `turns ${summary.fromTurn || 1}-${summary.toTurn || '?'}` : 'nothing yet';
         const compactedMsg = {
           id: randomBytes(5).toString('hex'),
           role: 'assistant',
           agent: 'Orchestrator',
           model: 'compactor',
+          compaction: true,
           tier: 'fast',
-          text: `### Compacted Session Context\nNative CLI sessions and token counters were reset to save tokens. Key prior points:\n\n${summaryLines.join('\n') || '- (empty session)'}`,
+          text:
+            `### Earlier turns summarised (${covered})\n` +
+            `Models now get this summary instead of the earlier messages; CLI sessions and this chat's token counter were reset.` +
+            `${summary ? ` Summary by ${summary.method === 'model' ? summary.model || 'a model' : 'extraction (no model call)'}:` : ''}\n\n` +
+            `${summary?.text || '- (empty session)'}`,
           blocks: [],
           media: [],
           tokens: { input: 0, output: 0, cached: 0 },
@@ -3010,7 +3227,8 @@ export function startWebAppServer(deps) {
           status: 'done',
           createdAt: new Date().toISOString(),
         };
-        s.messages = [compactedMsg];
+        s.messages.push(compactedMsg);
+        s.usage = { tokens: 0, calls: 0 };
         s.agentSessions = {};
         s.lastWorkerId = null;
         s.updatedAt = new Date().toISOString();
@@ -3053,21 +3271,27 @@ export function startWebAppServer(deps) {
       }
 
       if (req.method === 'GET' && pathname === '/api/usage') {
+        // Per-call records (usage.mjs): every provider call with its
+        // connection, model, role, tokens, latency and errorKind, priced from
+        // the built-in table or Settings overrides ("price unknown" otherwise).
+        // ?days=N (default 30, 0 = all), ?session=<chat id>.
         const store = getUserStore(user.id);
+        const profile = vault.getUserProfile(user.id);
+        const o = profile.orchestrator || {};
+        const days = Math.max(0, Math.min(3650, Number(urlObj.searchParams.get('days') ?? 30) || 0));
+        const sessionId = String(urlObj.searchParams.get('session') || '').slice(0, 64);
+        const records = usageLog.readRecords(user.id);
+        const sum = summarizeUsage(records, { days, sessionId, overrides: o.prices || {} });
+        const today = summarizeUsage(records, { days: 1, overrides: o.prices || {} }).byDay[new Date().toISOString().slice(0, 10)] || null;
         let turns = 0;
-        let inputTokens = 0;
-        let outputTokens = 0;
-        let cachedTokens = 0;
         let fastPathTurns = 0;
         const byTier = { fast: 0, balanced: 0, deep: 0 };
         const byAgent = {};
-        for (const s of store.sessions || []) {
-          for (const m of s.messages || []) {
-            if (m.role !== 'assistant') continue;
+        for (const sess of store.sessions || []) {
+          if (sessionId && sess.id !== sessionId) continue;
+          for (const m of sess.messages || []) {
+            if (m.role !== 'assistant' || m.compaction || m.model === 'compactor') continue;
             turns++;
-            inputTokens += Number(m.tokens?.input || 0);
-            outputTokens += Number(m.tokens?.output || 0);
-            cachedTokens += Number(m.tokens?.cached || 0);
             if (m.plan?.fastPath) fastPathTurns++;
             if (m.tier && byTier[m.tier] !== undefined) byTier[m.tier]++;
             const ag = m.agent || 'unknown';
@@ -3077,18 +3301,46 @@ export function startWebAppServer(deps) {
             byAgent[ag].output += Number(m.tokens?.output || 0);
           }
         }
-        const totalPromptTokens = inputTokens + cachedTokens;
-        const cacheHitPct = totalPromptTokens > 0 ? Math.min(100, Math.round((cachedTokens / totalPromptTokens) * 100)) : 0;
+        // Prices per model seen, so the UI can say where each came from.
+        const models = {};
+        for (const key of Object.keys(sum.byModel)) {
+          const [p, ...rest] = key.split(':');
+          const m = rest.join(':');
+          const r = records.find((x) => x.p === p && x.m === m);
+          models[key] = priceFor({ provider: p, kind: r?.k || '', model: m }, o.prices || {});
+        }
         return sendJson(res, 200, {
           sessionsCount: (store.sessions || []).length,
+          days,
           turns,
-          inputTokens,
-          outputTokens,
-          cachedTokens,
-          cacheHitPct,
+          calls: sum.calls,
+          errors: sum.errors,
+          inputTokens: sum.input,
+          outputTokens: sum.output,
+          cachedTokens: sum.cached,
+          cacheWriteTokens: sum.cacheWrite,
+          // Share of prompt tokens served from a provider cache.
+          cacheHitPct: sum.input > 0 ? Math.min(100, Math.round((sum.cached / sum.input) * 100)) : 0,
+          estimatedCalls: sum.estimatedCalls,
+          costUsd: sum.usd,
+          priceUnknownCalls: sum.priceUnknownCalls,
+          today,
+          caps: {
+            maxSessionTokens: Number(o.maxSessionTokens || 0),
+            maxDailyTokens: Number(o.maxDailyTokens || 0),
+            todayTokens: usageLog.todayTokens(user.id),
+          },
+          pricesAsOf: PRICES_AS_OF,
+          prices: models,
           fastPathTurns,
           byTier,
           byAgent,
+          byDay: sum.byDay,
+          byProvider: sum.byProvider,
+          byModel: sum.byModel,
+          byConnection: sum.byConnection,
+          byRole: sum.byRole,
+          bySession: sum.bySession,
         });
       }
 
