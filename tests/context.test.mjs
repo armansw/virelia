@@ -39,7 +39,7 @@ test('history budget leaves room for the answer, system prompt and message', () 
   const b = historyBudget(32_768, { systemTokens: 1000, promptTokens: 500 });
   assert.ok(b < 32_768 - 8192 - 1500);
   assert.ok(b <= 32_768 * 0.6);
-  assert.equal(historyBudget(1_000_000), 64_000); // capped
+  assert.equal(historyBudget(1_000_000), 24_000); // capped
   assert.equal(historyBudget(1_000_000, { cap: 8000 }), 8000);
   assert.ok(historyBudget(4096) > 256 && historyBudget(4096) < 2500);
 });

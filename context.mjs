@@ -31,8 +31,10 @@ const LOCAL_PROVIDERS = new Set(Object.keys(LOCAL_CONTEXT_DEFAULTS));
 
 // Cap on history per request regardless of the window, so a 1M-token model
 // doesn't resend a whole book every turn. Settings > historyTokenBudget or
-// VIRELIA_HISTORY_MAX_TOKENS change it.
-export const DEFAULT_HISTORY_CAP = 64_000;
+// VIRELIA_HISTORY_MAX_TOKENS change it. 24k keeps several pages of recent
+// conversation verbatim while older turns live in the summary, which keeps
+// per-turn cost low; raise it for long-document work.
+export const DEFAULT_HISTORY_CAP = 24_000;
 
 // Context windows (input + output tokens) of common models, by id pattern.
 // First match wins; ids are matched case-insensitively after any "vendor/"
