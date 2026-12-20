@@ -1,5 +1,6 @@
 import { isValidSshName } from './agents.mjs';
 import { violetConnections, VIOLET_URL } from './violet.mjs';
+import { urlOrigin } from './netguard.mjs';
 import { execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
 import {
@@ -926,8 +927,22 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
           : input.clearApiKey
             ? ''
             : existing?.apiKey || '',
+      ...(existing?.keyDropped && !(typeof input.apiKey === 'string' && input.apiKey.trim()) ? { keyDropped: existing.keyDropped } : {}),
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
+
+    // A stored key belongs to the host it was saved for. Pointing the
+    // connection at another origin without supplying a new key drops the old
+    // one, so it can never be forwarded to an arbitrary URL.
+    if (
+      existing?.apiKey &&
+      next.apiKey === existing.apiKey &&
+      urlOrigin(existing.baseUrl) !== urlOrigin(next.baseUrl)
+    ) {
+      next.apiKey = '';
+      next.keyDropped = `Key removed because the base URL changed from ${urlOrigin(existing.baseUrl) || '(none)'}; enter it again.`;
+    }
+    if (next.apiKey) delete next.keyDropped;
 
     if (existingIdx >= 0) profile.connections[existingIdx] = next;
     else profile.connections.push(next);

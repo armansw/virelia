@@ -1,4 +1,5 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
+import { assertOutboundAllowed, connAllowsPrivate, guardedLookup } from './netguard.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
@@ -170,7 +171,13 @@ const NATIVE_FETCH = globalThis.fetch;
  * Aborts cleanly only when `signal` is aborted by the user.
  * Falls back to `globalThis.fetch` when `fetch` is mocked (e.g. unit tests).
  */
-function longStreamPost(rawUrl, { headers = {}, body = '', signal } = {}) {
+// Literal-address checks always; DNS-resolved checks when the real network
+// stack is in use (tests that stub fetch never resolve names).
+function guardUrl(rawUrl, allowPrivate) {
+  return assertOutboundAllowed(rawUrl, { allowPrivate, resolve: globalThis.fetch === NATIVE_FETCH });
+}
+
+function longStreamPost(rawUrl, { headers = {}, body = '', signal, allowPrivate = false } = {}) {
   if (globalThis.fetch !== NATIVE_FETCH) {
     return globalThis.fetch(rawUrl, {
       redirect: 'error',
@@ -193,6 +200,8 @@ function longStreamPost(rawUrl, { headers = {}, body = '', signal } = {}) {
           'Content-Length': Buffer.byteLength(body, 'utf8'),
         },
         timeout: 0,
+        // Re-checks the address actually connected to (DNS rebinding).
+        lookup: guardedLookup(allowPrivate),
       },
       (res) => {
         res.setTimeout(0);
@@ -1547,9 +1556,11 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       };
       if (conn.apiKey) headers['x-api-key'] = conn.apiKey;
 
+      await guardUrl(url, connAllowsPrivate(conn));
       const res = await longStreamPost(url, {
         headers,
         signal,
+        allowPrivate: connAllowsPrivate(conn),
         body: JSON.stringify({
           model,
           max_tokens: 16384,
@@ -1640,9 +1651,11 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       const agyEffort = isAgy && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking || '').toLowerCase())
         ? String(thinking).toLowerCase()
         : undefined;
+      await guardUrl(url, connAllowsPrivate(conn));
       const res = await longStreamPost(url, {
         headers,
         signal,
+        allowPrivate: connAllowsPrivate(conn),
         body: JSON.stringify({
           model,
           stream: true,
@@ -1974,7 +1987,7 @@ async function discoverSubscriptionModels(cliKey, cliHome = null) {
   return null;
 }
 
-export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliAgent = '', cliHome = null } = {}) {
+export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliAgent = '', cliHome = null, allowPrivate } = {}) {
   const t0 = Date.now();
   const cliKey = String(cliAgent || provider || '').toLowerCase();
   if ((!baseUrl && ['codex', 'claude', 'grok', 'antigravity'].includes(cliKey)) || cliKey === 'antigravity') {
@@ -1998,6 +2011,11 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliA
     } catch (err) {
       if (provider === 'violet') return {ok:false, models:[], error:err.message};
     }
+  }
+  try {
+    await guardUrl(raw, typeof allowPrivate === 'boolean' ? allowPrivate : connAllowsPrivate({ provider }));
+  } catch (err) {
+    return { ok: false, models: [], error: err.message, latencyMs: Date.now() - t0 };
   }
   // 1) Try standard OpenAI-compatible /models endpoint
   const modelsUrl = raw.endsWith('/models') ? raw : `${raw}/models`;
@@ -2027,7 +2045,7 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliA
   const tagsUrl = `${rootUrl}/api/tags`;
   if (provider === 'ollama' || /:11434\b/.test(raw) || /ollama/i.test(raw)) {
     try {
-      const res = await fetch(tagsUrl, { headers, signal: AbortSignal.timeout(3000) });
+      const res = await fetch(tagsUrl, { redirect: 'error', headers, signal: AbortSignal.timeout(3000) });
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
         const models = (data.models || [])
@@ -2107,9 +2125,11 @@ export async function testConnection(conn, cliHome = '/root') {
   try {
     const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
     const model = conn.model || 'gpt-4.1';
+    await guardUrl(baseUrl, connAllowsPrivate(conn));
     if (conn.kind === 'anthropic') {
       const url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
       const res = await fetch(url, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2130,6 +2150,7 @@ export async function testConnection(conn, cliHome = '/root') {
     const headers = { 'Content-Type': 'application/json' };
     if (conn.apiKey) headers.Authorization = `Bearer ${conn.apiKey}`;
     const res = await fetch(url, {
+      redirect: 'error',
       method: 'POST',
       headers,
       signal: AbortSignal.timeout(15_000),

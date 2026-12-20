@@ -43,6 +43,7 @@ import {
   testConnection,
 } from './agents.mjs';
 import { clientIp, createAuthStore, createRateLimiter, readSignedToken, signToken } from './auth.mjs';
+import { connAllowsPrivate, urlOrigin } from './netguard.mjs';
 import {
   createVaultManager,
   loadOrCreateHubKeys,
@@ -520,11 +521,19 @@ export function startWebAppServer(deps) {
       return parseEnv(readFileSync(join(process.env.HOME,'.config/virelia/agy-bridge.env'),'utf8')).AGY_BRIDGE_TOKEN || '';
     } catch { return ''; }
   }
+  // Which accounts may point a model connection at loopback/LAN addresses:
+  // the owner for local-model providers; members only when the operator opts
+  // in, since for them 127.0.0.1 is the hub's own services.
+  function allowPrivateFor(user, conn) {
+    if (!connAllowsPrivate({ provider: conn?.provider, category: conn?.category })) return false;
+    return user?.role === 'admin' || process.env.VIRELIA_MEMBER_LOCAL_MODELS === '1';
+  }
   function runtimeProfile(user) {
     const profile = vault.getUserProfile(user.id);
     if (personal(user)) {
       profile.connections = profile.connections.map(c => ({...c, apiKey:c.apiKey || bridgeKey(c)}));
     }
+    profile.connections = profile.connections.map((c) => ({ ...c, allowPrivateNetwork: allowPrivateFor(user, c) }));
     return profile;
   }
   const owner = vault.getUser(effectiveAdminId);
@@ -814,7 +823,7 @@ export function startWebAppServer(deps) {
       return {
         ...safe,
         connected: Boolean(c.baseUrl && c.model && (c.apiKey || noKeyNeeded)),
-        statusDetail: c.model ? `${c.model} · ${c.baseUrl}` : 'Configure base URL & model',
+        statusDetail: c.keyDropped || (c.model ? `${c.model} · ${c.baseUrl}` : 'Configure base URL & model'),
       };
     });
   }
@@ -2178,13 +2187,22 @@ export function startWebAppServer(deps) {
           const prof = runtimeProfile(user);
           const existing = prof.connections.find((c) => c.id === body.connectionId);
           if (existing) {
-            if (!apiKey && existing.apiKey) apiKey = existing.apiKey;
+            // The stored key is only ever sent to the origin it was saved for.
+            const sameOrigin = !baseUrl || urlOrigin(baseUrl) === urlOrigin(existing.baseUrl);
+            if (!apiKey && existing.apiKey && sameOrigin) apiKey = existing.apiKey;
             if (!baseUrl && existing.baseUrl) baseUrl = existing.baseUrl;
             if (!provider && existing.provider) provider = existing.provider;
             if (!cliAgent && existing.cliAgent) cliAgent = existing.cliAgent;
           }
         }
-        const resModels = await discoverModels({ baseUrl, apiKey, provider, cliAgent, cliHome: user.cliHome });
+        const resModels = await discoverModels({
+          baseUrl,
+          apiKey,
+          provider,
+          cliAgent,
+          cliHome: user.cliHome,
+          allowPrivate: allowPrivateFor(user, { provider }),
+        });
         return sendJson(res, 200, resModels);
       }
 
