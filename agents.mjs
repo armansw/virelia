@@ -16,7 +16,8 @@ import {
 } from './provider-errors.mjs';
 import { HARD_KINDS, connectionHealth } from './health.mjs';
 import { ensureMemberHome, isIsolatedHome, memberIsolation } from './isolation.mjs';
-import { contextWindowFor, fitHistory, historyBudget, historyDigest, historyTokens } from './context.mjs';
+import { checkLocalRuntime, ollamaModelMeta, scanLocal } from './local-discovery.mjs';
+import { contextWindowFor, fitHistory, maxOutputFor, historyBudget, historyDigest, historyTokens } from './context.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
@@ -2010,6 +2011,22 @@ function failedResult(conn, model, kind, providerMessage, { startedAt, status = 
   };
 }
 
+/**
+ * A model server on this machine or the LAN (Ollama, LM Studio, vLLM,
+ * llama.cpp, a LAN/tunnel model, VIOLET), as opposed to a cloud API.
+ * Antigravity is a local bridge to a cloud model and counts as cloud.
+ */
+export function isLocalRuntimeConn(conn) {
+  return ['violet', 'ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom', 'local'].includes(String(conn?.provider || '')) && conn?.kind !== 'anthropic';
+}
+
+/** Talk to Ollama natively (/api/chat): context size (num_ctx) and keep_alive can be set there. */
+export function usesOllamaNative(conn) {
+  if (process.env.VIRELIA_OLLAMA_NATIVE === '0' || conn?.kind === 'anthropic') return false;
+  if (conn?.runtime) return conn.runtime === 'ollama';
+  return conn?.provider === 'ollama';
+}
+
 async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [], probe = false, maxRetries, historyTokenBudget = 0, historyShare = 1, cacheKey = '' } = {}) {
   const startedAt = Date.now();
   const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
@@ -2020,6 +2037,14 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
   const label = conn.label || conn.provider || 'Provider';
   const timeouts = providerTimeouts(conn, { thinking, probe });
   const retryLimit = probe ? 0 : maxRetries ?? envMs('VIRELIA_API_MAX_RETRIES', RETRY_DEFAULTS.maxRetries);
+  const localRuntime = isLocalRuntimeConn(conn);
+  let ollama = usesOllamaNative(conn);
+  const ollamaRoot = baseUrl.replace(/\/v1$/i, '');
+  if (ollama && !conn.modelMeta?.[model]?.contextWindow && allowPrivate) {
+    // Saved before discovery knew this model: learn its context once (cached).
+    const meta = await ollamaModelMeta(ollamaRoot, model).catch(() => null);
+    if (meta) conn = { ...conn, modelMeta: { ...(conn.modelMeta || {}), [model]: meta } };
+  }
 
   // ---- request
   // History is budgeted against this model's context window (context.mjs).
@@ -2064,7 +2089,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     makeBody = () =>
       JSON.stringify({
         model,
-        max_tokens: probe ? 1 : 16384,
+        max_tokens: probe ? 1 : maxOutputFor(conn, model),
         stream: true,
         ...(system ? { system } : {}),
         ...think,
@@ -2128,6 +2153,27 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
         messages,
       });
   }
+  // Ollama's own API: the context it allocates (num_ctx, from the model's
+  // metadata, so long prompts aren't silently cut at Ollama's small default)
+  // and how long it keeps the model loaded.
+  const openaiUrl = url;
+  const openaiBody = makeBody;
+  const meta = conn.modelMeta?.[model] || {};
+  const ollamaBody = () =>
+    JSON.stringify({
+      model,
+      messages,
+      stream: true,
+      keep_alive: process.env.VIRELIA_OLLAMA_KEEP_ALIVE || '30m',
+      options: { num_ctx: contextWindowFor(conn, model), ...(probe ? { num_predict: 1 } : {}) },
+      ...(meta.thinking && !probe && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking).toLowerCase()) ? { think: true } : {}),
+      ...(meta.thinking && ['none', 'off'].includes(String(thinking).toLowerCase()) ? { think: false } : {}),
+    });
+  const useMode = () => {
+    url = ollama ? `${ollamaRoot}/api/chat` : openaiUrl;
+    makeBody = ollama ? ollamaBody : openaiBody;
+  };
+  useMode();
 
   // ---- state shared across attempts (reset while nothing was shown yet)
   const blocks = Array.isArray(initialBlocks) ? initialBlocks.map((b) => ({ ...b })) : [];
@@ -2305,10 +2351,57 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     if (j.usage) onOpenAIEvent({ usage: j.usage });
   };
 
+  // Ollama's NDJSON stream: {message:{content,thinking}, done, done_reason, prompt_eval_count, eval_count}
+  const onOllamaLine = (line) => {
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      garbage++;
+      return;
+    }
+    if (!ev || typeof ev !== 'object') {
+      garbage++;
+      return;
+    }
+    if (ev.error) {
+      const e = { message: String(ev.error) };
+      throw new ProviderError(classifyProviderError({ error: e }), e.message, { phase: 'stream' });
+    }
+    sawEvent = true;
+    const msg = ev.message || {};
+    if (msg.thinking) addThinking(String(msg.thinking));
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) toolCalls++;
+    if (msg.content) addText(String(msg.content));
+    if (ev.prompt_eval_count !== undefined) tokens.input = Number(ev.prompt_eval_count || 0);
+    if (ev.eval_count !== undefined) tokens.output = Number(ev.eval_count || 0);
+    if (ev.done) {
+      finished = true;
+      stopReason = ev.done_reason || 'stop';
+    }
+  };
+
   const attempt = async (includeUsage) => {
     await guardUrl(url, allowPrivate);
-    const s = await openTimedStream(url, { headers, body: makeBody(includeUsage), signal, allowPrivate, timeouts, label });
+    // A local runtime that is still loading the model sends nothing for a
+    // while: say so instead of looking stuck.
+    let loadingShown = false;
+    const loadingTimer = localRuntime && !probe
+      ? setTimeout(() => {
+          loadingShown = true;
+          pushSnap({ loading: { since: Date.now() } });
+        }, envMs('VIRELIA_LOCAL_LOADING_NOTICE_MS', 2500))
+      : null;
+    loadingTimer?.unref?.();
+    let s;
     try {
+      s = await openTimedStream(url, { headers, body: makeBody(includeUsage), signal, allowPrivate, timeouts, label });
+    } catch (err) {
+      clearTimeout(loadingTimer);
+      throw err;
+    }
+    try {
+      if (!s.res.ok) clearTimeout(loadingTimer);
       if (!s.res.ok) {
         const text = await s.text(16 * 1024).catch(() => '');
         const kind = classifyProviderError({ status: s.res.status, body: text });
@@ -2317,6 +2410,25 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       if (s.contentType.includes('text/html')) {
         const text = await s.text(4096).catch(() => '');
         throw new ProviderError('malformed', extractProviderMessage(text) || 'HTML page instead of a model stream', { status: s.res.status, phase: 'body' });
+      }
+      if (ollama) {
+        let line = '';
+        for (;;) {
+          const chunk = await s.next();
+          if (chunk === null) break;
+          if (loadingTimer) clearTimeout(loadingTimer);
+          if (loadingShown) {
+            loadingShown = false;
+            pushSnap();
+          }
+          line += chunk;
+          const parts = line.split('\n');
+          line = parts.pop() ?? '';
+          for (const l of parts) if (l.trim()) onOllamaLine(l.trim());
+        }
+        if (line.trim()) onOllamaLine(line.trim());
+        if (!sawEvent) throw new ProviderError(garbage ? 'malformed' : 'empty', garbage ? 'Not an Ollama stream' : 'The stream had no events', { phase: 'body' });
+        return;
       }
       if (s.contentType.includes('application/json') && !s.contentType.includes('event-stream')) {
         onJsonReply(await s.text(8 * 1024 * 1024));
@@ -2354,6 +2466,11 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       while (!loopStopped) {
         const chunk = await s.next();
         if (chunk === null) break;
+        if (loadingTimer) clearTimeout(loadingTimer);
+        if (loadingShown) {
+          loadingShown = false;
+          pushSnap();
+        }
         if (firstBytes.length < 200) firstBytes += chunk.slice(0, 200 - firstBytes.length);
         buf += chunk;
         const lines = buf.split('\n');
@@ -2373,6 +2490,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
         throw new ProviderError('empty', 'The stream had no events', { phase: 'body' });
       }
     } finally {
+      clearTimeout(loadingTimer);
       s.close();
     }
   };
@@ -2388,6 +2506,25 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       const aborted = err?.name === 'AbortError' || Boolean(signal?.aborted);
       const kind = classifyException(err, { aborted });
       const providerMessage = err instanceof ProviderError ? err.providerMessage : String(err?.message || err);
+      // A local runtime answering 503 "Loading model" (llama.cpp, LocalAI):
+      // wait for it instead of failing, within the first-byte limit.
+      if (localRuntime && !probe && !emitted && !aborted && err?.status === 503 && /load/i.test(providerMessage) && Date.now() - startedAt < (timeouts.firstByteMs || 300_000)) {
+        pushSnap({ loading: { since: startedAt } });
+        try {
+          await sleepAbortable(envMs('VIRELIA_LOCAL_LOADING_POLL_MS', 3000), signal);
+        } catch {
+          return failedResult(conn, model, 'cancelled', '', { startedAt, blocks, tokens, retries });
+        }
+        resetState();
+        continue;
+      }
+      // "Ollama" that only speaks the OpenAI API (a proxy): fall back once.
+      if (ollama && !emitted && kind === 'not_found' && !/model/i.test(providerMessage)) {
+        ollama = false;
+        useMode();
+        resetState();
+        continue;
+      }
       // A server that refuses stream_options: retry once without it (free).
       if (kind === 'bad_request' && includeUsage && !emitted && /stream_options|include_usage/i.test(providerMessage)) {
         includeUsage = false;
@@ -2463,6 +2600,13 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       tokens,
       retries,
     });
+  }
+  if (!probe && !finished && localRuntime && fullText.trim()) {
+    // Local runtimes (older llama.cpp, some proxies) may close the stream
+    // cleanly without [DONE] or a finish_reason. Text arrived and nothing
+    // failed, so take it as complete, but leave a trace. Cloud APIs stay strict.
+    console.warn(`[local] ${label} (${model}): stream closed without an end-of-reply marker; treating the reply as complete.`);
+    finished = true;
   }
   if (!probe && !finished) {
     // The connection closed without the provider's end-of-reply marker:
@@ -2738,6 +2882,30 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '', kind
     return { ok: false, models: [], error: err.message, latencyMs: Date.now() - t0 };
   }
   if (kind === 'anthropic' || provider === 'anthropic') return discoverAnthropicModels(raw, apiKey, t0);
+  // A local runtime: identify it and read per-model metadata (context, size,
+  // chat vs embedding). Embedding/rerank models are returned separately so
+  // chat pickers don't offer them.
+  if (typeof allowPrivate === 'boolean' ? allowPrivate : connAllowsPrivate({ provider })) {
+    const rt = await checkLocalRuntime(raw).catch(() => null);
+    if (rt && rt.status !== 'offline' && (rt.models?.length || rt.status !== 'online')) {
+      const label = (m) => (m.description ? `${m.id} (${m.description})` : m.id);
+      return {
+        ok: rt.models.length > 0,
+        models: rt.models.map((m) => ({ id: m.id, label: label(m), ownedBy: rt.runtime, contextWindow: m.contextWindow || 0 })),
+        otherModels: Object.entries(rt.modelMeta || {})
+          .filter(([, m]) => m.kind !== 'chat')
+          .map(([id, m]) => ({ id, kind: m.kind })),
+        modelMeta: rt.modelMeta,
+        runtime: rt.runtime,
+        runtimeLabel: rt.label,
+        version: rt.version,
+        status: rt.status,
+        endpoint: raw,
+        latencyMs: Date.now() - t0,
+        ...(rt.models.length ? {} : { error: rt.status === 'needs_key' ? `${rt.label} needs an API key to list its models.` : rt.status === 'loading' ? `${rt.label} is still loading its model; try again in a moment.` : `${rt.label} has no chat models (only embedding/rerank models were found).` }),
+      };
+    }
+  }
   // 1) Try standard OpenAI-compatible /models endpoint
   const modelsUrl = raw.endsWith('/models') ? raw : `${raw}/models`;
   try {
@@ -2826,27 +2994,13 @@ async function discoverAnthropicModels(raw, apiKey, t0) {
   return { ok: true, models, endpoint, latencyMs: Date.now() - t0 };
 }
 
-export async function scanLocalRuntimes() {
-  const candidates = [
-    { provider: 'ollama', label: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1' },
-    { provider: 'lmstudio', label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1' },
-    { provider: 'vllm', label: 'vLLM / SGLang', baseUrl: 'http://127.0.0.1:8000/v1' },
-    { provider: 'llamacpp', label: 'llama.cpp', baseUrl: 'http://127.0.0.1:8080/v1' },
-  ];
-  if (process.env.DOCKER_CONTAINER === '1' || existsSync('/.dockerenv')) {
-    candidates.push(
-      { provider: 'ollama', label: 'Ollama (Host)', baseUrl: 'http://host.docker.internal:11434/v1' },
-      { provider: 'lmstudio', label: 'LM Studio (Host)', baseUrl: 'http://host.docker.internal:1234/v1' },
-    );
-  }
-  const results = await Promise.all(
-    candidates.map(async (c) => {
-      const r = await discoverModels({ baseUrl: c.baseUrl, provider: c.provider });
-      if (r.models?.[0]?.ownedBy === 'VIOLET') return {...c,...r,provider:'violet',label:'On this computer'};
-      return { ...c, ...r };
-    }),
-  );
-  return results.filter((r) => r.ok && r.models.length > 0);
+/**
+ * Find model runtimes on this machine (and the owner's extra hosts) and what
+ * they serve: see local-discovery.mjs. `runtimes` keeps the old flat shape
+ * (provider, label, baseUrl, models) for existing callers.
+ */
+export async function scanLocalRuntimes(opts = {}) {
+  return scanLocal(opts);
 }
 
 export async function testConnection(conn, cliHome = '/root') {
