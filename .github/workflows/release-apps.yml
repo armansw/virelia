@@ -1,9 +1,15 @@
 name: Build Native Apps (Android APK & macOS DMG)
 
-# Release builds (a pushed v* tag, or a manual run on main with "publish")
+# Release builds (a pushed vX.Y.Z tag, or a manual run on main with "publish")
 # must be signed with the project's own keys; see RELEASING.md. A manual run
 # without "publish" is a test build: it is uploaded as a workflow artifact,
 # clearly named as unsigned, and never published.
+#
+# A tag vX.Y.Z must match the version in package.json; it is stamped into the
+# desktop and Android builds and published as the GitHub Release "Virelia
+# vX.Y.Z", marked latest (the in-app update checker reads releases/latest).
+# A manual publish from main updates the rolling "latest-apps" prerelease,
+# which never becomes "latest".
 #
 # Every action is pinned to the full commit SHA its release tag points to (the
 # tag is in the trailing comment). To move one, resolve the new tag with
@@ -13,12 +19,12 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the build as the "latest-apps" release (main only, signing required)
+        description: Publish the build as the rolling "latest-apps" prerelease (main only, signing required)
         type: boolean
         default: false
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
@@ -66,6 +72,14 @@ jobs:
           node-version: 20
           cache: npm
           cache-dependency-path: mobile/package-lock.json
+
+      - name: Stamp the release version into the app
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            node scripts/stamp-version.mjs "$GITHUB_REF_NAME"
+          else
+            node scripts/stamp-version.mjs
+          fi
 
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
@@ -159,6 +173,14 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+
+      - name: Stamp the release version into the app
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            node scripts/stamp-version.mjs "$GITHUB_REF_NAME"
+          else
+            node scripts/stamp-version.mjs
+          fi
 
       - name: Check Apple signing secrets
         id: apple
@@ -319,15 +341,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            TAG="latest-apps"
-          fi
-          NOTES="Native **Android (.apk)** built with React Native (Expo) and **macOS (.dmg)** desktop app (Apple Silicon + Intel). Signing details: RELEASING.md."
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            # Keep the existing release (and its history); replace the assets.
-            gh release upload "$TAG" release-bundle/* --clobber
+          NOTES="Native **Android (.apk)** built with React Native (Expo) and **macOS (.dmg)** desktop app (Apple Silicon + Intel). Server installs: see *Updating* in the README. Signing details: RELEASING.md."
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Release tags must be vX.Y.Z (got $TAG)."
+              exit 1
+            fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              # Keep the existing release (and its notes); replace the assets.
+              gh release upload "$TAG" release-bundle/* --clobber
+              gh release edit "$TAG" --latest
+            else
+              gh release create "$TAG" release-bundle/* --verify-tag --latest \
+                --title "Virelia $TAG" --notes "$NOTES" --generate-notes
+            fi
           else
-            gh release create "$TAG" release-bundle/* --target "$GITHUB_SHA" \
-              --title "Virelia Native Apps ($TAG)" --notes "$NOTES"
+            # Rolling build from main: a prerelease, so it never becomes the
+            # "latest" release that installed apps compare against.
+            TAG="latest-apps"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" release-bundle/* --clobber
+              gh release edit "$TAG" --prerelease --latest=false
+            else
+              gh release create "$TAG" release-bundle/* --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "Virelia Native Apps (latest-apps)" --notes "$NOTES"
+            fi
           fi
