@@ -1,6 +1,7 @@
 import { isValidSshName } from './agents.mjs';
 import { violetConnections, VIOLET_URL } from './violet.mjs';
 import { urlOrigin } from './netguard.mjs';
+import { ensureMemberDirs, isIsolatedHome, memberDirs, memberIsolation } from './isolation.mjs';
 import { execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
 import {
@@ -498,12 +499,43 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     return reg;
   }
 
+  // With member isolation on, a member's home and workspace live under the
+  // member root, owned by the member account (see isolation.mjs). Earlier
+  // files in the data directory are left where they are and reported once.
+  function placeMember(u) {
+    const iso = memberIsolation();
+    if (!iso.enabled || u.role === 'admin' || String(u.id) === adminId) return false;
+    let dirs;
+    try {
+      dirs = memberDirs(u.id, iso);
+    } catch (err) {
+      console.error(`Member isolation: ${err.message}; this account keeps its old folders.`);
+      return false;
+    }
+    if (u.cliHome === dirs.cliHome && u.workspaceDir === dirs.workspaceDir) return false;
+    const old = [u.workspaceDir, u.cliHome].filter((d) => d && existsSync(d));
+    if (old.length) {
+      console.warn(
+        `Member isolation: account ${u.id} now uses ${dirs.base}. Its earlier files stay in ${old.join(' and ')}; ` +
+          `to keep them, move them into ${dirs.workspaceDir} / ${dirs.cliHome} and chown -R ${iso.uid}:${iso.gid}.`,
+      );
+    }
+    u.cliHome = dirs.cliHome;
+    u.workspaceDir = dirs.workspaceDir;
+    return true;
+  }
+
   let registry = loadRegistry();
   const saveRegistry = () => writeAtomic(usersFile, JSON.stringify(registry, null, 2));
+  if (Object.values(registry.users).map(placeMember).some(Boolean)) saveRegistry();
 
   function ensureUserDirs(user) {
     const uDir = join(usersDir, String(user.id));
     mkdirSync(uDir, { recursive: true, mode: 0o700 });
+    if (isIsolatedHome(user.cliHome)) {
+      ensureMemberDirs(user.id);
+      return uDir;
+    }
     if (user.workspaceDir && !existsSync(user.workspaceDir)) mkdirSync(user.workspaceDir, { recursive: true });
     if (user.cliHome && !existsSync(user.cliHome)) mkdirSync(user.cliHome, { recursive: true });
     return uDir;
@@ -548,6 +580,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
       allowShell: isAdmin,
       createdAt: new Date().toISOString(),
     };
+    placeMember(user);
     registry.users[uid] = user;
     saveRegistry();
     ensureUserDirs(user);
@@ -598,8 +631,20 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     const u = registry.users[String(userId)];
     if (!u) return null;
     if (String(userId) !== adminId) {
+      const role = ['admin', 'member'].includes(patch.role) ? patch.role : u.role;
+      // Without member isolation a member's shell would run as the hub's own
+      // OS user, so it can only be granted once isolation is on.
+      if (patch.allowShell === true && role !== 'admin' && !memberIsolation().enabled) {
+        throw Object.assign(
+          new Error('Host shell access for members needs member isolation (VIRELIA_MEMBER_USER, see SECURITY.md). Members can still use their own SSH servers.'),
+          { status: 409 },
+        );
+      }
       if (['active', 'pending', 'blocked'].includes(patch.status)) u.status = patch.status;
-      if (['admin', 'member'].includes(patch.role)) u.role = patch.role;
+      if (role !== u.role) {
+        u.role = role;
+        placeMember(u);
+      }
       if (typeof patch.allowShell === 'boolean') u.allowShell = patch.allowShell;
     }
     saveRegistry();
