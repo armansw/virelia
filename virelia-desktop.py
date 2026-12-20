@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import gi
 
@@ -272,25 +273,52 @@ class VireliaWindow(Gtk.Window):
 
     def _on_create_popup(self, _webview, nav_action):
         uri = nav_action.get_request().get_uri() or ""
-        if uri and not uri.startswith("http://127.0.0.1:8788"):
+        if uri and not is_app_origin(uri):
             self._open_external(uri)
         return None
 
     def _on_decide_policy(self, _webview, decision, decision_type):
         if decision_type == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
             uri = decision.get_navigation_action().get_request().get_uri() or ""
-            if uri and not uri.startswith("http://127.0.0.1:8788"):
+            if uri and not is_app_origin(uri):
+                self._open_external(uri)
+                decision.ignore()
+                return True
+        if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            action = decision.get_navigation_action()
+            uri = action.get_request().get_uri() or ""
+            # A clicked link to another site opens in the browser instead of
+            # replacing the app (which holds the session) in this window.
+            if (
+                action.get_navigation_type() == WebKit2.NavigationType.LINK_CLICKED
+                and uri.startswith(("http://", "https://"))
+                and not is_app_origin(uri)
+            ):
                 self._open_external(uri)
                 decision.ignore()
                 return True
         return False
 
 
+APP_ORIGIN = ("http", "127.0.0.1", 8788)
+
+
+def is_app_origin(uri: str) -> bool:
+    """Exact scheme/host/port match (a prefix check let http://127.0.0.1:8788.evil through)."""
+    try:
+        u = urlsplit(uri)
+        port = u.port or (443 if u.scheme == "https" else 80)
+        return (u.scheme, u.hostname, port) == APP_ORIGIN
+    except ValueError:
+        return False
+
+
 def main() -> int:
     if len(sys.argv) < 3:
-        print("Usage: virelia-desktop.py <url> <data_dir>", file=sys.stderr)
+        print("Usage: virelia-desktop.py <url|-> <data_dir>", file=sys.stderr)
         return 2
-    url = sys.argv[1]
+    # "-" reads the one-time sign-in link from stdin so it stays out of argv.
+    url = sys.stdin.readline().strip() if sys.argv[1] == "-" else sys.argv[1]
     data_dir = Path(sys.argv[2]).expanduser()
     here = Path(__file__).resolve().parent
     icon_path = here / "webapp" / "icon-512.png"

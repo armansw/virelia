@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { AGENT_ENV, checkStatus, DEFAULT_CWD, orchestrate, runAgent, runTeam } from './agents.mjs';
-import { issueAppToken, startWebAppServer } from './webapp-server.mjs';
+import { AGENT_ENV, checkStatus, DEFAULT_CWD, orchestrate, runAgent, runProcess, runTeam } from './agents.mjs';
+import { startWebAppServer } from './webapp-server.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,8 +16,10 @@ const HUB_DIR =
 let webAppHandle = null;
 const STATE_FILE = join(HUB_DIR, 'state.json');
 const JOBS_DIR = join(HUB_DIR, 'jobs');
-const FILES_DIR = '/tmp/agent-hub-files';
-const VOICE_DIR = '/tmp/agent-hub-voice';
+// Uploads and voice notes live in the private data directory, not in a
+// predictable shared /tmp path.
+const FILES_DIR = process.env.AGENT_HUB_FILES_DIR || join(HUB_DIR, 'files');
+const VOICE_DIR = join(HUB_DIR, 'voice');
 const TRANSCRIBE_BIN = existsSync('/opt/agent-hub/.venv/bin/python3')
   ? '/opt/agent-hub/.venv/bin/python3'
   : 'python3';
@@ -66,6 +68,20 @@ const DANGEROUS_PATTERNS = [
 
 export function isDangerousCommand(cmd) {
   return DANGEROUS_PATTERNS.some((rx) => rx.test(String(cmd || '')));
+}
+
+/** Validate a /clone argument: a single https://, ssh:// or git@host:path URL. */
+export function parseCloneTarget(input, baseDir) {
+  const url = String(input || '').trim();
+  if (!url || /\s/.test(url) || url.startsWith('-')) return { ok: false, error: 'Usage: /clone <https://… | ssh://… | git@host:owner/repo.git>' };
+  const okForm = /^https:\/\/[^\s/@-][^\s/]*\/\S+$/.test(url) || /^ssh:\/\/([A-Za-z0-9._-]+@)?[A-Za-z0-9.][A-Za-z0-9.-]*(:\d+)?\/\S+$/.test(url) || /^[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9.][A-Za-z0-9.-]*:[A-Za-z0-9._][A-Za-z0-9._\/-]*$/.test(url);
+  if (!okForm) return { ok: false, error: 'Only https://, ssh:// or git@host:path repository URLs are accepted.' };
+  if (/^(ext|fd|file)::/i.test(url) || url.includes('::')) return { ok: false, error: 'Transport helpers are not allowed.' };
+  const name = basename(url.replace(/\/+$/, '')).replace(/\.git$/, '');
+  if (!/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..' || name.startsWith('-')) {
+    return { ok: false, error: 'Could not derive a safe folder name from that URL.' };
+  }
+  return { ok: true, url, dest: join(baseDir, name) };
 }
 
 export function esc(s) {
@@ -429,7 +445,7 @@ async function downloadTelegramFile(fileId, destPath) {
     signal: AbortSignal.timeout(30_000),
   });
   if (!dl.ok) throw new Error(`Download failed (${dl.status})`);
-  writeFileSync(destPath, Buffer.from(await dl.arrayBuffer()));
+  writeFileSync(destPath, Buffer.from(await dl.arrayBuffer()), { mode: 0o600 });
   return filePath;
 }
 
@@ -453,10 +469,20 @@ function pushHistory(ctx, role, text) {
 }
 
 function saveJobLog(jobId, content) {
-  mkdirSync(JOBS_DIR, { recursive: true });
-  const file = join(JOBS_DIR, `${jobId}.log`);
-  writeFileSync(file, content);
+  mkdirSync(JOBS_DIR, { recursive: true, mode: 0o700 });
+  const file = join(JOBS_DIR, `${basename(String(jobId))}.log`);
+  writeFileSync(file, content, { mode: 0o600 });
   return file;
+}
+
+// The data directory holds keys, vaults, chats and logs: owner-only.
+function securePrivateDir(dir) {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+  } catch (err) {
+    console.error(`Could not restrict ${dir} to mode 0700: ${err.message}`);
+  }
 }
 
 function recordJob(jobMeta) {
@@ -717,9 +743,9 @@ function enqueueJob(chatId, threadId, mode, rawText) {
 
 async function runShell(cmd, cwd) {
   try {
-    const { stdout, stderr } = await execFileAsync('/bin/bash', ['-lc', cmd], {
+    const { stdout, stderr } = await runProcess('/bin/bash', ['-lc', cmd], {
       cwd,
-      timeout: 60_000,
+      timeoutMs: 60_000,
       maxBuffer: 4 * 1024 * 1024,
       env: AGENT_ENV,
     });
@@ -824,7 +850,7 @@ async function handleCallback(cb) {
   } else if (data.startsWith('approve:')) {
     const aid = data.slice('approve:'.length);
     const pending = pendingApprovals.get(aid);
-    if (!pending) {
+    if (!pending || pending.source !== 'telegram') {
       await sendHtml(chatId, 'Approval expired or already handled.', undefined, threadId);
       return;
     }
@@ -833,7 +859,7 @@ async function handleCallback(cb) {
     await sendHtml(chatId, `<b>✅ Approved &amp; Ran:</b> <code>${esc(pending.cmd)}</code>\n<pre>${esc(out.slice(0, 3400))}</pre>`, mainMenu(ctx), threadId);
   } else if (data.startsWith('reject:')) {
     const aid = data.slice('reject:'.length);
-    pendingApprovals.delete(aid);
+    if (pendingApprovals.get(aid)?.source === 'telegram') pendingApprovals.delete(aid);
     await sendHtml(chatId, '❌ Shell command rejected.', mainMenu(ctx), threadId);
   } else if (data.startsWith('delsched:')) {
     const sid = data.slice('delsched:'.length);
@@ -903,7 +929,7 @@ async function handleMessage(msg) {
   const photo = Array.isArray(msg.photo) && msg.photo.length ? msg.photo.at(-1) : null;
   const video = msg.video || msg.video_note;
   if (photo?.file_id || video?.file_id) {
-    mkdirSync(FILES_DIR, { recursive: true });
+    mkdirSync(FILES_DIR, { recursive: true, mode: 0o700 });
     const ext = photo ? 'jpg' : 'mp4';
     const dest = join(FILES_DIR, `media-${Date.now()}.${ext}`);
     try {
@@ -920,7 +946,7 @@ async function handleMessage(msg) {
   }
 
   if (msg.document?.file_id) {
-    mkdirSync(FILES_DIR, { recursive: true });
+    mkdirSync(FILES_DIR, { recursive: true, mode: 0o700 });
     const name = basename(msg.document.file_name || `upload-${Date.now()}`);
     const dest = join(FILES_DIR, name);
     try {
@@ -1003,7 +1029,7 @@ async function handleMessage(msg) {
     const loginLink = webAppHandle ? webAppHandle.issueLoginLink(WEBAPP_URL) : WEBAPP_URL;
     await sendHtml(
       chatId,
-      `<b>🚀 Virelia</b>\n\nTap below to open inside Telegram, or open the link in Safari/Chrome and tap <b>Add to Home Screen</b> for a full-screen Virelia app (stays signed in for 30 days):\n\n<a href="${esc(loginLink)}">Open Virelia in Browser / PWA</a>`,
+      `<b>🚀 Virelia</b>\n\nTap below to open inside Telegram, or open the link in Safari/Chrome and tap <b>Add to Home Screen</b> for a full-screen Virelia app. The link works once and expires in 15 minutes; send /app again for a new one.\n\n<a href="${esc(loginLink)}">Open Virelia in Browser / PWA</a>`,
       {
         inline_keyboard: [[{ text: '🚀 Open Virelia', web_app: { url: WEBAPP_URL } }]],
       },
@@ -1035,7 +1061,7 @@ async function handleMessage(msg) {
     const cmd = raw.slice(4).trim();
     if (isDangerousCommand(cmd)) {
       const aid = Math.random().toString(36).slice(2, 8);
-      pendingApprovals.set(aid, { cmd, cwd: ctx.cwd, at: Date.now(), createdAt: Date.now() });
+      pendingApprovals.set(aid, { source: 'telegram', cmd, cwd: ctx.cwd, at: Date.now(), createdAt: Date.now() });
       await sendHtml(
         chatId,
         `⚠️ <b>Confirm Destructive Command</b>\n<code>${esc(cmd)}</code>\nDir: <code>${esc(ctx.cwd)}</code>`,
@@ -1057,10 +1083,18 @@ async function handleMessage(msg) {
   }
 
   if (raw.startsWith('/clone ')) {
-    const url = raw.slice(7).trim();
-    const name = basename(url).replace(/\.git$/, '');
-    const dest = join('/root', name);
-    const out = await withTyping(chatId, threadId, () => runShell(`git clone "${url}" "${dest}"`, '/root'));
+    const target = parseCloneTarget(raw.slice(7), DEFAULT_CWD);
+    if (!target.ok) {
+      await sendHtml(chatId, `⚠️ ${esc(target.error)}`, mainMenu(ctx), threadId);
+      return;
+    }
+    const { url, dest } = target;
+    // argv, no shell: the URL can't inject commands or git options.
+    const out = await withTyping(chatId, threadId, () =>
+      runProcess('git', ['clone', '--', url, dest], { cwd: DEFAULT_CWD, env: AGENT_ENV, timeoutMs: 10 * 60_000 })
+        .then(({ stdout, stderr }) => (stdout + stderr).trim() || 'Cloned.')
+        .catch((err) => [err.stdout, err.stderr, err.message].filter(Boolean).join('\n').trim()),
+    );
     if (existsSync(dest)) {
       ctx.cwd = dest;
       ctx.sessions = { grok: null, codex: null, claude: null };
@@ -1177,14 +1211,21 @@ function loadOrCreateStandaloneSecrets() {
       const parsed = JSON.parse(readFileSync(secFile, 'utf8'));
       if (parsed.authSecret && parsed.password) return parsed;
     } catch {
-      // regenerate
+      // fall through: keep the damaged file for recovery, then regenerate
     }
+    // The vault no longer depends on this file, but older vaults may still need
+    // its authSecret for migration, so never discard it.
+    const kept = `${secFile}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    renameSync(secFile, kept);
+    console.error(`Standalone auth file was unreadable; kept it as ${kept} and generated a new passphrase.`);
   }
   const next = {
     authSecret: randomBytes(32).toString('hex'),
     password: randomBytes(9).toString('base64url'),
   };
-  writeFileSync(secFile, JSON.stringify(next, null, 2), { mode: 0o600 });
+  const tmp = `${secFile}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+  renameSync(tmp, secFile);
   return next;
 }
 
@@ -1196,6 +1237,8 @@ async function poll() {
 
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  securePrivateDir(HUB_DIR);
+  for (const d of [JOBS_DIR, FILES_DIR, VOICE_DIR]) securePrivateDir(d);
 
   runCleanup();
   setInterval(runCleanup, 6 * 3600_000);
@@ -1228,15 +1271,16 @@ async function poll() {
 
   if (!hasTelegram) {
     const port = Number(process.env.WEBAPP_PORT || 8788);
-    const loginTok = issueAppToken('local-admin', authSecret);
     const baseUrl = process.env.WEBAPP_URL || `http://127.0.0.1:${port}`;
     console.log('');
     console.log('============================================================');
     console.log('  Virelia — Standalone Web/PWA Mode (No Telegram required)');
     console.log(`  App URL:        ${baseUrl}`);
     if (process.env.VIRELIA_VIOLET === '1') return;
-    console.log(`  1-Click Login:  ${baseUrl}/#token=${encodeURIComponent(loginTok)}`);
-    console.log(`  Passphrase:     ${adminPassword}`);
+    // Secrets never go to stdout: it ends up in journald / docker logs.
+    if (process.env.VIRELIA_ADMIN_PASSWORD) console.log('  Passphrase:     the VIRELIA_ADMIN_PASSWORD you configured');
+    else console.log(`  Passphrase:     stored in ${join(HUB_DIR, '.standalone-auth.json')} (chmod 600)`);
+    console.log(`  One-time link:  node open-local.mjs --print ${HUB_DIR}   (run in a terminal)`);
     console.log('============================================================');
     console.log('');
     return;

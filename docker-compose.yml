@@ -4,7 +4,10 @@ services:
     container_name: virelia
     restart: unless-stopped
     ports:
-      - "${WEBAPP_PORT:-8788}:8788"
+      # Loopback only by default: plain HTTP must not be reachable from the
+      # network. Put a TLS reverse proxy (Caddy, nginx) in front, or set
+      # WEBAPP_BIND=0.0.0.0 only on a trusted private network.
+      - "${WEBAPP_BIND:-127.0.0.1}:${WEBAPP_PORT:-8788}:8788"
     env_file:
       - path: .env
         required: false
@@ -12,8 +15,11 @@ services:
       WEBAPP_HOST: "0.0.0.0"
       WEBAPP_PORT: "8788"
       AGENT_HUB_DIR: "/data"
+      AGENT_HUB_CWD: "/data/workspace"
       DOCKER_CONTAINER: "1"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/data
+    security_opt:
+      - no-new-privileges:true

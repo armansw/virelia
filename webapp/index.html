@@ -185,7 +185,7 @@
           <form id="invite-form" class="invite-form" hidden>
             <label class="field">
               <span>Invite code</span>
-              <input id="invite-code-input" class="mono" type="text" placeholder="e.g. A1B2C3D4" autocomplete="off" />
+              <input id="invite-code-input" class="mono" type="text" placeholder="Paste the invite code" autocomplete="off" />
             </label>
             <button class="btn btn-primary btn-full" type="submit">Join with invite code</button>
           </form>
@@ -612,6 +612,7 @@
               <button class="seg-tab is-active" data-stab="orchestrator" type="button" role="tab">Orchestrator</button>
               <button class="seg-tab" data-stab="schedules" type="button" role="tab">Schedules</button>
               <button id="stab-admin" class="seg-tab" data-stab="admin" type="button" role="tab" hidden>Access</button>
+              <button class="seg-tab" data-stab="account" type="button" role="tab">Account</button>
             </div>
           </div>
 
@@ -746,6 +747,23 @@
                 <button class="btn btn-primary" type="submit">Add schedule</button>
               </form>
               <div id="schedules-list" class="stack-list"></div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: Account sessions -->
+          <div id="spanel-account" class="settings-panel" hidden>
+            <div class="panel-section">
+              <div class="section-head-row">
+                <div>
+                  <h3>Signed-in devices</h3>
+                  <p class="panel-sub">Sessions end after a day without use or seven days in total. Changing the admin passphrase signs every device out.</p>
+                </div>
+              </div>
+              <div id="account-sessions" class="stack-list"></div>
+              <div class="form-actions" style="flex-wrap:wrap">
+                <button id="btn-sign-out" class="btn btn-secondary" type="button">Sign out</button>
+                <button id="btn-sign-out-all" class="btn btn-danger" type="button">Sign out everywhere</button>
+              </div>
             </div>
           </div>
 

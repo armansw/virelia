@@ -7,17 +7,19 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 
 echo "1/5 Checking syntax and running unit tests..."
 node --check "$DIR/agents.mjs"
+node --check "$DIR/auth.mjs"
+node --check "$DIR/netguard.mjs"
 node --check "$DIR/vault.mjs"
 node --check "$DIR/webapp-server.mjs"
 node --check "$DIR/telegram-bot.mjs"
 node --check "$DIR/mcp-server.mjs"
 node --check "$DIR/webapp/app.js"
-node --test "$DIR/tests/hub.test.mjs"
+node --test "$DIR"/tests/*.test.mjs
 
 echo "2/5 Uploading files to $HOST:/opt/agent-hub/..."
 ssh -o BatchMode=yes "$HOST" 'mkdir -p /opt/agent-hub/webapp'
-scp "$DIR/agents.mjs" "$DIR/vault.mjs" "$DIR/webapp-server.mjs" "$DIR/telegram-bot.mjs" "$DIR/mcp-server.mjs" "$DIR/transcribe.py" "$HOST:/opt/agent-hub/"
-scp "$DIR/webapp/index.html" "$DIR/webapp/styles.css" "$DIR/webapp/app.js" "$DIR/webapp/manifest.webmanifest" "$DIR/webapp/icon-192.png" "$DIR/webapp/icon-512.png" "$HOST:/opt/agent-hub/webapp/"
+scp "$DIR/agents.mjs" "$DIR/auth.mjs" "$DIR/netguard.mjs" "$DIR/violet.mjs" "$DIR/open-local.mjs" "$DIR/vault.mjs" "$DIR/webapp-server.mjs" "$DIR/telegram-bot.mjs" "$DIR/mcp-server.mjs" "$DIR/transcribe.py" "$HOST:/opt/agent-hub/"
+scp "$DIR/webapp/index.html" "$DIR/webapp/styles.css" "$DIR/webapp/app.js" "$DIR/webapp/manifest.webmanifest" "$DIR/webapp/artifact-frame.html" "$DIR/webapp/icon-192.png" "$DIR/webapp/icon-512.png" "$HOST:/opt/agent-hub/webapp/"
 
 echo "3/5 Ensuring Caddy HTTPS vhost for $WEBAPP_DOMAIN..."
 ssh -o BatchMode=yes "$HOST" "WEBAPP_DOMAIN='$WEBAPP_DOMAIN' bash -s" <<'REMOTE'

@@ -1,6 +1,12 @@
 const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { isAllowedInApp, normalizeServerUrl } = require('./url-policy');
+
+const CONNECT_PAGE = path.join(__dirname, 'connect.html');
+const CONNECT_URL = pathToFileURL(CONNECT_PAGE).toString();
+let serverOrigin = '';
 
 const CONFIG_PATH = () => path.join(app.getPath('userData'), 'config.json');
 
@@ -15,7 +21,7 @@ function loadConfig() {
 function saveConfig(cfg) {
   try {
     fs.mkdirSync(path.dirname(CONFIG_PATH()), { recursive: true });
-    fs.writeFileSync(CONFIG_PATH(), JSON.stringify(cfg, null, 2));
+    fs.writeFileSync(CONFIG_PATH(), JSON.stringify(cfg, null, 2), { mode: 0o600 });
   } catch {
     // ignore
   }
@@ -39,15 +45,29 @@ async function openServerOrPicker(win, forcePicker = false) {
   const cfg = loadConfig();
   if (!forcePicker) {
     if (cfg.serverUrl) {
-      await win.loadURL(cfg.serverUrl);
-      return;
+      try {
+        const { url, origin } = normalizeServerUrl(cfg.serverUrl);
+        serverOrigin = origin;
+        await win.loadURL(url);
+        return;
+      } catch {
+        // stored URL no longer acceptable (e.g. remote http): ask again
+      }
     }
     if (await probeLocalVirelia()) {
+      serverOrigin = 'http://127.0.0.1:8788';
       await win.loadURL('http://127.0.0.1:8788/');
       return;
     }
   }
-  await win.loadFile(path.join(__dirname, 'connect.html'));
+  serverOrigin = '';
+  await win.loadFile(CONNECT_PAGE);
+}
+
+// IPC is only answered for the bundled server picker, never for a remote page.
+function fromConnectPage(evt) {
+  const url = evt.senderFrame?.url || '';
+  return url.split('#')[0] === CONNECT_URL;
 }
 
 function createWindow() {
@@ -64,7 +84,29 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
     },
+  });
+
+  // Stay on the chosen server: links elsewhere open in the browser.
+  mainWin.webContents.on('will-navigate', (event, url) => {
+    if (url.split('#')[0] === CONNECT_URL || isAllowedInApp(url, serverOrigin)) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+  });
+  // Only the server itself gets the few permissions the app uses (microphone
+  // for voice input, clipboard for copy buttons); everything else is denied.
+  const APP_PERMISSIONS = new Set(['media', 'clipboard-sanitized-write', 'fullscreen']);
+  mainWin.webContents.session.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const origin = (() => {
+      try {
+        return new URL(details?.requestingUrl || wc.getURL()).origin;
+      } catch {
+        return '';
+      }
+    })();
+    callback(APP_PERMISSIONS.has(permission) && Boolean(serverOrigin) && origin === serverOrigin);
   });
 
   // Add subtle macOS traffic-light safe-area spacing inside Virelia sidebar
@@ -116,13 +158,18 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-ipcMain.handle('virelia:get-config', () => loadConfig());
-ipcMain.handle('virelia:connect', async (_evt, rawUrl) => {
-  let url = String(rawUrl || '').trim();
-  if (!url) throw new Error('Enter a Virelia server URL');
-  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  const cfg = { ...loadConfig(), serverUrl: url };
+ipcMain.handle('virelia:get-config', (evt) => {
+  if (!fromConnectPage(evt)) throw new Error('Not allowed');
+  const { serverUrl = '' } = loadConfig();
+  return { serverUrl };
+});
+ipcMain.handle('virelia:connect', async (evt, rawUrl) => {
+  if (!fromConnectPage(evt)) throw new Error('Not allowed');
+  const { url, origin } = normalizeServerUrl(rawUrl);
+  // Never persist a one-time sign-in link: store the server URL without its #fragment.
+  const cfg = { ...loadConfig(), serverUrl: url.split('#')[0] };
   saveConfig(cfg);
+  serverOrigin = origin;
   if (mainWin) await mainWin.loadURL(url);
   return { ok: true };
 });

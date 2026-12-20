@@ -48,7 +48,7 @@ cd virelia
 npm run setup            # interactive wizard (Standalone Web/PWA or Telegram mode)
 node --env-file=.env telegram-bot.mjs
 ```
-Or run instantly with zero config (auto-generates a passphrase & 1-click login URL in `./data`):
+Or run instantly with zero config (auto-generates a passphrase in `./data/.standalone-auth.json`; `node open-local.mjs --print ./data` prints a one-time sign-in link):
 ```bash
 npm start
 ```
@@ -58,9 +58,15 @@ npm start
 git clone https://github.com/armansw/virelia.git
 cd virelia
 cp .env.example .env
+mkdir -p data && sudo chown -R 10001:10001 data   # the container runs as UID 10001, not root
 docker compose up -d
 ```
 Open `http://localhost:8788` and sign in with `VIRELIA_ADMIN_PASSWORD`. Host **Ollama** (`:11434`) and **LM Studio** (`:1234`) are auto-detected via `host.docker.internal`.
+
+The port is published on `127.0.0.1` only. To reach it from other machines, put a TLS reverse proxy (Caddy, nginx) in front; set `WEBAPP_BIND=0.0.0.0` only on a trusted private network. Upgrading from an image that ran as root: run the `chown` above once on your existing `data` folder. The agent working folder inside the container is `/data/workspace`.
+
+### Native apps (Android APK, macOS DMG)
+Built by GitHub Actions on version tags. Release builds must be signed with the project's own Android key (and optionally an Apple Developer ID); see [RELEASING.md](RELEASING.md) for the secrets to add and how to create the keystore.
 
 ### Bridging a Home GPU / Laptop to a Remote VPS
 Run Ollama or LM Studio on your laptop/desktop and expose it securely to your VPS over SSH:

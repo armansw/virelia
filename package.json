@@ -13,7 +13,7 @@
     "install-desktop": "bash ./scripts/install-desktop.sh",
     "setup": "node setup.mjs",
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check agents.mjs && node --check vault.mjs && node --check webapp-server.mjs && node --check telegram-bot.mjs && node --check mcp-server.mjs && node --check setup.mjs && node --check webapp/app.js"
+    "check": "node --check agents.mjs && node --check auth.mjs && node --check vault.mjs && node --check webapp-server.mjs && node --check telegram-bot.mjs && node --check mcp-server.mjs && node --check setup.mjs && node --check open-local.mjs && node --check webapp/app.js && node --check agy-bridge.mjs && node --check netguard.mjs && node --check desktop/main.js && node --check desktop/preload.js && node --check desktop/url-policy.js"
   },
   "keywords": [
     "ai-orchestrator",

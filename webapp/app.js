@@ -104,8 +104,73 @@ function shortDir(p) {
   return parts[parts.length - 1] || p;
 }
 
+// Session tokens never go into URLs. <img>/<video> get a short-lived ticket
+// that is valid for one file only; elements render with data-media-path and
+// receive their URL once the ticket arrives.
+const mediaTickets = new Map(); // path -> { url, exp(ms) }
+const mediaWanted = new Set();
+let mediaHydrating = null;
+
+function cachedMediaUrl(filePath) {
+  const t = mediaTickets.get(filePath);
+  return t && t.exp - Date.now() > 60_000 ? t.url : '';
+}
+
 function mediaUrl(filePath) {
-  return `/api/media?p=${encodeURIComponent(filePath)}&t=${encodeURIComponent(appState.token || '')}`;
+  const url = cachedMediaUrl(filePath);
+  if (!url) mediaWanted.add(filePath);
+  return url;
+}
+
+function applyMediaUrls() {
+  document.querySelectorAll('[data-media-path]').forEach((el) => {
+    const url = cachedMediaUrl(el.dataset.mediaPath);
+    if (!url) return;
+    if (el.tagName === 'A') {
+      if (el.getAttribute('href') !== url) el.setAttribute('href', url);
+    } else if (el.getAttribute('src') !== url) {
+      el.setAttribute('src', url);
+    }
+    if ('lightboxSrc' in el.dataset) el.dataset.lightboxSrc = url;
+  });
+}
+
+function hydrateMedia() {
+  if (!mediaWanted.size || mediaHydrating || !appState.token) return;
+  const paths = [...mediaWanted];
+  mediaWanted.clear();
+  mediaHydrating = api('/api/tickets', { method: 'POST', json: { purpose: 'media', paths } })
+    .then(({ tickets }) => {
+      for (const t of tickets || []) {
+        mediaTickets.set(t.path, {
+          url: `/api/media?p=${encodeURIComponent(t.path)}&ticket=${encodeURIComponent(t.ticket)}`,
+          exp: t.exp * 1000,
+        });
+      }
+      applyMediaUrls();
+    })
+    .catch(() => {})
+    .finally(() => {
+      mediaHydrating = null;
+    });
+}
+
+async function exportSession(id) {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/export`, {
+      headers: { Authorization: `Bearer ${appState.token}` },
+    });
+    if (!res.ok) throw new Error(`Export failed (HTTP ${res.status})`);
+    const name = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') || '')?.[1] || `${id}.md`;
+    const href = URL.createObjectURL(await res.blob());
+    const a = Object.assign(document.createElement('a'), { href, download: name });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 10_000);
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 async function api(path, opts = {}) {
@@ -118,6 +183,10 @@ async function api(path, opts = {}) {
   }
   const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && appState.token && path !== '/api/auth') {
+    // Revoked elsewhere (logout everywhere, passphrase change, user blocked).
+    handleSessionEnded();
+  }
   if (!res.ok) {
     const err = new Error(data.error || `HTTP ${res.status}`);
     err.data = data;
@@ -426,15 +495,20 @@ function renderBlockHtml(msgId, idx, b) {
   }
   if (b.type === 'approval') {
     const pending = b.status === 'pending';
+    const elevated = Boolean(b.elevated);
     const statusCls = b.status === 'approved' ? ' is-approved' : b.status === 'rejected' ? ' is-rejected' : '';
-    const statusLabel = b.status === 'approved' ? 'Approved' : b.status === 'rejected' ? 'Declined' : pending ? 'Pending' : b.status;
+    const statusLabel = b.status === 'approved' ? (elevated ? 'Allowed once' : 'Approved') : b.status === 'rejected' ? 'Declined' : pending ? 'Pending' : b.status;
     return (
       `<div class="approval-card${statusCls}">` +
-        `<div class="approval-head"><span>Permission requested</span><span class="approval-status">${esc(statusLabel)}</span></div>` +
+        `<div class="approval-head"><span>${elevated ? 'Allow one blocked action' : 'Permission requested'}</span><span class="approval-status">${esc(statusLabel)}</span></div>` +
         `<pre class="approval-cmd"><code>${esc(b.command)}</code></pre>` +
+        (pending && elevated
+          ? `<p class="approval-note">The agent's sandbox blocked this. Allowing it runs only this action, once, then the agent continues inside its sandbox.</p>`
+          : '') +
         (pending
           ? `<div class="approval-actions">` +
-              `<button class="btn btn-primary" type="button" data-approve="${esc(b.approvalId)}">Approve &amp; continue</button>` +
+              (elevated ? elevationFieldHtml(b.approvalId) : '') +
+              `<button class="btn btn-primary" type="button" data-approve="${esc(b.approvalId)}"${elevated && appState.elevation === 'unavailable' ? ' disabled' : ''}>${elevated ? 'Allow once' : 'Approve &amp; continue'}</button>` +
               `<button class="btn btn-secondary" type="button" data-reject="${esc(b.approvalId)}">Decline</button>` +
             `</div>`
           : b.output ? `<pre class="tool-pre">${esc(b.output)}</pre>` : '') +
@@ -497,15 +571,15 @@ function renderMessageHtml(msg) {
           if (m.kind === 'video') {
             return (
               `<div class="media-card">` +
-                `<video controls playsinline preload="metadata" src="${esc(url)}"></video>` +
-                `<div class="media-caption"><span class="mono">${esc(m.name)}</span><a href="${esc(url)}" download="${esc(m.name)}">Download</a></div>` +
+                `<video controls playsinline preload="metadata" data-media-path="${esc(m.path)}"${url ? ` src="${esc(url)}"` : ''}></video>` +
+                `<div class="media-caption"><span class="mono">${esc(m.name)}</span><a data-media-path="${esc(m.path)}"${url ? ` href="${esc(url)}"` : ''} download="${esc(m.name)}">Download</a></div>` +
               `</div>`
             );
           }
           return (
             `<div class="media-card">` +
-              `<img src="${esc(url)}" alt="${esc(m.name)}" loading="lazy" data-lightbox-src="${esc(url)}" data-lightbox-name="${esc(m.name)}" />` +
-              `<div class="media-caption"><span class="mono">${esc(m.name)}</span><a href="${esc(url)}" download="${esc(m.name)}">Download</a></div>` +
+              `<img data-media-path="${esc(m.path)}"${url ? ` src="${esc(url)}"` : ''} alt="${esc(m.name)}" loading="lazy" data-lightbox-src="${esc(url)}" data-lightbox-name="${esc(m.name)}" />` +
+              `<div class="media-caption"><span class="mono">${esc(m.name)}</span><a data-media-path="${esc(m.path)}"${url ? ` href="${esc(url)}"` : ''} download="${esc(m.name)}">Download</a></div>` +
             `</div>`
           );
         })
@@ -840,7 +914,6 @@ function renderCodeView() {
       const cliEntries = Object.entries(s.agentSessions || {}).filter(([, v]) => Boolean(v));
       const tok = s.totalTokens || 0;
       const tokTxt = tok >= 1000 ? `${(tok / 1000).toFixed(1)}k tok` : `${tok} tok`;
-      const exportUrl = `/api/sessions/${encodeURIComponent(s.id)}/export?t=${encodeURIComponent(appState.token || '')}`;
       const cleanPrev = s.preview ? String(s.preview).replace(/[*_`#]+/g, '').replace(/\s+/g, ' ').trim() : '';
       return (
         `<article class="code-session-row${s.running ? ' is-running' : ''}" data-open-session="${esc(s.id)}">` +
@@ -867,7 +940,7 @@ function renderCodeView() {
             `</div>` +
             `<div class="conn-card-actions">` +
               `<button class="btn btn-secondary btn-sm" type="button" data-diff-session="${esc(s.id)}">Git diff</button>` +
-              `<a class="btn btn-secondary btn-sm" href="${esc(exportUrl)}" download data-no-open="1">Export</a>` +
+              `<button class="btn btn-secondary btn-sm" type="button" data-export-session="${esc(s.id)}" data-no-open="1">Export</button>` +
               `<button class="btn btn-secondary btn-sm" type="button" data-del-session-card="${esc(s.id)}">Delete</button>` +
             `</div>` +
           `</div>` +
@@ -969,7 +1042,15 @@ function renderMessages(forceScroll = false) {
     return;
   }
 
+  const typed = [...container.querySelectorAll('[data-approval-pass]')].filter((el) => el.value);
+  const hadFocus = document.activeElement?.dataset?.approvalPass;
   container.innerHTML = s.messages.map(renderMessageHtml).join('');
+  for (const el of typed) {
+    const fresh = container.querySelector(`[data-approval-pass="${CSS.escape(el.dataset.approvalPass)}"]`);
+    if (fresh) fresh.value = el.value;
+  }
+  if (hadFocus) container.querySelector(`[data-approval-pass="${CSS.escape(hadFocus)}"]`)?.focus();
+  hydrateMedia();
   if (typeof refreshArtifactsFromSession === 'function') refreshArtifactsFromSession();
   if (forceScroll || nearBottom) {
     requestAnimationFrame(() => {
@@ -1437,8 +1518,8 @@ function renderSchedulesAndApprovals() {
         .map(
           (a) =>
             `<div class="list-card">` +
-              `<div><div class="mono" style="font-size:0.84rem">${esc(a.cmd)}</div><div class="picker-option-sub">${esc(a.cwd)}</div></div>` +
-              `<div class="approval-actions"><button class="btn btn-danger btn-sm" type="button" data-approve="${esc(a.id)}">Approve</button><button class="btn btn-secondary btn-sm" type="button" data-reject="${esc(a.id)}">Reject</button></div>` +
+              `<div><div class="mono" style="font-size:0.84rem;white-space:pre-wrap">${esc(a.cmd)}</div><div class="picker-option-sub">${esc(a.cwd)}</div></div>` +
+              `<div class="approval-actions">${a.elevated ? elevationFieldHtml(a.id) : ''}<button class="btn btn-danger btn-sm" type="button" data-approve="${esc(a.id)}">${a.elevated ? 'Allow once' : 'Approve'}</button><button class="btn btn-secondary btn-sm" type="button" data-reject="${esc(a.id)}">Reject</button></div>` +
             `</div>`,
         )
         .join('');
@@ -1461,10 +1542,11 @@ function renderSchedulesAndApprovals() {
 function switchSettingsTab(tab) {
   appState.settingsTab = tab;
   document.querySelectorAll('.seg-tab').forEach((btn) => btn.classList.toggle('is-active', btn.dataset.stab === tab));
-  for (const t of ['orchestrator', 'schedules', 'admin']) {
+  for (const t of ['orchestrator', 'schedules', 'admin', 'account']) {
     const el = $(`spanel-${t}`);
     if (el) el.hidden = t !== tab;
   }
+  if (tab === 'account') refreshAccountSessions();
   if (tab === 'orchestrator') Promise.all([refreshConnections(), refreshUsage()]).then(renderOrchestratorView);
   if (tab === 'schedules') refreshSchedulesAndApprovals();
   if (tab === 'admin') refreshAdmin();
@@ -1616,6 +1698,65 @@ async function selectSession(id, { openView = true } = {}) {
   closeDrawer();
 }
 
+// Elevated actions (a step the agent's sandbox blocked) need a fresh
+// confirmation: the admin passphrase, or freshly signed Telegram data.
+function elevationFieldHtml(id) {
+  if (appState.elevation === 'password') {
+    return `<input class="approval-pass mono" type="password" data-approval-pass="${esc(id)}" placeholder="Virelia passphrase" autocomplete="current-password" aria-label="Virelia passphrase" />`;
+  }
+  if (appState.elevation === 'unavailable') {
+    return `<span class="approval-note">Set VIRELIA_ADMIN_PASSWORD to allow actions outside the sandbox.</span>`;
+  }
+  return '';
+}
+
+async function resolveApproval(id, approve, scope = document) {
+  const body = {};
+  if (approve) {
+    const pass = scope.querySelector(`[data-approval-pass="${CSS.escape(id)}"]`);
+    if (pass) {
+      if (!pass.value.trim()) {
+        pass.focus();
+        showToast('Enter your Virelia passphrase to allow this action.');
+        return false;
+      }
+      body.password = pass.value;
+    }
+    if (appState.elevation === 'telegram' && tg?.initData) body.initData = tg.initData;
+  }
+  try {
+    await api(`/api/approvals/${encodeURIComponent(id)}/${approve ? 'approve' : 'reject'}`, { method: 'POST', json: body });
+    showToast(approve ? 'Approved' : 'Declined');
+    return true;
+  } catch (err) {
+    showToast(err.message);
+    return false;
+  }
+}
+
+async function refreshAccountSessions() {
+  const el = $('account-sessions');
+  if (!el) return;
+  try {
+    const { sessions } = await api('/api/auth/sessions');
+    const fmt = (sec) => new Date(sec * 1000).toLocaleString();
+    el.innerHTML = (sessions || []).length
+      ? sessions
+          .map(
+            (x) =>
+              `<div class="list-card"><div>` +
+                `<div style="font-weight:600">${esc(x.method)}${x.current ? ' · this device' : ''}</div>` +
+                `<div class="picker-option-sub">Signed in ${esc(fmt(x.createdAt))} · last used ${esc(fmt(x.lastSeenAt))}</div>` +
+                `<div class="picker-option-sub mono">${esc(x.ua || '')}</div>` +
+              `</div></div>`,
+          )
+          .join('')
+      : `<div class="empty-inline">No active sessions.</div>`;
+  } catch (err) {
+    el.innerHTML = `<div class="empty-inline">${esc(err.message)}</div>`;
+  }
+}
+
 async function refreshSchedulesAndApprovals() {
   const [sData, aData] = await Promise.all([api('/api/schedules'), api('/api/approvals')]);
   appState.schedules = sData.schedules || [];
@@ -1623,13 +1764,35 @@ async function refreshSchedulesAndApprovals() {
   renderSchedulesAndApprovals();
 }
 
-function connectSSE() {
+// EventSource cannot send headers, so each (re)connect fetches a fresh
+// single-use ticket that is only valid for /api/events for 60 seconds.
+let sseRetryTimer = null;
+let sseBackoff = 1500;
+async function connectSSE() {
+  clearTimeout(sseRetryTimer);
   if (appState.eventSource) appState.eventSource.close();
+  appState.eventSource = null;
   const pill = $('conn-pill');
-  const es = new EventSource(`/api/events?t=${encodeURIComponent(appState.token)}`);
+  const retry = () => {
+    pill.classList.add('is-offline');
+    pill.querySelector('.conn-label').textContent = 'Reconnecting';
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = setTimeout(() => connectSSE(), sseBackoff);
+    sseBackoff = Math.min(sseBackoff * 1.6, 15_000);
+  };
+  if (!appState.token) return;
+  let ticket;
+  try {
+    ({ ticket } = await api('/api/tickets', { method: 'POST', json: { purpose: 'events' } }));
+  } catch (err) {
+    if (err.status === 401) return; // api() already returned to the sign-in screen
+    return retry();
+  }
+  const es = new EventSource(`/api/events?ticket=${encodeURIComponent(ticket)}`);
   appState.eventSource = es;
 
   es.addEventListener('connected', () => {
+    sseBackoff = 1500;
     const reconnect = pill.classList.contains('is-offline');
     if (reconnect) refreshConnections().catch(err => showToast(err.message));
     if ((reconnect || appState.activeSession?.running) && appState.activeSessionId)
@@ -1638,8 +1801,10 @@ function connectSSE() {
     pill.querySelector('.conn-label').textContent = 'Live';
   });
   es.onerror = () => {
-    pill.classList.add('is-offline');
-    pill.querySelector('.conn-label').textContent = 'Reconnecting';
+    // The ticket was single-use: reconnect with a new one instead of letting
+    // EventSource retry the old URL.
+    es.close();
+    if (appState.eventSource === es) retry();
   };
   es.addEventListener('session_updated', (ev) => {
     const summary = JSON.parse(ev.data);
@@ -1945,7 +2110,6 @@ function openSessionInfo() {
     : isSess
       ? `<div class="empty-inline">No native CLI sessions captured yet in this workspace session.</div>`
       : '';
-  const exportUrl = `/api/sessions/${encodeURIComponent(s.id)}/export?t=${encodeURIComponent(appState.token || '')}`;
   const srv = getServerById(s.serverId);
   const html =
     (isSess
@@ -1954,7 +2118,7 @@ function openSessionInfo() {
     listHtml +
     `<div class="form-actions" style="flex-wrap:wrap;margin-top:6px">` +
       (isSess ? `<button class="btn btn-secondary btn-sm" type="button" id="btn-view-diff">Git diff</button>` : '') +
-      `<a class="btn btn-secondary btn-sm" href="${esc(exportUrl)}" download>Export .md</a>` +
+      `<button class="btn btn-secondary btn-sm" type="button" data-export-session="${esc(s.id)}">Export .md</button>` +
       `<button class="btn btn-secondary btn-sm" type="button" id="btn-compact-session">Compact</button>` +
     `</div>` +
     (isSess
@@ -2098,7 +2262,18 @@ function applyTheme(theme) {
 async function bootAuthorizedSession() {
   $('auth-gate').hidden = true;
   const [me, dirsData] = await Promise.all([api('/api/me'), api('/api/dirs')]);
+  if (me.vaultError) {
+    // Encrypted settings are locked (wrong or missing vault key). Nothing was
+    // overwritten server-side; show the operator message instead of booting.
+    $('auth-title').textContent = 'Settings vault locked';
+    $('auth-message').textContent = me.vaultError;
+    if ($('password-form')) $('password-form').hidden = true;
+    $('invite-form').hidden = true;
+    $('auth-gate').hidden = false;
+    return;
+  }
   appState.user = me.user;
+  appState.elevation = me.elevation || 'unavailable';
   appState.botUsername = me.botUsername || '';
   appState.presets = me.presets || [];
   appState.localPresets = me.localPresets || [];
@@ -2119,14 +2294,35 @@ async function bootAuthorizedSession() {
   }
 }
 
-async function authenticateAndBoot(inviteCode = '', password = '') {
-  $('auth-gate').hidden = true;
-  const hashToken = window.location.hash.match(/token=([^&]+)/);
-  const hashInvite = window.location.hash.match(/invite=([^&]+)/);
-  if (hashToken) {
-    localStorage.setItem('virelia_token', decodeURIComponent(hashToken[1]));
-    history.replaceState(null, '', window.location.pathname);
+function handleSessionEnded(message = 'Your session has ended. Sign in again.') {
+  if (appState.eventSource) appState.eventSource.close();
+  appState.eventSource = null;
+  clearTimeout(sseRetryTimer);
+  appState.token = null;
+  localStorage.removeItem('virelia_token');
+  sessionStorage.removeItem('agent_hub_token');
+  mediaTickets.clear();
+  return authenticateAndBoot('', '', message);
+}
+
+async function signOut(everywhere = false) {
+  try {
+    await api(everywhere ? '/api/auth/logout-all' : '/api/auth/logout', { method: 'POST' });
+  } catch {
+    // Already signed out server-side; clear locally anyway.
   }
+  await handleSessionEnded(everywhere ? 'Signed out on every device.' : 'Signed out.');
+}
+
+async function authenticateAndBoot(inviteCode = '', password = '', notice = '') {
+  $('auth-gate').hidden = true;
+  $('auth-title').textContent = 'Welcome to Virelia';
+  // One-time sign-in links carry #login=<ticket>; it is exchanged for a
+  // session once and removed from the address bar immediately.
+  const hashLogin = window.location.hash.match(/login=([^&]+)/);
+  const loginTicket = hashLogin ? decodeURIComponent(hashLogin[1]) : '';
+  const hashInvite = window.location.hash.match(/invite=([^&]+)/);
+  if (hashLogin) history.replaceState(null, '', window.location.pathname);
   if (hashInvite && !inviteCode) {
     inviteCode = decodeURIComponent(hashInvite[1]);
     history.replaceState(null, '', window.location.pathname);
@@ -2137,8 +2333,17 @@ async function authenticateAndBoot(inviteCode = '', password = '') {
 
   try {
     let authRes;
+    if (notice && !password) throw new Error(notice);
     if (password) {
       authRes = await api('/api/auth', { method: 'POST', json: { password } });
+    } else if (loginTicket) {
+      try {
+        authRes = await api('/api/auth', { method: 'POST', json: { loginTicket } });
+      } catch (err) {
+        // A reused link should not sign out a device that already has a session.
+        if (!savedToken) throw err;
+        authRes = await api('/api/auth', { method: 'POST', json: { token: savedToken } });
+      }
     } else if (initData) {
       authRes = await api('/api/auth', { method: 'POST', json: { initData, inviteCode } });
     } else if (savedToken) {
@@ -2277,6 +2482,16 @@ function bindEvents() {
     }
   });
   $('btn-retry-auth').addEventListener('click', () => authenticateAndBoot($('invite-code-input').value.trim()));
+  $('btn-sign-out')?.addEventListener('click', () => signOut(false));
+  $('btn-sign-out-all')?.addEventListener('click', () => {
+    if (confirm('Sign out on every device, including this one?')) signOut(true);
+  });
+  document.addEventListener('click', (e) => {
+    const exp = e.target.closest('[data-export-session]');
+    if (!exp) return;
+    e.preventDefault();
+    exportSession(exp.dataset.exportSession);
+  });
   $('password-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const pw = $('auth-password-input').value.trim();
@@ -2691,15 +2906,11 @@ function bindEvents() {
     }
     const approveBtn = e.target.closest('[data-approve]');
     if (approveBtn) {
-      await api(`/api/approvals/${encodeURIComponent(approveBtn.dataset.approve)}/approve`, { method: 'POST' });
-      showToast('Command approved');
+      await resolveApproval(approveBtn.dataset.approve, true, approveBtn.closest('.approval-card') || document);
       return;
     }
     const rejectBtn = e.target.closest('[data-reject]');
-    if (rejectBtn) {
-      await api(`/api/approvals/${encodeURIComponent(rejectBtn.dataset.reject)}/reject`, { method: 'POST' });
-      showToast('Command rejected');
-    }
+    if (rejectBtn) await resolveApproval(rejectBtn.dataset.reject, false);
   });
 
   $('lightbox-close').addEventListener('click', () => $('lightbox-dialog').close());
@@ -3772,6 +3983,7 @@ function bindEvents() {
   let sessionArtifacts = [];
   let activeArtifactIdx = 0;
   let artifactViewMode = 'code';
+  let artifactPreviewHtml = '';
   const EXT_MAP = { html: 'html', htm: 'html', svg: 'svg', js: 'js', javascript: 'js', ts: 'ts', py: 'py', python: 'py', css: 'css', json: 'json', md: 'md', markdown: 'md', bash: 'sh', sh: 'sh', rs: 'rs', sql: 'sql' };
 
   function renderArtifactPane() {
@@ -3814,9 +4026,9 @@ function bindEvents() {
     if (artifactViewMode === 'preview' && canPreview) {
       codeWrap.hidden = true;
       frame.hidden = false;
-      frame.srcdoc = art.lang === 'svg'
+      showArtifactPreview(frame, art.lang === 'svg'
         ? `<!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#110d19">${art.code}</body></html>`
-        : art.code;
+        : art.code);
     } else {
       frame.hidden = true;
       codeWrap.hidden = false;
@@ -3824,6 +4036,22 @@ function bindEvents() {
       $('artifact-gutter').textContent = lines.map((_, i) => i + 1).join('\n');
       $('artifact-code').innerHTML = highlightCode(art.code, art.lang);
     }
+  }
+
+  // The preview runs in /artifact-frame.html inside a sandboxed iframe
+  // (allow-scripts only, so an opaque origin). It has its own CSP that lets
+  // artifact HTML run inline scripts, which the app's strict CSP would block
+  // in a srcdoc frame. The HTML is handed over by postMessage once the frame
+  // says it is ready.
+  window.addEventListener('message', (e) => {
+    const frame = $('artifact-frame');
+    if (!frame || e.source !== frame.contentWindow || e.data?.type !== 'virelia-artifact-ready') return;
+    frame.contentWindow.postMessage({ type: 'virelia-artifact', html: artifactPreviewHtml }, '*');
+  });
+  function showArtifactPreview(frame, html) {
+    artifactPreviewHtml = html;
+    frame.removeAttribute('srcdoc');
+    frame.src = `/artifact-frame.html?r=${Date.now()}`;
   }
 
   window.refreshArtifactsFromSession = function refreshArtifactsFromSession() {
@@ -3980,18 +4208,11 @@ function bindEvents() {
   });
   $('approvals-list').addEventListener('click', async (e) => {
     const approveBtn = e.target.closest('[data-approve]');
-    if (approveBtn) {
-      await api(`/api/approvals/${encodeURIComponent(approveBtn.dataset.approve)}/approve`, { method: 'POST' });
-      await refreshSchedulesAndApprovals();
-      showToast('Command approved');
-      return;
-    }
     const rejectBtn = e.target.closest('[data-reject]');
-    if (rejectBtn) {
-      await api(`/api/approvals/${encodeURIComponent(rejectBtn.dataset.reject)}/reject`, { method: 'POST' });
-      await refreshSchedulesAndApprovals();
-      showToast('Command rejected');
-    }
+    if (!approveBtn && !rejectBtn) return;
+    const btn = approveBtn || rejectBtn;
+    await resolveApproval(approveBtn ? approveBtn.dataset.approve : rejectBtn.dataset.reject, Boolean(approveBtn), btn.closest('.list-card') || document);
+    await refreshSchedulesAndApprovals().catch(() => {});
   });
 }
 

@@ -1,14 +1,27 @@
-import {readFileSync, mkdirSync} from 'node:fs';
+import {mkdirSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn, spawnSync} from 'node:child_process';
-import {issueAppToken} from './webapp-server.mjs';
+import {issueLoginTicket} from './auth.mjs';
+import {readHubKeys} from './vault.mjs';
 
+// Usage: node open-local.mjs [--print] <dataDir>
+// Mints a one-time sign-in link (valid 2 minutes, usable once) from the hub's
+// signing key. With --print the link is written to this terminal only, for
+// headless installs; it is never logged by the service.
 const here = dirname(fileURLToPath(import.meta.url));
-const dataDir = process.argv[2];
-const {authSecret} = JSON.parse(readFileSync(join(dataDir, '.standalone-auth.json'), 'utf8'));
-const token = issueAppToken('local-admin', authSecret);
-const url = 'http://127.0.0.1:8788/#token=' + token;
+const args = process.argv.slice(2);
+const printOnly = args[0] === '--print';
+const dataDir = printOnly ? args[1] : args[0];
+const keys = readHubKeys(dataDir);
+if (!keys) throw new Error(`Virelia keys not found in ${dataDir}; start the service first.`);
+const localUrl = `http://127.0.0.1:${process.env.WEBAPP_PORT || 8788}`;
+const baseUrl = ((printOnly && process.env.WEBAPP_URL) || localUrl).replace(/\/+$/, '');
+const url = `${baseUrl}/#login=${encodeURIComponent(issueLoginTicket('local-admin', keys.signingKey))}`;
+if (printOnly) {
+  console.log(url);
+  process.exit(0);
+}
 
 // Prefer native frameless GTK3 + WebKit2 desktop shell (Claude Desktop look, zero Chrome chrome)
 const desktopScript = join(here, 'virelia-desktop.py');
@@ -19,13 +32,17 @@ const probeWebkit = spawnSync(
 );
 
 if (probeWebkit.status === 0) {
-  const child = spawn('python3', [desktopScript, url, dataDir], {
+  // The link goes over stdin, not argv, so it never shows up in `ps`.
+  const child = spawn('python3', [desktopScript, '-', dataDir], {
     detached: true,
-    stdio: 'ignore',
+    stdio: ['pipe', 'ignore', 'ignore'],
   });
+  child.stdin.end(`${url}\n`);
   child.unref();
 } else {
-  // Fallback to standalone browser app mode if GTK3/WebKit2 is unavailable
+  // Fallback to standalone browser app mode if GTK3/WebKit2 is unavailable. The
+  // browser needs the link on its command line; it is single-use and expires
+  // within two minutes.
   const appProfile = join(dataDir, 'desktop-app-profile');
   mkdirSync(appProfile, {recursive: true, mode: 0o700});
   const browsers = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'brave-browser'];

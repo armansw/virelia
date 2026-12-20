@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Preview</title></head>
+<body>
+<script>
+// Artifact preview host. Loaded in a sandboxed iframe (opaque origin: no
+// access to the app, its storage or its tokens) with its own, looser CSP so
+// model-written HTML can run inline scripts. The app posts the HTML once.
+window.addEventListener('message', function onMessage(e) {
+  if (e.source !== window.parent || !e.data || e.data.type !== 'virelia-artifact') return;
+  window.removeEventListener('message', onMessage);
+  document.open();
+  document.write(String(e.data.html || ''));
+  document.close();
+});
+window.parent.postMessage({ type: 'virelia-artifact-ready' }, '*');
+</script>
+</body></html>

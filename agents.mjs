@@ -1,4 +1,5 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
+import { assertOutboundAllowed, connAllowsPrivate, guardedLookup } from './netguard.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
@@ -11,10 +12,157 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_CWD = process.env.AGENT_HUB_CWD || '/root';
-// 0 = unlimited runtime (agents work as long as needed with live checkpoints).
-// Set AGENT_TIMEOUT_MS to a positive integer if you ever want a hard cap.
-const TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || 0);
+// Hard cap on one agent run (default 2 hours) and on silence (default 30 min
+// with no output at all). Long jobs keep checkpointing while they print; a
+// hung CLI no longer holds memory and processes forever on a small box.
+// Set either to 0 to disable that limit explicitly.
+function envMs(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+const TIMEOUT_MS = envMs('AGENT_TIMEOUT_MS', 2 * 60 * 60_000);
+const IDLE_TIMEOUT_MS = envMs('AGENT_IDLE_TIMEOUT_MS', 30 * 60_000);
 const MAX_BUFFER = 10 * 1024 * 1024;
+// Per-stream cap for raw stdout/stderr kept in memory (the tail is kept).
+const STREAM_CAP = 4 * 1024 * 1024;
+const KILL_GRACE_MS = 5_000;
+
+/** Append to a buffer and keep only its last `cap` characters. */
+export function appendCapped(buf, chunk, cap = STREAM_CAP) {
+  const next = buf + chunk;
+  return next.length > cap ? next.slice(-cap) : next;
+}
+
+const liveGroups = new Set();
+process.once('exit', () => {
+  for (const pid of liveGroups) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {}
+  }
+});
+
+/**
+ * Kill a child spawned with `detached: true` together with everything it
+ * started (its process group): SIGTERM first, SIGKILL after a grace period.
+ */
+export function killTree(child, graceMs = KILL_GRACE_MS) {
+  if (!child || !child.pid) return;
+  const send = (sig) => {
+    try {
+      process.kill(-child.pid, sig);
+      return true;
+    } catch {
+      try {
+        child.kill(sig);
+      } catch {}
+      return false;
+    }
+  };
+  send('SIGTERM');
+  const t = setTimeout(() => {
+    send('SIGKILL');
+    liveGroups.delete(child.pid);
+  }, graceMs);
+  t.unref?.();
+}
+
+function trackGroup(child) {
+  if (!child?.pid) return;
+  liveGroups.add(child.pid);
+  child.once('close', () => {
+    // The leader exited; make sure nothing it left behind keeps running.
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {}
+    liveGroups.delete(child.pid);
+  });
+}
+
+/**
+ * execFile replacement: runs `bin args` in its own process group with a
+ * timeout, output caps and abort support, and kills the whole group (not just
+ * the direct child) on timeout or cancel. Resolves {stdout, stderr}; rejects
+ * with an Error carrying stdout, stderr, code and killed like execFile does.
+ */
+export function runProcess(bin, args, { cwd, env, timeoutMs = 120_000, maxBuffer = 4 * 1024 * 1024, signal, graceMs = KILL_GRACE_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      return reject(err);
+    }
+    let child;
+    try {
+      child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    } catch (err) {
+      return reject(err);
+    }
+    trackGroup(child);
+    let stdout = '';
+    let stderr = '';
+    let killedFor = null;
+    let done = false;
+    const stop = (why) => {
+      if (killedFor) return;
+      killedFor = why;
+      killTree(child, graceMs);
+    };
+    child.stdout.on('data', (c) => {
+      stdout += c.toString('utf8');
+      if (stdout.length > maxBuffer) {
+        stdout = stdout.slice(0, maxBuffer);
+        stop('maxBuffer');
+      }
+    });
+    child.stderr.on('data', (c) => {
+      stderr += c.toString('utf8');
+      if (stderr.length > maxBuffer) {
+        stderr = stderr.slice(0, maxBuffer);
+        stop('maxBuffer');
+      }
+    });
+    const timer = timeoutMs > 0 ? setTimeout(() => stop('timeout'), timeoutMs) : null;
+    const onAbort = () => stop('abort');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const settle = (err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      } else resolve({ stdout, stderr });
+    };
+    child.on('error', (err) => settle(err));
+    child.on('close', (code, sig) => {
+      if (killedFor) {
+        const msg =
+          killedFor === 'timeout'
+            ? `Command timed out after ${Math.round(timeoutMs / 1000)}s`
+            : killedFor === 'maxBuffer'
+              ? `Command output exceeded ${maxBuffer} bytes`
+              : 'The operation was aborted';
+        const err = new Error(msg);
+        err.killed = true;
+        err.signal = sig;
+        err.code = killedFor === 'abort' ? 'ABORT_ERR' : killedFor === 'maxBuffer' ? 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' : 'ETIMEDOUT';
+        if (killedFor === 'abort') err.name = 'AbortError';
+        return settle(err);
+      }
+      if (code === 0) return settle(null);
+      const err = new Error(`Command failed with exit code ${code}${sig ? ` (${sig})` : ''}`);
+      err.code = code;
+      err.signal = sig;
+      settle(err);
+    });
+  });
+}
 
 const NATIVE_FETCH = globalThis.fetch;
 
@@ -23,7 +171,13 @@ const NATIVE_FETCH = globalThis.fetch;
  * Aborts cleanly only when `signal` is aborted by the user.
  * Falls back to `globalThis.fetch` when `fetch` is mocked (e.g. unit tests).
  */
-function longStreamPost(rawUrl, { headers = {}, body = '', signal } = {}) {
+// Literal-address checks always; DNS-resolved checks when the real network
+// stack is in use (tests that stub fetch never resolve names).
+function guardUrl(rawUrl, allowPrivate) {
+  return assertOutboundAllowed(rawUrl, { allowPrivate, resolve: globalThis.fetch === NATIVE_FETCH });
+}
+
+function longStreamPost(rawUrl, { headers = {}, body = '', signal, allowPrivate = false } = {}) {
   if (globalThis.fetch !== NATIVE_FETCH) {
     return globalThis.fetch(rawUrl, {
       redirect: 'error',
@@ -46,6 +200,8 @@ function longStreamPost(rawUrl, { headers = {}, body = '', signal } = {}) {
           'Content-Length': Buffer.byteLength(body, 'utf8'),
         },
         timeout: 0,
+        // Re-checks the address actually connected to (DNS rebinding).
+        lookup: guardedLookup(allowPrivate),
       },
       (res) => {
         res.setTimeout(0);
@@ -101,10 +257,38 @@ const EXTRA_PATHS = [
   `${process.env.HOME || ''}/.local/bin`,
   `${process.env.HOME || ''}/.grok/bin`,
 ].filter(Boolean);
-export const AGENT_ENV = {
-  ...process.env,
-  PATH: [...EXTRA_PATHS, process.env.PATH || ''].filter(Boolean).join(':'),
-};
+// Agents and model-driven commands get an explicit environment allowlist, never
+// the hub's own process.env (bot token, vault secrets, bridge tokens, ...).
+const BASE_ENV_KEYS = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TERM', 'COLORTERM', 'TZ', 'TMPDIR',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+];
+// Only for the owner's own CLI runs (the owner's provider credentials and
+// desktop session), never for members.
+const OWNER_ENV_KEYS = [
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'XAI_API_KEY',
+  'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS',
+  'DISPLAY', 'WAYLAND_DISPLAY',
+];
+const OWNER_ENV_PREFIXES = ['CLAUDE_CODE_', 'CODEX_', 'GROK_'];
+
+export function buildAgentEnv(source = process.env, { owner = true } = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (v === undefined) continue;
+    const allowed =
+      BASE_ENV_KEYS.includes(k) ||
+      k.startsWith('LC_') ||
+      (owner && (OWNER_ENV_KEYS.includes(k) || OWNER_ENV_PREFIXES.some((p) => k.startsWith(p))));
+    if (allowed) env[k] = v;
+  }
+  env.PATH = [...EXTRA_PATHS, source.PATH || ''].filter(Boolean).join(':');
+  return env;
+}
+
+export const AGENT_ENV = buildAgentEnv(process.env, { owner: true });
 
 export const MODEL_TIERS = {
   grok: {
@@ -361,6 +545,7 @@ function ensureAcc(acc) {
   if (!acc.tokens) acc.tokens = { input: 0, output: 0, cached: 0 };
   if (acc.model === undefined) acc.model = null;
   if (acc._activeIdx === undefined) acc._activeIdx = -1;
+  if (!Array.isArray(acc.denials)) acc.denials = [];
   return acc;
 }
 
@@ -456,6 +641,12 @@ export function parseGrokStreamLine(line, acc) {
     }
   } else if (obj.type === 'result') {
     if (typeof obj.result === 'string' && obj.result.trim()) acc.final = obj.result.trim();
+    // Structured record from the CLI harness of tool calls it refused to run.
+    if (Array.isArray(obj.permission_denials)) {
+      for (const d of obj.permission_denials) {
+        if (d && typeof d.tool_name === 'string') acc.denials.push({ tool: d.tool_name, input: d.tool_input || {} });
+      }
+    }
     const u = obj.usage || {};
     if (u.input_tokens || u.output_tokens) {
       acc.tokens = {
@@ -535,6 +726,11 @@ export function parseCodexJsonLine(line, acc) {
         block.output = out.slice(0, 16_000);
         block.isError = typeof it.exit_code === 'number' && it.exit_code !== 0;
         block.status = block.isError ? 'error' : 'done';
+        if (it.status === 'declined' && it.command) {
+          acc.denials.push({ tool: 'bash', input: { command: it.command } });
+          block.isError = true;
+          block.status = 'error';
+        }
       }
     } else if (it.type === 'file_change' || it.type === 'mcp_tool_call' || it.type === 'web_search') {
       const id = it.id || `${it.type}-${acc.blocks.length}`;
@@ -596,7 +792,35 @@ function createTempSshKey(privateKey) {
   return keyPath;
 }
 
-function buildSshArgs(server, keyPath) {
+const SSH_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const SSH_IPV6_RE = /^[0-9A-Fa-f:]+$/;
+
+export function isValidSshName(value, { host = false } = {}) {
+  const v = String(value || '');
+  if (!v || v.startsWith('-') || v.length > 253) return false;
+  return SSH_NAME_RE.test(v) || (host && v.includes(':') && SSH_IPV6_RE.test(v));
+}
+
+// `server.requireKey` is set for servers owned by members: they must bring
+// their own key and may never fall back to the service user's ~/.ssh
+// identities or ssh-agent.
+export function assertSshTarget(server, hasKey) {
+  const username = String(server.username || 'root');
+  const host = String(server.host || '');
+  const port = Number(server.port || 22);
+  if (!isValidSshName(username)) throw new Error(`Invalid SSH username: ${JSON.stringify(username)}`);
+  if (!isValidSshName(host, { host: true })) throw new Error(`Invalid SSH host: ${JSON.stringify(host)}`);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid SSH port: ${server.port}`);
+  if (!hasKey && server.requireKey) {
+    throw new Error('This server has no SSH key. Generate or paste a key for it in Connections → Servers.');
+  }
+  return { username, host, port };
+}
+
+const hasPrivateKey = (server) => Boolean(server?.privateKey && String(server.privateKey).trim());
+
+export function buildSshArgs(server, keyPath) {
+  const { username, host, port } = assertSshTarget(server, Boolean(keyPath));
   return [
     '-o',
     'BatchMode=yes',
@@ -607,28 +831,30 @@ function buildSshArgs(server, keyPath) {
     '-o',
     'ServerAliveInterval=20',
     '-p',
-    String(server.port || 22),
-    ...(keyPath ? ['-i', keyPath] : []),
-    `${server.username || 'root'}@${server.host}`,
+    String(port),
+    ...(keyPath ? ['-i', keyPath, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none'] : []),
+    '--',
+    `${username}@${host}`,
   ];
 }
 
 export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeoutMs = 120_000, signal } = {}) {
   const isRemote = server && server.type === 'ssh' && server.host;
   if (!isRemote) {
-    return execFileAsync('bash', ['-lc', bashCmd], {
+    return runProcess('bash', ['-lc', bashCmd], {
       cwd: existsSync(cwd) ? cwd : DEFAULT_CWD,
       env: AGENT_ENV,
-      timeout: timeoutMs,
+      timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       signal,
     });
   }
+  assertSshTarget(server, hasPrivateKey(server)); // before a key file is written
   const keyPath = createTempSshKey(server.privateKey);
   try {
     const remoteScript = `${REMOTE_PATH_EXPORT}; cd ${shellQuote(cwd || server.defaultCwd || '/root')} 2>/dev/null || cd ~; ${bashCmd}`;
-    return await execFileAsync('ssh', [...buildSshArgs(server, keyPath), remoteScript], {
-      timeout: timeoutMs,
+    return await runProcess('ssh', [...buildSshArgs(server, keyPath), remoteScript], {
+      timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       signal,
     });
@@ -696,11 +922,13 @@ export async function bootstrapServer(server) {
   }
 }
 
-function envForCliHome(cliHome) {
-  if (!cliHome || cliHome === '/root') return AGENT_ENV;
+// The owner's CLI home is /root, the desktop user's HOME or AGENT_HUB_CWD;
+// members always get <hubDir>/users/<id>/home and a reduced environment.
+export function envForCliHome(cliHome) {
+  if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME || cliHome === DEFAULT_CWD) return AGENT_ENV;
   mkdirSync(cliHome, { recursive: true });
   return {
-    ...AGENT_ENV,
+    ...buildAgentEnv(process.env, { owner: false }),
     HOME: cliHome,
     CODEX_HOME: join(cliHome, '.codex'),
     XDG_CONFIG_HOME: join(cliHome, '.config'),
@@ -737,10 +965,25 @@ export function hasRepetitionLoop(text) {
   return false;
 }
 
-export function detectApprovalBlocked(text) {
-  const s = String(text || '');
-  if (!s) return false;
-  return /\bapproval\b(?:\s+\w+){0,3}\s+(?:rejected|denied|blocked|failed|refused|required)|\brequires?\s+(?:\w+\s+){0,3}approval\b|\bblocked\s+by\s+(?:sandbox|approval|permission)\b|\boutside\s+the\s+(?:workspace|sandbox)\s+write\b/i.test(s);
+// Turn the CLI's structured denial records into the concrete actions Virelia
+// can perform once on the user's behalf. Agent prose is never consulted, so
+// text in a file or web page cannot raise an elevation request.
+export function extractBlockedActions(res) {
+  const out = [];
+  for (const d of res?.denials || []) {
+    const tool = String(d.tool || '').toLowerCase();
+    const input = d.input && typeof d.input === 'object' ? d.input : {};
+    const path = String(input.file_path || input.path || '');
+    if (['bash', 'shell', 'run_shell_command', 'run_command'].includes(tool) && typeof (input.command ?? input.cmd) === 'string') {
+      const command = String(input.command ?? input.cmd).trim();
+      if (command) out.push({ type: 'bash', command });
+    } else if (['write', 'write_file', 'create_file'].includes(tool) && path && typeof input.content === 'string') {
+      out.push({ type: 'write', path, content: input.content });
+    } else if (['edit', 'edit_file', 'str_replace'].includes(tool) && path && typeof input.old_string === 'string' && typeof input.new_string === 'string') {
+      out.push({ type: 'edit', path, oldString: input.old_string, newString: input.new_string, replaceAll: Boolean(input.replace_all) });
+    }
+  }
+  return out;
 }
 
 function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess } = {}) {
@@ -753,6 +996,13 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
   if (resolved.model === 'CLI default') resolved.model = undefined;
   const cliArgs = runner.args(prompt.startsWith('-') ? ' ' + prompt : prompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort, dangerFullAccess });
 
+  if (isRemote) {
+    try {
+      assertSshTarget(server, hasPrivateKey(server));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const keyPath = isRemote ? createTempSshKey(server.privateKey) : null;
@@ -767,13 +1017,17 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
             ...buildSshArgs(server, keyPath),
             `${REMOTE_PATH_EXPORT}; mkdir -p ${shellQuote(cwd)} && cd ${shellQuote(cwd)} && ${runner.bin} ${cliArgs.map(shellQuote).join(' ')}`,
           ],
-          { env: AGENT_ENV, stdio: ['ignore', 'pipe', 'pipe'] },
+          // Only the local ssh client runs here; it forwards no environment.
+          { stdio: ['ignore', 'pipe', 'pipe'], detached: true },
         )
       : spawn(runner.bin, cliArgs, {
           cwd,
           env: envForCliHome(cliHome),
           stdio: ['ignore', 'pipe', 'pipe'],
+          // Own process group so cancel/timeout also stops whatever the CLI started.
+          detached: true,
         });
+    trackGroup(child);
 
     let stdout = '';
     let stderr = '';
@@ -788,6 +1042,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
       blocks: [],
       tokens: { input: 0, output: 0, cached: 0 },
       _activeIdx: -1,
+      denials: [],
     };
     const lineParser = runner.parser === 'codex' ? parseCodexJsonLine : runner.parser === 'claude' ? parseGrokStreamLine : null;
     let settled = false;
@@ -805,6 +1060,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       cleanupKey();
       if (signal) signal.removeEventListener('abort', onAbort);
       const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
@@ -835,6 +1091,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
           tokens: streamAcc.tokens,
           elapsedSec,
           sessionId: streamAcc.sessionId,
+          denials: streamAcc.denials,
         });
         return;
       }
@@ -859,13 +1116,17 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
 
     const append = (chunk, isErr) => {
       const s = chunk.toString('utf8');
-      if (isErr) stderr += s;
-      else stdout += s;
+      armIdle();
+      if (isErr) stderr = appendCapped(stderr, s);
+      else stdout = appendCapped(stdout, s);
 
       if (lineParser && !isErr) {
         lineBuf += s;
         const lines = lineBuf.split('\n');
         lineBuf = lines.pop() ?? '';
+        // A single unterminated line can't grow without bound either.
+        if (lineBuf.length > MAX_BUFFER) lineBuf = '';
+        if (streamAcc.trace.length > MAX_BUFFER) streamAcc.trace = streamAcc.trace.slice(-MAX_BUFFER);
         for (const line of lines) {
           if (line.trim()) lineParser(line.trim(), streamAcc);
         }
@@ -883,13 +1144,23 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
 
     const timer = TIMEOUT_MS > 0
       ? setTimeout(() => {
-          child.kill('SIGTERM');
-          finish(false, 'Timed out');
+          killTree(child);
+          finish(false, `Timed out after ${Math.round(TIMEOUT_MS / 60_000)} min (AGENT_TIMEOUT_MS).`);
         }, TIMEOUT_MS)
       : null;
+    let idleTimer = null;
+    function armIdle() {
+      if (!(IDLE_TIMEOUT_MS > 0) || settled) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        killTree(child);
+        finish(false, `Stopped: no output for ${Math.round(IDLE_TIMEOUT_MS / 60_000)} min (AGENT_IDLE_TIMEOUT_MS).`);
+      }, IDLE_TIMEOUT_MS);
+    }
+    armIdle();
 
     const onAbort = () => {
-      child.kill('SIGTERM');
+      killTree(child);
       finish(false, '', true);
     };
     if (signal) {
@@ -1285,9 +1556,11 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       };
       if (conn.apiKey) headers['x-api-key'] = conn.apiKey;
 
+      await guardUrl(url, connAllowsPrivate(conn));
       const res = await longStreamPost(url, {
         headers,
         signal,
+        allowPrivate: connAllowsPrivate(conn),
         body: JSON.stringify({
           model,
           max_tokens: 16384,
@@ -1378,9 +1651,11 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       const agyEffort = isAgy && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking || '').toLowerCase())
         ? String(thinking).toLowerCase()
         : undefined;
+      await guardUrl(url, connAllowsPrivate(conn));
       const res = await longStreamPost(url, {
         headers,
         signal,
+        allowPrivate: connAllowsPrivate(conn),
         body: JSON.stringify({
           model,
           stream: true,
@@ -1712,7 +1987,7 @@ async function discoverSubscriptionModels(cliKey, cliHome = null) {
   return null;
 }
 
-export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliAgent = '', cliHome = null } = {}) {
+export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliAgent = '', cliHome = null, allowPrivate } = {}) {
   const t0 = Date.now();
   const cliKey = String(cliAgent || provider || '').toLowerCase();
   if ((!baseUrl && ['codex', 'claude', 'grok', 'antigravity'].includes(cliKey)) || cliKey === 'antigravity') {
@@ -1736,6 +2011,11 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliA
     } catch (err) {
       if (provider === 'violet') return {ok:false, models:[], error:err.message};
     }
+  }
+  try {
+    await guardUrl(raw, typeof allowPrivate === 'boolean' ? allowPrivate : connAllowsPrivate({ provider }));
+  } catch (err) {
+    return { ok: false, models: [], error: err.message, latencyMs: Date.now() - t0 };
   }
   // 1) Try standard OpenAI-compatible /models endpoint
   const modelsUrl = raw.endsWith('/models') ? raw : `${raw}/models`;
@@ -1765,7 +2045,7 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliA
   const tagsUrl = `${rootUrl}/api/tags`;
   if (provider === 'ollama' || /:11434\b/.test(raw) || /ollama/i.test(raw)) {
     try {
-      const res = await fetch(tagsUrl, { headers, signal: AbortSignal.timeout(3000) });
+      const res = await fetch(tagsUrl, { redirect: 'error', headers, signal: AbortSignal.timeout(3000) });
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
         const models = (data.models || [])
@@ -1845,9 +2125,11 @@ export async function testConnection(conn, cliHome = '/root') {
   try {
     const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
     const model = conn.model || 'gpt-4.1';
+    await guardUrl(baseUrl, connAllowsPrivate(conn));
     if (conn.kind === 'anthropic') {
       const url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
       const res = await fetch(url, {
+        redirect: 'error',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1868,6 +2150,7 @@ export async function testConnection(conn, cliHome = '/root') {
     const headers = { 'Content-Type': 'application/json' };
     if (conn.apiKey) headers.Authorization = `Bearer ${conn.apiKey}`;
     const res = await fetch(url, {
+      redirect: 'error',
       method: 'POST',
       headers,
       signal: AbortSignal.timeout(15_000),
