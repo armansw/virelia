@@ -14,7 +14,7 @@ node --check "$DIR/webapp-server.mjs"
 node --check "$DIR/telegram-bot.mjs"
 node --check "$DIR/mcp-server.mjs"
 node --check "$DIR/webapp/app.js"
-node --test "$DIR/tests/hub.test.mjs"
+node --test "$DIR"/tests/*.test.mjs
 
 echo "2/5 Uploading files to $HOST:/opt/agent-hub/..."
 ssh -o BatchMode=yes "$HOST" 'mkdir -p /opt/agent-hub/webapp'
