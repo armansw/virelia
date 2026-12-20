@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
@@ -28,6 +29,20 @@ test('Electron preload exposes the bridge only on the bundled picker', () => {
   assert.match(main, /sandbox: true/);
   const pkg = JSON.parse(readFileSync(new URL('../desktop/package.json', import.meta.url), 'utf8'));
   for (const v of Object.values(pkg.devDependencies)) assert.match(v, /^\d+\.\d+\.\d+$/, 'exact versions');
+  assert.ok(Number(pkg.devDependencies.electron.split('.')[0]) >= 45, 'supported Electron major');
+  const lock = JSON.parse(readFileSync(new URL('../desktop/package-lock.json', import.meta.url), 'utf8'));
+  for (const [name, v] of Object.entries(pkg.devDependencies)) {
+    assert.equal(lock.packages[`node_modules/${name}`]?.version, v, `lockfile matches ${name}`);
+  }
+});
+
+test('Electron picker page carries a CSP whose hashes match its inline script and style', () => {
+  const html = readFileSync(new URL('../desktop/connect.html', import.meta.url), 'utf8');
+  const csp = html.match(/http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1] || '';
+  assert.match(csp, /default-src 'none'/);
+  const hash = (body) => `'sha256-${createHash('sha256').update(body).digest('base64')}'`;
+  assert.ok(csp.includes(`script-src ${hash(html.match(/<script>([\s\S]*?)<\/script>/)[1])}`), 'script hash is current');
+  assert.ok(csp.includes(`style-src ${hash(html.match(/<style>([\s\S]*?)<\/style>/)[1])}`), 'style hash is current');
 });
 
 test('GTK shell compares the exact origin, not a prefix', (t) => {

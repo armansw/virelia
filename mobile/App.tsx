@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   FlatList,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   StyleSheet,
   Text,
@@ -35,6 +37,7 @@ import type {
 import { AuthScreen } from './src/screens/AuthScreen';
 import { ConnectionsScreen } from './src/screens/ConnectionsScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
+import { checkForAppUpdate, skipUpdate, snoozeUpdate } from './src/update';
 import { MessageBubble } from './src/components/MessageBubble';
 import { PickerSheet, type SheetOption } from './src/components/PickerSheet';
 import { ArtifactModal } from './src/components/ArtifactModal';
@@ -87,6 +90,39 @@ function VireliaApp() {
   useEffect(() => {
     activeSessionIdRef.current = activeSession?.id || null;
   }, [activeSession?.id]);
+
+  // Offer a newer APK on start and when the app returns to the foreground.
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    let cancelled = false;
+    let showing = false;
+    const run = async (force: boolean) => {
+      const update = await checkForAppUpdate({ force });
+      if (!update || cancelled || showing) return;
+      showing = true;
+      const done = () => {
+        showing = false;
+      };
+      Alert.alert(
+        `Virelia ${update.version} is available`,
+        update.notes || 'A new version of the Android app is ready to download.',
+        [
+          { text: 'Skip this version', onPress: () => skipUpdate(update.version).finally(done) },
+          { text: 'Later', style: 'cancel', onPress: () => snoozeUpdate().finally(done) },
+          { text: 'Download', onPress: () => Linking.openURL(update.apkUrl).catch(() => {}).finally(done) },
+        ],
+        { cancelable: true, onDismiss: () => snoozeUpdate().finally(done) },
+      );
+    };
+    run(true);
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') run(false);
+    });
+    return () => {
+      cancelled = true;
+      sub.remove();
+    };
+  }, []);
 
   const hydrateAll = useCallback(async (client: VireliaClient) => {
     const [meRes, connRes, sessRes] = await Promise.all([

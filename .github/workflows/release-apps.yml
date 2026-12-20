@@ -1,24 +1,30 @@
 name: Build Native Apps (Android APK & macOS DMG)
 
-# Release builds (a pushed v* tag, or a manual run on main with "publish")
+# Release builds (a pushed vX.Y.Z tag, or a manual run on main with "publish")
 # must be signed with the project's own keys; see RELEASING.md. A manual run
 # without "publish" is a test build: it is uploaded as a workflow artifact,
 # clearly named as unsigned, and never published.
 #
-# actions/checkout is pinned to a full commit SHA. The other actions still use
-# version tags because their SHAs could not be verified offline when this was
-# written; pin them with `gh api repos/<owner>/<action>/git/ref/tags/<tag>`.
+# A tag vX.Y.Z must match the version in package.json; it is stamped into the
+# desktop and Android builds and published as the GitHub Release "Virelia
+# vX.Y.Z", marked latest (the in-app update checker reads releases/latest).
+# A manual publish from main updates the rolling "latest-apps" prerelease,
+# which never becomes "latest".
+#
+# Every action is pinned to the full commit SHA its release tag points to (the
+# tag is in the trailing comment). To move one, resolve the new tag with
+# `git ls-remote https://github.com/<owner>/<action> 'refs/tags/<tag>^{}'`.
 
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the build as the "latest-apps" release (main only, signing required)
+        description: Publish the build as the rolling "latest-apps" prerelease (main only, signing required)
         type: boolean
         default: false
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
@@ -35,7 +41,7 @@ jobs:
     name: Build Android APK (React Native / Expo)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98 # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
@@ -61,13 +67,21 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
           cache-dependency-path: mobile/package-lock.json
 
-      - uses: actions/setup-java@v5
+      - name: Stamp the release version into the app
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            node scripts/stamp-version.mjs "$GITHUB_REF_NAME"
+          else
+            node scripts/stamp-version.mjs
+          fi
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: 17
@@ -139,7 +153,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/release.keystore"
 
       - name: Upload Android APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: virelia-android-apk
           path: release-artifacts/*.apk
@@ -149,13 +163,24 @@ jobs:
     name: Build macOS DMG (Electron)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98 # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      # Electron 45 and its tooling need Node >= 22.12.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 20
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Stamp the release version into the app
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            node scripts/stamp-version.mjs "$GITHUB_REF_NAME"
+          else
+            node scripts/stamp-version.mjs
+          fi
 
       - name: Check Apple signing secrets
         id: apple
@@ -223,13 +248,7 @@ jobs:
 
       - name: Install desktop dependencies
         working-directory: desktop
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            echo "::warning::desktop/package-lock.json is missing; installing the exact versions pinned in package.json. Commit a lockfile (see RELEASING.md)."
-            npm install --no-audit --no-fund
-          fi
+        run: npm ci --no-audit --no-fund
 
       - name: Build app bundles (signed and notarized when Apple secrets are set)
         working-directory: desktop
@@ -289,7 +308,7 @@ jobs:
         run: security delete-keychain "$RUNNER_TEMP/virelia-signing.keychain-db" || true
 
       - name: Upload macOS DMG artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: virelia-macos-dmg
           path: release-artifacts/*.dmg
@@ -304,7 +323,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-bundle
           merge-multiple: true
@@ -322,15 +341,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            TAG="latest-apps"
-          fi
-          NOTES="Native **Android (.apk)** built with React Native (Expo) and **macOS (.dmg)** desktop app (Apple Silicon + Intel). Signing details: RELEASING.md."
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            # Keep the existing release (and its history); replace the assets.
-            gh release upload "$TAG" release-bundle/* --clobber
+          NOTES="Native **Android (.apk)** built with React Native (Expo) and **macOS (.dmg)** desktop app (Apple Silicon + Intel). Server installs: see *Updating* in the README. Signing details: RELEASING.md."
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Release tags must be vX.Y.Z (got $TAG)."
+              exit 1
+            fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              # Keep the existing release (and its notes); replace the assets.
+              gh release upload "$TAG" release-bundle/* --clobber
+              gh release edit "$TAG" --latest
+            else
+              gh release create "$TAG" release-bundle/* --verify-tag --latest \
+                --title "Virelia $TAG" --notes "$NOTES" --generate-notes
+            fi
           else
-            gh release create "$TAG" release-bundle/* --target "$GITHUB_SHA" \
-              --title "Virelia Native Apps ($TAG)" --notes "$NOTES"
+            # Rolling build from main: a prerelease, so it never becomes the
+            # "latest" release that installed apps compare against.
+            TAG="latest-apps"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" release-bundle/* --clobber
+              gh release edit "$TAG" --prerelease --latest=false
+            else
+              gh release create "$TAG" release-bundle/* --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "Virelia Native Apps (latest-apps)" --notes "$NOTES"
+            fi
           fi

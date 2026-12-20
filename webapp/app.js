@@ -1542,11 +1542,12 @@ function renderSchedulesAndApprovals() {
 function switchSettingsTab(tab) {
   appState.settingsTab = tab;
   document.querySelectorAll('.seg-tab').forEach((btn) => btn.classList.toggle('is-active', btn.dataset.stab === tab));
-  for (const t of ['orchestrator', 'schedules', 'admin', 'account']) {
+  for (const t of ['orchestrator', 'schedules', 'admin', 'account', 'about']) {
     const el = $(`spanel-${t}`);
     if (el) el.hidden = t !== tab;
   }
   if (tab === 'account') refreshAccountSessions();
+  if (tab === 'about') refreshUpdateStatus();
   if (tab === 'orchestrator') Promise.all([refreshConnections(), refreshUsage()]).then(renderOrchestratorView);
   if (tab === 'schedules') refreshSchedulesAndApprovals();
   if (tab === 'admin') refreshAdmin();
@@ -2250,6 +2251,369 @@ async function toggleVoiceRecording() {
   }
 }
 
+// ---------- Updates ----------
+// Release data comes from GitHub via the server. It is shown with textContent
+// only (never innerHTML), and links are used only when they point at this
+// repository's release pages.
+const RELEASE_PREFIX = 'https://github.com/armansw/virelia/releases/';
+let updateTimer = null;
+
+function safeReleaseUrl(u) {
+  return typeof u === 'string' && u.startsWith(RELEASE_PREFIX) && !/[\s"'<>\\]/.test(u) ? u : '';
+}
+
+function cmpVersions(a, b) {
+  const pa = String(a || '').split('.').map(Number);
+  const pb = String(b || '').split('.').map(Number);
+  if (pa.length !== 3 || pb.length !== 3 || [...pa, ...pb].some((n) => !Number.isInteger(n))) return 0;
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  return 0;
+}
+
+// The Electron app adds "VireliaDesktop/<version> (<platform>; <arch>)" to its user agent.
+function desktopShell() {
+  const m = /VireliaDesktop\/(\d+\.\d+\.\d+) \((darwin|win32|linux); (arm64|x64)\)/.exec(navigator.userAgent || '');
+  return m ? { version: m[1], platform: m[2], arch: m[3] } : null;
+}
+
+function node(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function button(label, cls, onClick) {
+  const b = node('button', `btn btn-sm ${cls}`, label);
+  b.type = 'button';
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+function releaseLink(url, label = 'View release') {
+  const safe = safeReleaseUrl(url);
+  if (!safe) return null;
+  const a = node('a', 'update-link', label);
+  a.href = safe;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  return a;
+}
+
+function isDismissed(d, version) {
+  return Boolean(d) && (d.skip === version || Number(d.snoozeUntil) > Date.now());
+}
+
+function fmtDate(iso) {
+  const d = iso ? new Date(iso) : null;
+  return d && !Number.isNaN(d.getTime()) ? d.toLocaleDateString() : '';
+}
+
+async function refreshUpdateStatus() {
+  try {
+    appState.update = await api('/api/update');
+  } catch {
+    return;
+  }
+  renderUpdateBanner();
+  renderAboutPanel();
+  announceUpdateResult();
+}
+
+function startUpdatePolling() {
+  clearInterval(updateTimer);
+  refreshUpdateStatus();
+  updateTimer = setInterval(refreshUpdateStatus, 30 * 60_000);
+}
+
+async function dismissUpdate(target, action) {
+  const u = appState.update;
+  if (!u?.latest) return;
+  try {
+    const r = await api('/api/update/dismiss', { method: 'POST', json: { target, action, version: u.latest.version } });
+    u.dismissals = r.dismissals;
+  } catch (err) {
+    showToast(err.message);
+  }
+  renderUpdateBanner();
+  renderAboutPanel();
+}
+
+function notesBlock(notes) {
+  if (!notes) return null;
+  const d = node('details', 'update-notes');
+  d.append(node('summary', '', 'Release notes'), node('pre', 'update-pre', notes));
+  return d;
+}
+
+function commandsBlock(lines, reason) {
+  const box = node('div', 'update-howto');
+  if (reason) box.append(node('p', 'update-sub', reason));
+  if (lines?.length) {
+    const text = lines.join('\n');
+    box.append(node('pre', 'update-pre', text));
+    box.append(
+      button('Copy commands', 'btn-secondary', async () => {
+        await navigator.clipboard?.writeText(text).catch(() => {});
+        showToast('Commands copied');
+      }),
+    );
+  }
+  return box;
+}
+
+function serverUpdateCard(u) {
+  const v = u.latest.version;
+  const card = node('section', 'update-card');
+  const head = node('div', 'update-card-head');
+  const text = node('div', 'update-card-text');
+  const released = fmtDate(u.latest.publishedAt);
+  text.append(node('div', 'update-title', `Virelia ${v} is available`), node('div', 'update-sub', `You have ${u.current}${released ? ` · released ${released}` : ''}`));
+  head.append(node('span', 'update-dot'), text);
+  card.append(head);
+  const notes = notesBlock(u.latest.notes);
+  if (notes) card.append(notes);
+
+  const actions = node('div', 'update-actions');
+  const msg = node('p', 'update-msg');
+  msg.hidden = true;
+  const confirmRow = node('form', 'update-confirm');
+  confirmRow.hidden = true;
+  const howto = commandsBlock(u.instructions, u.reason);
+  howto.hidden = true;
+
+  if (u.canInstall) {
+    actions.append(
+      button('Update now', 'btn-primary', () => {
+        confirmRow.hidden = !confirmRow.hidden;
+        confirmRow.querySelector('input')?.focus();
+      }),
+    );
+    const usesPassword = appState.elevation === 'password';
+    if (usesPassword) {
+      const field = node('label', 'field field-grow');
+      const input = node('input', 'mono');
+      input.type = 'password';
+      input.autocomplete = 'current-password';
+      input.placeholder = 'Virelia passphrase';
+      field.append(node('span', '', 'Confirm with your passphrase'), input);
+      confirmRow.append(field);
+    } else {
+      confirmRow.append(node('p', 'update-sub', 'Confirm with your Telegram sign-in.'));
+    }
+    const install = node('button', 'btn btn-primary btn-sm', `Install ${v}`);
+    install.type = 'submit';
+    confirmRow.append(install, button('Cancel', 'btn-secondary', () => (confirmRow.hidden = true)));
+    if (usesPassword) {
+      confirmRow.append(node('p', 'update-sub update-hint', 'Desktop and zero-config installs keep the passphrase in .standalone-auth.json in the data folder. Virelia checks the release, restarts, and goes back to this version if the new one does not start.'));
+    }
+    confirmRow.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const body = {};
+      const input = confirmRow.querySelector('input');
+      if (input) body.password = input.value;
+      else if (tg?.initData) body.initData = tg.initData;
+      install.disabled = true;
+      msg.hidden = false;
+      msg.className = 'update-msg';
+      msg.textContent = `Installing Virelia ${v}…`;
+      try {
+        const r = await api('/api/update/install', { method: 'POST', json: body });
+        if (input) input.value = '';
+        confirmRow.hidden = true;
+        actions.hidden = true;
+        msg.textContent = r.message || `Installing Virelia ${v}. Virelia restarts in a moment.`;
+        waitForUpdatedServer(v, msg);
+      } catch (err) {
+        install.disabled = false;
+        msg.className = 'update-msg update-error';
+        msg.textContent = err.message;
+        if (err.data?.instructions?.length) {
+          howto.replaceChildren(...commandsBlock(err.data.instructions, '').childNodes);
+          howto.hidden = false;
+        }
+      }
+    });
+  } else {
+    actions.append(button('How to update', 'btn-primary', () => (howto.hidden = !howto.hidden)));
+  }
+  actions.append(
+    button('Later', 'btn-secondary', () => dismissUpdate('server', 'snooze')),
+    button('Skip this version', 'btn-secondary', () => dismissUpdate('server', 'skip')),
+  );
+  const link = releaseLink(u.latest.htmlUrl);
+  if (link) actions.append(link);
+  card.append(actions, confirmRow, howto, msg);
+  return card;
+}
+
+function desktopUpdateCard(u, shell, url) {
+  const v = u.latest.version;
+  const card = node('section', 'update-card');
+  const head = node('div', 'update-card-head');
+  const text = node('div', 'update-card-text');
+  text.append(node('div', 'update-title', `Virelia ${v} for Mac is available`), node('div', 'update-sub', `This app is ${shell.version}. Download the new version, then drag it to Applications.`));
+  head.append(node('span', 'update-dot'), text);
+  card.append(head);
+  const notes = notesBlock(u.latest.notes);
+  if (notes) card.append(notes);
+  const actions = node('div', 'update-actions');
+  const dl = releaseLink(url, `Download ${v}`);
+  dl.className = 'btn btn-sm btn-primary';
+  actions.append(dl, button('Later', 'btn-secondary', () => dismissUpdate('desktop', 'snooze')), button('Skip this version', 'btn-secondary', () => dismissUpdate('desktop', 'skip')));
+  card.append(actions);
+  return card;
+}
+
+function renderUpdateBanner() {
+  const host = $('update-banner');
+  if (!host) return;
+  // Keep a card the admin is typing into.
+  if (host.contains(document.activeElement) && document.activeElement?.tagName === 'INPUT') return;
+  host.replaceChildren();
+  const u = appState.update;
+  const cards = [];
+  if (u?.latest) {
+    const v = u.latest.version;
+    if (appState.user?.role === 'admin' && u.available && !isDismissed(u.dismissals?.server, v)) cards.push(serverUpdateCard(u));
+    const shell = desktopShell();
+    if (shell?.platform === 'darwin') {
+      const url = safeReleaseUrl(shell.arch === 'arm64' ? u.latest.assets?.macArm64 : u.latest.assets?.macX64);
+      if (url && cmpVersions(v, shell.version) > 0 && !isDismissed(u.dismissals?.desktop, v)) cards.push(desktopUpdateCard(u, shell, url));
+    }
+  }
+  host.append(...cards);
+  host.hidden = cards.length === 0;
+}
+
+async function waitForUpdatedServer(version, msg) {
+  const started = Date.now();
+  while (Date.now() - started < 180_000) {
+    await new Promise((r) => setTimeout(r, 2500));
+    let s;
+    try {
+      s = await api('/api/update');
+    } catch {
+      msg.textContent = `Installing Virelia ${version}… waiting for it to restart.`;
+      continue;
+    }
+    if (s.current === version) {
+      showToast(`Updated to Virelia ${version}`);
+      setTimeout(() => location.reload(), 900);
+      return;
+    }
+    const r = s.lastResult;
+    if (r && !r.ok && Date.parse(r.finishedAt) >= started - 5000) {
+      msg.className = 'update-msg update-error';
+      msg.textContent = r.error || 'The update did not complete.';
+      appState.update = s;
+      return;
+    }
+  }
+  msg.className = 'update-msg update-error';
+  msg.textContent = 'Virelia has not come back yet. Check the service log, or reload this page in a minute.';
+}
+
+// Tell the admin once about an update that finished while they were away.
+function announceUpdateResult() {
+  const r = appState.update?.lastResult;
+  if (!r?.finishedAt || Date.now() - Date.parse(r.finishedAt) > 86_400_000) return;
+  let seen = '';
+  try {
+    seen = localStorage.getItem('virelia_update_result_seen') || '';
+  } catch {}
+  if (seen === r.finishedAt) return;
+  try {
+    localStorage.setItem('virelia_update_result_seen', r.finishedAt);
+  } catch {}
+  showToast(r.ok ? `Updated to Virelia ${r.to}` : r.error || 'The last update did not complete.');
+}
+
+const INSTALL_LABELS = { git: 'git checkout', docker: 'Docker', copy: 'copied install' };
+
+function renderAboutPanel() {
+  const u = appState.update;
+  const isAdmin = appState.user?.role === 'admin';
+  const ver = $('about-version');
+  if (!ver) return;
+  const shell = desktopShell();
+  const parts = [`Version ${u?.current || '…'}`];
+  if (isAdmin && u?.installType) parts.push(INSTALL_LABELS[u.installType] || u.installType);
+  if (isAdmin && u?.commit) parts.push(u.commit);
+  if (shell) parts.push(`desktop app ${shell.version}`);
+  ver.textContent = parts.join(' · ');
+
+  const list = $('about-update-status');
+  list.replaceChildren();
+  if (u) {
+    const row = (title, sub, extra) => {
+      const card = node('div', 'list-card');
+      const left = node('div');
+      left.append(node('div', 'update-title', title));
+      if (sub) left.append(node('div', 'picker-option-sub', sub));
+      card.append(left);
+      if (extra) card.append(extra);
+      list.append(card);
+    };
+    const checked = u.checkedAt ? `Checked ${new Date(u.checkedAt).toLocaleString()}` : 'Not checked yet';
+    if (!u.enabled) row('Update checks are off', isAdmin ? 'Turn them on below to hear about new versions.' : '');
+    else if (isAdmin && u.lastError) row('Could not check for updates', `${u.lastError} · ${checked}`);
+    if (isAdmin && u.latest && u.available) {
+      const dismissed = isDismissed(u.dismissals?.server, u.latest.version);
+      row(`Virelia ${u.latest.version} is available`, dismissed ? 'Hidden from the banner (later or skipped).' : 'See the notice at the top of the app.', dismissed ? button('Show it again', 'btn-secondary', () => dismissUpdate('server', 'clear')) : releaseLink(u.latest.htmlUrl));
+    } else if (u.enabled && u.latest && !isAdmin) {
+      row(`Latest release: ${u.latest.version}`, checked, releaseLink(u.latest.htmlUrl));
+    } else if (u.enabled && isAdmin && !u.lastError) {
+      row(u.latest ? 'Virelia is up to date' : 'No release published yet', `${u.latest ? `Latest release ${u.latest.version} · ` : ''}${checked}`, u.latest ? releaseLink(u.latest.htmlUrl) : null);
+    }
+    if (isAdmin && u.lastResult?.finishedAt) {
+      const r = u.lastResult;
+      row(r.ok ? `Last update: ${r.from} → ${r.to}` : `Last update to ${r.to} did not complete`, `${r.ok ? '' : `${r.error || ''} `}${new Date(r.finishedAt).toLocaleString()}`);
+    }
+  }
+
+  const checkBtn = $('btn-update-check');
+  checkBtn.hidden = !isAdmin || !u || Boolean(u.envDisabled);
+  const settings = $('about-update-settings');
+  settings.hidden = !isAdmin || !u;
+  if (isAdmin && u) {
+    $('upd-enabled').checked = Boolean(u.enabled);
+    $('upd-enabled').disabled = Boolean(u.envDisabled);
+    $('upd-interval').value = String(u.intervalHours || 6);
+    $('upd-interval').disabled = Boolean(u.envDisabled) || !u.enabled;
+    $('upd-env-note').hidden = !u.envDisabled;
+  }
+}
+
+async function saveUpdateSettings() {
+  try {
+    await api('/api/update/settings', {
+      method: 'PUT',
+      json: { enabled: $('upd-enabled').checked, intervalHours: Number($('upd-interval').value) },
+    });
+    showToast('Update settings saved');
+  } catch (err) {
+    showToast(err.message);
+  }
+  refreshUpdateStatus();
+}
+
+async function checkForUpdatesNow() {
+  const btn = $('btn-update-check');
+  btn.disabled = true;
+  try {
+    appState.update = await api('/api/update/check', { method: 'POST', json: {} });
+    const u = appState.update;
+    showToast(u.lastError ? 'Could not reach GitHub' : u.available ? `Virelia ${u.latest.version} is available` : 'Virelia is up to date');
+    renderUpdateBanner();
+    renderAboutPanel();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ---------- Auth & Boot ----------
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
@@ -2284,6 +2648,7 @@ async function bootAuthorizedSession() {
   await refreshConnections();
   await refreshSessions(true);
   connectSSE();
+  startUpdatePolling();
 
   const hasActive = appState.connections.some((c) => c.enabled && c.connected);
   if (!hasActive) {
@@ -2295,6 +2660,9 @@ async function bootAuthorizedSession() {
 }
 
 function handleSessionEnded(message = 'Your session has ended. Sign in again.') {
+  clearInterval(updateTimer);
+  appState.update = null;
+  if ($('update-banner')) $('update-banner').hidden = true;
   if (appState.eventSource) appState.eventSource.close();
   appState.eventSource = null;
   clearTimeout(sseRetryTimer);
@@ -2483,6 +2851,9 @@ function bindEvents() {
   });
   $('btn-retry-auth').addEventListener('click', () => authenticateAndBoot($('invite-code-input').value.trim()));
   $('btn-sign-out')?.addEventListener('click', () => signOut(false));
+  $('btn-update-check')?.addEventListener('click', checkForUpdatesNow);
+  $('upd-enabled')?.addEventListener('change', saveUpdateSettings);
+  $('upd-interval')?.addEventListener('change', saveUpdateSettings);
   $('btn-sign-out-all')?.addEventListener('click', () => {
     if (confirm('Sign out on every device, including this one?')) signOut(true);
   });

@@ -64,6 +64,16 @@ test("a member can't see or touch the admin's sessions, approvals, files or admi
     const sh = await srv.call(`/api/sessions/${ms.id}/messages`, { method: 'POST', token: mtok, json: { text: 'id', isShell: true } });
     assert.equal(sh.status, 403);
 
+    // Without member isolation a member's shell would run as the hub's own OS
+    // user: it can't be granted, and a grant from an older version is refused.
+    const grant = await srv.call(`/api/admin/users/${member.id}`, { method: 'PATCH', token: admin, json: { allowShell: true } });
+    assert.equal(grant.status, 409);
+    assert.match(grant.data.error, /member isolation/);
+    vault.getUser(member.id).allowShell = true;
+    const legacy = await srv.call(`/api/sessions/${ms.id}/messages`, { method: 'POST', token: mtok, json: { text: 'id', isShell: true } });
+    assert.equal(legacy.status, 403);
+    assert.match(legacy.data.error, /member isolation/);
+
     // Media tickets only for the member's own roots.
     const adminFile = join(srv.ws, 'private.png');
     writeFileSync(adminFile, 'x');

@@ -1,8 +1,10 @@
-import React from 'react';
-import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Platform, ScrollView, StyleSheet, Switch, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, radius } from '../theme';
 import type { UserProfile } from '../types';
+import { loadUpdatePrefs, saveUpdatePrefs } from '../update';
+import { APP_VERSION } from '../version';
 
 interface Props {
   serverUrl: string;
@@ -12,6 +14,15 @@ interface Props {
 }
 
 export function SettingsScreen({ serverUrl, connected, user, onSignOut }: Props) {
+  const [checkUpdates, setCheckUpdates] = useState(true);
+  useEffect(() => {
+    loadUpdatePrefs().then((p) => setCheckUpdates(p.enabled));
+  }, []);
+  const toggleUpdates = (on: boolean) => {
+    setCheckUpdates(on);
+    saveUpdatePrefs({ enabled: on, skip: '', snoozeUntil: 0 });
+  };
+
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>
       <Text style={styles.h1}>Settings</Text>
@@ -41,6 +52,25 @@ export function SettingsScreen({ serverUrl, connected, user, onSignOut }: Props)
         </Text>
       </View>
 
+      <View style={styles.card}>
+        <Text style={styles.label}>About</Text>
+        <Text style={styles.value}>Virelia {APP_VERSION}</Text>
+        {Platform.OS === 'android' ? (
+          <View style={styles.switchRow}>
+            <View style={styles.switchText}>
+              <Text style={styles.statusTxt}>Check for app updates</Text>
+              <Text style={styles.hint}>Asks GitHub for the latest release. Nothing about you is sent.</Text>
+            </View>
+            <Switch
+              value={checkUpdates}
+              onValueChange={toggleUpdates}
+              trackColor={{ false: colors.border, true: colors.primary }}
+              thumbColor={colors.white}
+            />
+          </View>
+        ) : null}
+      </View>
+
       <TouchableOpacity style={styles.dangerBtn} onPress={onSignOut}>
         <Ionicons name="log-out-outline" size={18} color={colors.err} />
         <Text style={styles.dangerTxt}>Switch Server / Sign Out</Text>
@@ -65,6 +95,9 @@ const styles = StyleSheet.create({
   statusRow: { flexDirection: 'row', alignItems: 'center', gap: 7, marginTop: 10 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   statusTxt: { color: colors.inkSoft, fontSize: 13 },
+  switchRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 12 },
+  switchText: { flex: 1 },
+  hint: { color: colors.muted, fontSize: 12, marginTop: 2 },
   dangerBtn: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -2002,6 +2002,65 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .lightbox-actions { display: flex; align-items: center; gap: 10px; }
 #lightbox-img { display: block; max-width: 100%; max-height: 80dvh; margin: 0 auto; object-fit: contain; }
 
+/* Update notice: a calm card above the current view, never a modal. */
+.update-banner {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px 0;
+}
+.update-card {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  box-sizing: border-box;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--r-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.update-card-head { display: flex; align-items: flex-start; gap: 10px; }
+.update-card-text { min-width: 0; }
+.update-dot { width: 8px; height: 8px; border-radius: var(--r-pill); background: var(--primary); flex-shrink: 0; margin-top: 7px; }
+.update-title { font-weight: 600; font-size: 0.94rem; color: var(--ink); }
+.update-sub { margin: 2px 0 0; font-size: 0.82rem; color: var(--muted); }
+.update-notes summary { cursor: pointer; font-size: 0.84rem; color: var(--ink-soft); }
+.update-pre {
+  margin: 8px 0 0;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  background: var(--code-bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-sm);
+  padding: 10px 12px;
+}
+.update-actions,
+.update-confirm { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.update-confirm { align-items: flex-end; }
+.update-confirm .field { min-width: min(260px, 100%); }
+.update-hint { flex-basis: 100%; }
+.update-howto { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.update-howto .update-pre { width: 100%; box-sizing: border-box; }
+.update-link { color: var(--primary); font-size: 0.84rem; font-weight: 500; text-decoration: none; padding: 0 4px; }
+.update-link:hover { text-decoration: underline; }
+.update-msg { margin: 0; font-size: 0.84rem; color: var(--ink-soft); }
+.update-error { color: var(--err); }
+@media (max-width: 860px) {
+  .update-banner { padding: 10px 10px 0; }
+  .update-card { padding: 12px 13px; }
+}
+
 /* Toast */
 .toast {
   position: fixed;

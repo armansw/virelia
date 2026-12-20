@@ -31,6 +31,13 @@ export async function bootServer(overrides = {}) {
     saveJobLog: () => '',
     recordJob: () => {},
     pendingApprovals,
+    // The update checker never reaches the network in tests, and looks at the
+    // throwaway hub directory (not a git checkout) as the install.
+    updateFetch: async () => {
+      throw new Error('network disabled in tests');
+    },
+    updateAppDir: hubDir,
+    updateAutoStart: false,
     ...overrides,
   });
   if (!handle.server.listening) await once(handle.server, 'listening');

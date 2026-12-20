@@ -1,6 +1,7 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
 import { assertOutboundAllowed, connAllowsPrivate, guardedLookup } from './netguard.mjs';
-import { execFile, spawn } from 'node:child_process';
+import { ensureMemberHome, isIsolatedHome, memberIsolation } from './isolation.mjs';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -87,7 +88,7 @@ function trackGroup(child) {
  * the direct child) on timeout or cancel. Resolves {stdout, stderr}; rejects
  * with an Error carrying stdout, stderr, code and killed like execFile does.
  */
-export function runProcess(bin, args, { cwd, env, timeoutMs = 120_000, maxBuffer = 4 * 1024 * 1024, signal, graceMs = KILL_GRACE_MS } = {}) {
+export function runProcess(bin, args, { cwd, env, uid, gid, timeoutMs = 120_000, maxBuffer = 4 * 1024 * 1024, signal, graceMs = KILL_GRACE_MS } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       const err = new Error('The operation was aborted');
@@ -97,7 +98,7 @@ export function runProcess(bin, args, { cwd, env, timeoutMs = 120_000, maxBuffer
     }
     let child;
     try {
-      child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      child = spawn(bin, args, { cwd, env, ...idOptions({ uid, gid }), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     } catch (err) {
       return reject(err);
     }
@@ -838,12 +839,17 @@ export function buildSshArgs(server, keyPath) {
   ];
 }
 
-export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeoutMs = 120_000, signal } = {}) {
+// `cliHome` names whose process this is (see spawnOptionsForCliHome): pass the
+// requesting user's cliHome for every local command, so a member's command
+// runs with the member environment and, with isolation, as the member account.
+export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeoutMs = 120_000, signal, cliHome } = {}) {
   const isRemote = server && server.type === 'ssh' && server.host;
   if (!isRemote) {
+    const run = spawnOptionsForCliHome(cliHome);
+    const fallbackCwd = run.uid !== undefined ? cliHome : DEFAULT_CWD;
     return runProcess('bash', ['-lc', bashCmd], {
-      cwd: existsSync(cwd) ? cwd : DEFAULT_CWD,
-      env: AGENT_ENV,
+      cwd: cwd && existsSync(cwd) ? cwd : fallbackCwd,
+      ...run,
       timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       signal,
@@ -863,7 +869,7 @@ export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeout
   }
 }
 
-export async function probeServer(server) {
+export async function probeServer(server, { cliHome } = {}) {
   const t0 = Date.now();
   const script = [
     'echo "HOST=$(hostname 2>/dev/null || echo unknown)"',
@@ -873,7 +879,7 @@ export async function probeServer(server) {
     'for b in grok codex claude agy git node python3 docker; do command -v $b >/dev/null 2>&1 && echo "CLI_$b=1" || echo "CLI_$b=0"; done',
   ].join('; ');
   try {
-    const { stdout } = await execOnServer(server, script, server?.defaultCwd || '/root', { timeoutMs: 15_000 });
+    const { stdout } = await execOnServer(server, script, server?.defaultCwd || '/root', { timeoutMs: 15_000, cliHome });
     const kv = {};
     for (const line of stdout.split('\n')) {
       const idx = line.indexOf('=');
@@ -902,7 +908,7 @@ export async function probeServer(server) {
   }
 }
 
-export async function bootstrapServer(server) {
+export async function bootstrapServer(server, { cliHome } = {}) {
   const script = [
     'set -e',
     'echo "=== Checking Node/npm ==="',
@@ -914,25 +920,69 @@ export async function bootstrapServer(server) {
     'echo "=== Bootstrap complete ==="',
   ].join('\n');
   try {
-    const { stdout, stderr } = await execOnServer(server, script, server?.defaultCwd || '/root', { timeoutMs: 180_000 });
-    const probe = await probeServer(server);
+    const { stdout, stderr } = await execOnServer(server, script, server?.defaultCwd || '/root', { timeoutMs: 180_000, cliHome });
+    const probe = await probeServer(server, { cliHome });
     return { ok: true, output: [stdout, stderr].filter(Boolean).join('\n').trim(), probe };
   } catch (err) {
     return { ok: false, error: [err.stdout, err.stderr, err.message].filter(Boolean).join('\n').trim().slice(0, 1200) };
   }
 }
 
-// The owner's CLI home is /root, the desktop user's HOME or AGENT_HUB_CWD;
-// members always get <hubDir>/users/<id>/home and a reduced environment.
-export function envForCliHome(cliHome) {
-  if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME || cliHome === DEFAULT_CWD) return AGENT_ENV;
-  mkdirSync(cliHome, { recursive: true });
+// The owner's CLI home is /root, the desktop user's HOME or AGENT_HUB_CWD.
+// Members get their own home (<hubDir>/users/<id>/home, or with isolation
+// <VIRELIA_MEMBER_ROOT>/<id>/home) and a reduced environment.
+export function isOwnerHome(cliHome) {
+  return !cliHome || cliHome === '/root' || cliHome === process.env.HOME || cliHome === DEFAULT_CWD;
+}
+
+function memberEnv(cliHome) {
   return {
     ...buildAgentEnv(process.env, { owner: false }),
     HOME: cliHome,
     CODEX_HOME: join(cliHome, '.codex'),
     XDG_CONFIG_HOME: join(cliHome, '.config'),
   };
+}
+
+// A member's own CLI runs start in their home: the hub's working directory
+// may not be readable by the member account.
+function homeCwd(cliHome) {
+  return isOwnerHome(cliHome) ? undefined : cliHome;
+}
+
+function idOptions({ uid, gid } = {}) {
+  return uid === undefined ? {} : { uid, gid };
+}
+
+/**
+ * child_process options for a process run on behalf of `cliHome`'s user:
+ * the owner gets AGENT_ENV as the hub user; a member gets the reduced
+ * environment and, when member isolation is on, the member account's uid/gid
+ * with a home it owns (mode 0700) outside the hub's data directory.
+ */
+export function spawnOptionsForCliHome(cliHome, iso = memberIsolation()) {
+  if (isOwnerHome(cliHome)) return { env: AGENT_ENV };
+  if (isIsolatedHome(cliHome, iso)) {
+    ensureMemberHome(cliHome, iso);
+    return { env: { ...memberEnv(cliHome), USER: iso.user, LOGNAME: iso.user }, uid: iso.uid, gid: iso.gid };
+  }
+  mkdirSync(cliHome, { recursive: true });
+  return { env: memberEnv(cliHome) };
+}
+
+export function envForCliHome(cliHome) {
+  return spawnOptionsForCliHome(cliHome).env;
+}
+
+// Create a folder for a run. An isolated member's folder is created by the
+// member account itself, so the hub never writes into a tree the member owns.
+function ensureRunDir(dir, run) {
+  if (existsSync(dir)) return;
+  if (run.uid === undefined) {
+    mkdirSync(dir, { recursive: true });
+    return;
+  }
+  execFileSync('mkdir', ['-p', '--', dir], { env: run.env, uid: run.uid, gid: run.gid, stdio: 'ignore', timeout: 10_000 });
 }
 
 export function hasRepetitionLoop(text) {
@@ -990,7 +1040,16 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
   const runner = RUNNERS[name];
   if (!runner) return Promise.reject(new Error(`Unknown agent: ${name}`));
   const isRemote = server && server.type === 'ssh' && server.host;
-  if (!isRemote && !existsSync(cwd)) mkdirSync(cwd, { recursive: true });
+  let run = null;
+  if (!isRemote) {
+    try {
+      run = spawnOptionsForCliHome(cliHome);
+      ensureRunDir(cwd, run);
+    } catch (err) {
+      const output = `Could not prepare ${cwd}: ${err.message}`;
+      return Promise.resolve({ ok: false, agent: name, model: name, cwd, output, trace: output, blocks: [], tokens: { input: 0, output: 0, cached: 0 }, elapsedSec: '0.0', sessionId: null, denials: [] });
+    }
+  }
 
   const resolved = !model && !effort ? resolveTierModel(name, tier || 'balanced', 'eco') : { model, effort, tier: tier || 'balanced' };
   if (resolved.model === 'CLI default') resolved.model = undefined;
@@ -1022,7 +1081,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
         )
       : spawn(runner.bin, cliArgs, {
           cwd,
-          env: envForCliHome(cliHome),
+          ...run,
           stdio: ['ignore', 'pipe', 'pipe'],
           // Own process group so cancel/timeout also stops whatever the CLI started.
           detached: true,
@@ -1408,9 +1467,17 @@ export function disconnectCliAuth(cliAgent, cliHome) {
   if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME) {
     return { ok: false, error: 'Refusing to clear root server credentials from UI; disable the connection toggle instead.' };
   }
-  if (cliAgent === 'grok') rmSync(join(cliHome, '.grok', 'auth.json'), { force: true });
-  else if (cliAgent === 'codex') rmSync(join(cliHome, '.codex', 'auth.json'), { force: true });
-  else if (cliAgent === 'claude') rmSync(join(cliHome, '.claude', '.credentials.json'), { force: true });
+  const file =
+    cliAgent === 'grok' ? join(cliHome, '.grok', 'auth.json')
+    : cliAgent === 'codex' ? join(cliHome, '.codex', 'auth.json')
+    : cliAgent === 'claude' ? join(cliHome, '.claude', '.credentials.json')
+    : null;
+  if (!file) return { ok: true };
+  const run = spawnOptionsForCliHome(cliHome);
+  // An isolated member's files are removed by the member account, so a link
+  // planted in that home cannot point the hub at another file.
+  if (run.uid !== undefined) execFileSync('rm', ['-f', '--', file], { ...run, stdio: 'ignore', timeout: 10_000 });
+  else rmSync(file, { force: true });
   return { ok: true };
 }
 
@@ -1444,8 +1511,7 @@ export function startCliDeviceLogin(userId, cliAgent, cliHome) {
     throw new Error(`Unsupported CLI agent: ${cliAgent}`);
   }
 
-  const env = envForCliHome(cliHome);
-  const child = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(bin, args, { cwd: homeCwd(cliHome), ...spawnOptionsForCliHome(cliHome), stdio: ['ignore', 'pipe', 'pipe'] });
   const state = {
     cliAgent,
     status: 'pending',
@@ -1856,10 +1922,12 @@ async function discoverSubscriptionModels(cliKey, cliHome = null) {
       return null;
     }
   };
+  const run = spawnOptionsForCliHome(cliHome);
   const env = {
-    ...envForCliHome(cliHome),
+    ...run.env,
     PATH: `${join(home, '.local', 'bin')}:${process.env.PATH || ''}`,
   };
+  const ids = { cwd: homeCwd(cliHome), ...idOptions(run) };
 
   if (cliKey === 'codex') {
     const cache = safeReadJson(join(home, '.codex', 'models_cache.json'));
@@ -1918,7 +1986,7 @@ async function discoverSubscriptionModels(cliKey, cliHome = null) {
   if (cliKey === 'grok') {
     try {
       const bin = existsSync(join(home, '.local', 'bin', 'grok')) ? join(home, '.local', 'bin', 'grok') : 'grok';
-      const { stdout } = await execFileAsync(bin, ['models'], { timeout: 6_000, env });
+      const { stdout } = await execFileAsync(bin, ['models'], { timeout: 6_000, env, ...ids });
       const models = [];
       for (const rawLine of String(stdout || '').split('\n')) {
         const m = rawLine.match(/^\s*[*•-]\s+([A-Za-z0-9._:-]+)/);
@@ -1942,7 +2010,7 @@ async function discoverSubscriptionModels(cliKey, cliHome = null) {
   if (cliKey === 'antigravity') {
     try {
       const bin = existsSync(join(home, '.local', 'bin', 'agy')) ? join(home, '.local', 'bin', 'agy') : 'agy';
-      const { stdout } = await execFileAsync(bin, ['models'], { timeout: 10_000, env });
+      const { stdout } = await execFileAsync(bin, ['models'], { timeout: 10_000, env, ...ids });
       const grouped = new Map();
       const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
       for (const rawLine of String(stdout || '').split('\n')) {
@@ -2115,7 +2183,7 @@ export async function testConnection(conn, cliHome = '/root') {
     }
     try {
       const runner = RUNNERS[conn.cliAgent];
-      const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, env: envForCliHome(cliHome) });
+      const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, cwd: homeCwd(cliHome), ...spawnOptionsForCliHome(cliHome) });
       return { ok: true, latencyMs: Date.now() - t0, detail: `${auth.detail} (${stdout.trim().split('\n')[0]})` };
     } catch (err) {
       return { ok: false, latencyMs: Date.now() - t0, error: err.message };

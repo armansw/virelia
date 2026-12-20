@@ -10,6 +10,7 @@ cd virelia
 npm run setup     # creates .env (Standalone Web/PWA or Telegram mode)
 npm run check     # syntax-check all .mjs/.js files
 npm test          # run built-in node:test unit tests
+PLAYWRIGHT_PATH=/path/to/node_modules/playwright npm run csp-smoke   # optional: real-browser CSP check
 npm start         # launch Virelia locally on http://127.0.0.1:8788
 ```
 
@@ -18,3 +19,4 @@ npm start         # launch Virelia locally on http://127.0.0.1:8788
 - Never commit `.env`, API keys, server IPs, or personal IDs.
 - Add or update tests in `tests/hub.test.mjs` for new backend or vault behavior.
 - Ensure `npm run check && npm test` passes before opening a pull request.
+- For web UI changes, also run `npm run csp-smoke` (needs a local Playwright with Chromium; it skips without one).

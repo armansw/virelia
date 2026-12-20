@@ -66,7 +66,7 @@ Open `http://localhost:8788` and sign in with `VIRELIA_ADMIN_PASSWORD`. Host **O
 The port is published on `127.0.0.1` only. To reach it from other machines, put a TLS reverse proxy (Caddy, nginx) in front; set `WEBAPP_BIND=0.0.0.0` only on a trusted private network. Upgrading from an image that ran as root: run the `chown` above once on your existing `data` folder. The agent working folder inside the container is `/data/workspace`.
 
 ### Native apps (Android APK, macOS DMG)
-Built by GitHub Actions on version tags. Release builds must be signed with the project's own Android key (and optionally an Apple Developer ID); see [RELEASING.md](RELEASING.md) for the secrets to add and how to create the keystore.
+Built by GitHub Actions for each `vX.Y.Z` release tag (see [RELEASING.md](RELEASING.md) for how to cut a release). Release builds must be signed with the project's own Android key (and optionally an Apple Developer ID); see [RELEASING.md](RELEASING.md) for the secrets to add and how to create the keystore.
 
 ### Bridging a Home GPU / Laptop to a Remote VPS
 Run Ollama or LM Studio on your laptop/desktop and expose it securely to your VPS over SSH:
@@ -75,6 +75,28 @@ Run Ollama or LM Studio on your laptop/desktop and expose it securely to your VP
 ./local-bridge.sh root@your-vps-ip 1234  1234    # LM Studio
 ```
 Then click **Connections → Local Models → Scan local runtimes** inside Virelia.
+
+---
+
+## Updating
+
+Virelia asks GitHub for the latest release when it starts and every 6 hours. When a newer version exists, admins see a notice at the top of the app with the release notes and **Update now** (or **How to update**), **Later** (hides it for a day) and **Skip this version**. Members don't see it. **Settings → About** shows your version, the last check and the last update, and lets an admin check now, change the interval or turn checks off (`VIRELIA_UPDATE_CHECK=0` turns them off for good, `VIRELIA_UPDATE_INTERVAL_HOURS` changes the default). What the check sends is described in [SECURITY.md](SECURITY.md).
+
+What **Update now** does depends on how Virelia is installed:
+
+| Install | Update |
+| --- | --- |
+| Git checkout started with `npm run desktop` (Linux desktop) | One click, after you confirm with your passphrase (desktop installs keep it in `.standalone-auth.json` in the data folder). |
+| Git checkout run by a systemd service | One click as well; the restart runs through `systemd-run` and `systemctl restart <unit>`, so the service must run as root or as a user service. |
+| Git checkout started any other way (`npm start`, tmux, pm2) | The notice shows the commands; restart Virelia yourself afterwards. |
+| Docker Compose | `git fetch --tags && git checkout vX.Y.Z && docker compose up -d --build` in your checkout. |
+| Copied with `deploy.sh` | Update the checkout you deploy from (`git fetch --tags && git checkout vX.Y.Z`) and run `deploy.sh` again. |
+| macOS app | The app shows a notice with a download link for your Mac's DMG (or use **Virelia → Check for Updates…**); drag the new app to Applications. |
+| Android app | On start the app offers the new APK; Android asks you to confirm the install. |
+
+One-click updates are deliberately strict. The checkout's `origin` must be `github.com/armansw/virelia`, it must have no local changes, it must be on `main` or a detached release tag, and the release must be a fast-forward of what you run. Otherwise you get the commands instead. Virelia then fetches only that release tag, fast-forwards `main` to it (or checks out the tag when the checkout is detached), runs `npm run check`, and restarts. If the checks fail, or the new version does not answer within a minute, it returns to the previous commit, restarts that, and tells you. Every step is logged to `update.log` in the data directory. Installs that follow `main` ahead of the latest release see no notice.
+
+Versions older than the update checker can't update themselves: update once by hand (`git pull`, then restart). To get one-click updates on a VPS, run Virelia from a git clone (for example `git clone https://github.com/armansw/virelia.git /opt/virelia`, with `WorkingDirectory` and `ExecStart` pointing there and `AGENT_HUB_DIR=/opt/agent-hub` kept for the data) instead of files copied by `deploy.sh`.
 
 ---
 
