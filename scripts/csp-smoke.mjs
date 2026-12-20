@@ -100,6 +100,22 @@ function seedChat(dataDir) {
         status: 'done',
         createdAt: now,
       },
+      { id: 'u2', role: 'user', text: 'And now?', createdAt: now },
+      {
+        // A failed turn: the error card with Details and its actions.
+        id: 'a2',
+        role: 'assistant',
+        agent: 'OpenAI',
+        model: 'gpt-4.1',
+        text: 'The API key for OpenAI was rejected or lacks access. Update it in Connections.',
+        errorKind: 'auth',
+        error: 'The API key for OpenAI was rejected or lacks access. Update it in Connections.',
+        providerMessage: 'HTTP 401: Incorrect API key provided <b>not html</b>',
+        blocks: [],
+        media: [],
+        status: 'error',
+        createdAt: now,
+      },
     ],
   };
   const dir = join(dataDir, 'users', 'local-admin');
@@ -193,6 +209,17 @@ async function main() {
       if (res.status() >= 400) problems.push(`HTTP ${res.status()} for ${res.url().replace(/[?#].*$/, '')}`);
     });
 
+    // CSP_SMOKE_SHOTS=<dir>: also save screenshots (dark and light) of the new screens.
+    const shots = process.env.CSP_SMOKE_SHOTS || '';
+    const shoot = async (name) => {
+      if (!shots) return;
+      mkdirSync(shots, { recursive: true });
+      for (const theme of ['dark', 'light']) {
+        await page.evaluate((t) => (document.documentElement.dataset.theme = t), theme);
+        await page.screenshot({ path: join(shots, `${name}-${theme}.png`) });
+      }
+      await page.evaluate(() => (document.documentElement.dataset.theme = 'dark'));
+    };
     const step = async (name, fn) => {
       const before = problems.length;
       await fn();
@@ -200,9 +227,33 @@ async function main() {
       console.log(`  ${problems.length === before ? 'ok  ' : 'FAIL'} ${name}`);
     };
 
+    // The first-run picker's local scan is answered here: the real scan
+    // probes loopback ports this check must not touch.
+    await page.route('**/api/models/local-scan*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ hosts: [], runtimes: [{ label: 'Ollama', provider: 'ollama', runtime: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', addable: true, models: [{ id: 'llama3.2:3b' }] }], ms: 1 }),
+      }),
+    );
     await step('sign in with a one-time link', async () => {
       await page.goto(link);
       await page.locator('.side-nav-item[data-view="chat"]').waitFor({ state: 'visible', timeout: 15_000 });
+    });
+    await step('first-run picker: subscription, API key and local model screens', async () => {
+      const dlg = page.locator('#picker-dialog .first-run');
+      await dlg.waitFor({ state: 'visible', timeout: 10_000 });
+      await shoot('first-run');
+      for (const choice of ['cli', 'api', 'local']) {
+        await page.locator(`[data-fr-choose="${choice}"]`).click();
+        await page.locator(`.first-run[data-first-run="${choice}"]`).waitFor({ timeout: 10_000 });
+        if (choice === 'cli') await page.locator('.first-run .health-pill').first().waitFor({ timeout: 5000 }).catch(() => {});
+        if (choice === 'api') await page.locator('#fr-api-key').waitFor();
+        if (choice === 'local') await page.locator('[data-fr-local]').first().waitFor({ timeout: 10_000 });
+        await page.locator('.first-run [data-fr-choose="choose"]').click();
+      }
+      await page.locator('[data-fr-skip]').click();
+      await page.locator('#picker-dialog').waitFor({ state: 'hidden', timeout: 5000 });
     });
     // Make sure a violation would be noticed: an injected inline script must
     // be blocked and reported, then that expected report is dropped.
@@ -240,6 +291,19 @@ async function main() {
         await page.locator(`.side-nav-item[data-view="${view}"]`).click();
       });
     }
+    await step('provider health panel', async () => {
+      await page.locator('.side-nav-item[data-view="connections"]').click();
+      await page.locator('#provider-health .health-table, #provider-health .empty-inline').first().waitFor({ timeout: 10_000 });
+      await page.locator('#btn-refresh-health').click();
+      await shoot('provider-health');
+    });
+    await step('Settings > Notifications', async () => {
+      await page.locator('.side-nav-item[data-view="settings"]').click();
+      await page.locator('.seg-tab[data-stab="notifications"]').click();
+      await page.locator('#notify-panel [data-notify-key="approval"]').waitFor({ state: 'attached', timeout: 10_000 });
+      await page.locator('#notify-device-state').waitFor();
+      await shoot('notifications');
+    });
     await step('open Settings > About', async () => {
       await page.locator('.side-nav-item[data-view="settings"]').click();
       await page.locator('.seg-tab[data-stab="about"]').click();
@@ -249,6 +313,18 @@ async function main() {
     });
     await step('open the seeded chat', async () => {
       await page.locator(`[data-session-id="${sessionId}"]`).first().click();
+    });
+    await step('error card: plain message, Details, actions, Retry next to Regenerate', async () => {
+      const card = page.locator('.err-card[data-error-kind="auth"]');
+      await card.waitFor({ state: 'visible', timeout: 10_000 });
+      await card.locator('summary').click();
+      await card.scrollIntoViewIfNeeded();
+      await shoot('error-card');
+      const details = await card.locator('.err-details pre').textContent();
+      if (!details.includes('<b>not html</b>')) problems.push('error details were not shown as text');
+      if (!(await card.locator('[data-err-action="connections"]').count())) problems.push('auth error has no "Open connection settings" action');
+      const turn = page.locator('article[data-msg-id="a2"]');
+      if (!(await turn.locator('[data-retry-same]').count()) || !(await turn.locator('[data-retry-deep]').count())) problems.push('Retry / Regenerate buttons missing');
     });
     await step('render the HTML artifact preview', async () => {
       await page.locator('#btn-artifacts').click();
@@ -273,6 +349,9 @@ async function main() {
       await page.locator('#auth-password-input').fill(passphrase);
       await page.locator('#password-form button[type="submit"]').click();
       await page.locator('.side-nav-item[data-view="chat"]').waitFor({ state: 'visible', timeout: 15_000 });
+      // Storage was cleared, so the first-run picker shows again.
+      await page.locator('#picker-dialog .first-run').waitFor({ state: 'visible', timeout: 10_000 });
+      await page.locator('[data-fr-skip]').click();
     });
 
     const picker = await context.newPage();

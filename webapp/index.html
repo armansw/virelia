@@ -17,7 +17,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=unified22" />
+  <link rel="stylesheet" href="/styles.css?v=unified23" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -397,7 +397,21 @@
               <h2>Connections</h2>
               <p class="panel-sub">Manage all 4 AI subscriptions, remote SSH execution servers, and encrypted API keys (AES-256-GCM).</p>
             </div>
-            <button id="btn-refresh-conns" class="btn btn-secondary" type="button">Refresh</button>
+            <div class="conn-card-actions">
+              <button id="btn-first-run" class="btn btn-secondary" type="button">Guided setup</button>
+              <button id="btn-refresh-conns" class="btn btn-secondary" type="button">Refresh</button>
+            </div>
+          </div>
+
+          <div class="panel-section" id="provider-health-section">
+            <div class="section-head-row">
+              <div>
+                <h3>Provider health</h3>
+                <p class="panel-sub">Status, Auto's circuit breaker, the last error, median latency and today's calls for each enabled connection.</p>
+              </div>
+              <button id="btn-refresh-health" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+            </div>
+            <div id="provider-health"></div>
           </div>
 
           <div class="panel-section">
@@ -620,6 +634,7 @@
             <div class="seg-tabs" role="tablist" aria-label="Settings sections">
               <button class="seg-tab is-active" data-stab="orchestrator" type="button" role="tab">Orchestrator</button>
               <button class="seg-tab" data-stab="schedules" type="button" role="tab">Schedules</button>
+              <button class="seg-tab" data-stab="notifications" type="button" role="tab">Notifications</button>
               <button id="stab-admin" class="seg-tab" data-stab="admin" type="button" role="tab" hidden>Access</button>
               <button class="seg-tab" data-stab="account" type="button" role="tab">Account</button>
               <button class="seg-tab" data-stab="about" type="button" role="tab">About</button>
@@ -754,8 +769,8 @@
               <label class="worker-check">
                 <div class="worker-check-left">
                   <div>
-                    <div class="picker-option-title">Telegram alert when long jobs finish</div>
-                    <div class="picker-option-sub">Send a Telegram push notification when a task takes over 15s or needs approval.</div>
+                    <div class="picker-option-title">Telegram alerts</div>
+                    <div class="picker-option-sub">Send the Settings &gt; Notifications alerts (finished, failed, approval needed) to Telegram too.</div>
                   </div>
                 </div>
                 <span class="switch">
@@ -790,6 +805,11 @@
                 <button class="btn btn-primary" type="submit">Save orchestrator settings</button>
               </div>
             </form>
+          </div>
+
+          <!-- Sub-tab: Notifications -->
+          <div id="spanel-notifications" class="settings-panel" hidden>
+            <div id="notify-panel"></div>
           </div>
 
           <!-- Sub-tab: Schedules & Approvals -->
@@ -967,6 +987,6 @@
     <div id="web-popover-list"></div>
   </div>
 
-  <script type="module" src="/app.js?v=unified22"></script>
+  <script type="module" src="/app.js?v=unified23"></script>
 </body>
 </html>

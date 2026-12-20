@@ -3070,3 +3070,75 @@ select.v-select-native {
   margin-top: 2px;
   flex: none;
 }
+
+/* ---------- Failed turns: error card (one style per errorKind family) ---------- */
+.err-card {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in oklch, var(--err) 45%, var(--border));
+  border-left: 3px solid var(--err);
+  border-radius: var(--r-sm);
+  background: var(--err-tint);
+  color: var(--ink);
+}
+.err-card[data-error-kind="budget"],
+.err-card[data-error-kind="interrupted"],
+.err-card[data-error-kind="busy"],
+.err-card[data-error-kind="rate_limit"] {
+  border-color: color-mix(in oklch, var(--accent) 45%, var(--border));
+  border-left-color: var(--accent);
+  background: var(--accent-tint);
+}
+.err-head { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 0.92rem; }
+.err-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--err); flex: none; }
+.err-card[data-error-kind="budget"] .err-dot,
+.err-card[data-error-kind="interrupted"] .err-dot,
+.err-card[data-error-kind="busy"] .err-dot,
+.err-card[data-error-kind="rate_limit"] .err-dot { background: var(--accent); }
+.err-tag { font-size: 11px; font-weight: 500; color: var(--muted); border: 1px solid var(--border); border-radius: var(--r-pill); padding: 0 7px; }
+.err-msg { margin: 6px 0 0; color: var(--ink); line-height: 1.45; }
+.err-details { margin-top: 8px; color: var(--ink-soft); font-size: 0.85rem; }
+.err-details summary { cursor: pointer; color: var(--muted); }
+.err-details pre { margin: 6px 0 0; padding: 8px 10px; white-space: pre-wrap; word-break: break-word; background: var(--code-bg); color: var(--ink-soft); border-radius: var(--r-xs); max-height: 220px; overflow: auto; }
+.err-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.err-action {
+  font: inherit; font-size: 0.84rem; padding: 5px 12px; border-radius: var(--r-pill);
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink); cursor: pointer;
+}
+.err-action:hover { background: var(--surface-2); }
+.err-action.is-primary { background: var(--ink); color: var(--sheet); border-color: var(--ink); }
+.err-action.is-primary:hover { opacity: 0.9; }
+.err-action:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+/* ---------- Notification nudge ---------- */
+.notify-nudge {
+  position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom, 0px) + 88px); transform: translateX(-50%);
+  z-index: var(--z-toast); display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  max-width: min(560px, calc(100vw - 32px)); padding: 10px 12px;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--border-strong);
+  border-radius: var(--r-md); box-shadow: var(--shadow-dialog); font-size: 0.88rem;
+}
+.notify-nudge span { flex: 1 1 220px; }
+
+/* ---------- Provider health ---------- */
+.health-table { display: grid; gap: 2px; font-size: 0.85rem; overflow-x: auto; }
+.health-row {
+  display: grid; grid-template-columns: minmax(150px, 1.6fr) 0.9fr 1fr 0.9fr 0.8fr 1.6fr; gap: 10px; align-items: center;
+  padding: 8px 10px; border-radius: var(--r-xs); background: var(--surface); color: var(--ink); min-width: 680px;
+}
+.health-row > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.health-head { background: transparent; color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.health-pill { display: inline-block; width: fit-content; padding: 1px 8px; border-radius: var(--r-pill); font-size: 0.76rem; border: 1px solid var(--border); color: var(--ink-soft); }
+.health-pill.is-ok { color: var(--ok); background: var(--ok-tint); border-color: transparent; }
+.health-pill.is-err { color: var(--err); background: var(--err-tint); border-color: transparent; }
+.health-pill.is-idle { color: var(--muted); }
+
+/* ---------- First run ---------- */
+.first-run { display: grid; gap: 10px; }
+.first-run .fr-lead { margin: 0 0 4px; color: var(--ink); }
+.first-run .fr-choice { width: 100%; text-align: left; }
+.first-run .fr-login { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.first-run .fr-runtime { padding: 8px 0; border-top: 1px solid var(--border-subtle); }
+.first-run .err-msg { color: var(--err); }
+#notify-panel { display: flex; flex-direction: column; gap: 20px; }
+#notify-panel .panel-section > .worker-check + .worker-check { margin-top: 8px; }
