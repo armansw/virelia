@@ -4,6 +4,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { isAllowedInApp, normalizeServerUrl } = require('./url-policy');
 
+const RELEASES_URL = 'https://github.com/armansw/virelia/releases/latest';
 const CONNECT_PAGE = path.join(__dirname, 'connect.html');
 const CONNECT_URL = pathToFileURL(CONNECT_PAGE).toString();
 let serverOrigin = '';
@@ -143,6 +144,12 @@ function buildMenu() {
       label: app.name,
       submenu: [
         { role: 'about' },
+        {
+          // The Virelia web app shows a notice with the new DMG when one is
+          // out; this opens the release page in the browser at any time.
+          label: 'Check for Updates…',
+          click: () => shell.openExternal(RELEASES_URL),
+        },
         { type: 'separator' },
         {
           label: 'Switch Virelia Server…',
@@ -179,6 +186,10 @@ ipcMain.handle('virelia:connect', async (evt, rawUrl) => {
   if (mainWin) await mainWin.loadURL(url);
   return { ok: true };
 });
+
+// Lets the Virelia web app tell which desktop version (and Mac architecture)
+// it runs in, so it can offer the matching DMG when a newer one is released.
+app.userAgentFallback = `${app.userAgentFallback} VireliaDesktop/${app.getVersion()} (${process.platform}; ${process.arch})`;
 
 app.whenReady().then(() => {
   buildMenu();
