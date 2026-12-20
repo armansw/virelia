@@ -45,6 +45,7 @@ import {
 } from './agents.mjs';
 import { clientIp, createAuthStore, createRateLimiter, readSignedToken, signToken } from './auth.mjs';
 import { connAllowsPrivate, urlOrigin } from './netguard.mjs';
+import { createUpdater } from './updater.mjs';
 import { ensureMemberDirs, ensureMemberRoot, isIsolatedHome, memberIsolation, privateDirProblems, setMemberIsolation } from './isolation.mjs';
 import {
   createVaultManager,
@@ -308,6 +309,31 @@ export const ARTIFACT_CSP = [
   "form-action 'none'",
   "frame-ancestors 'self'",
 ].join('; ');
+
+/**
+ * Cross-site guard for state-changing routes that act on the whole install.
+ * Requests are authenticated with a bearer header (which a browser never adds
+ * on its own), and these routes additionally refuse anything a browser marks
+ * as cross-site, any foreign Origin, and bodies that are not JSON (a plain
+ * HTML form cannot send application/json without a CORS preflight).
+ */
+export function crossSiteProblem(req, { publicUrl = process.env.WEBAPP_URL || '' } = {}) {
+  const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (ct !== 'application/json') return 'Send this request as application/json.';
+  const site = String(req.headers['sec-fetch-site'] || '');
+  if (site && site !== 'same-origin' && site !== 'none') return 'Cross-site request refused.';
+  const origin = req.headers.origin;
+  if (origin === undefined) return null;
+  let o;
+  try {
+    o = new URL(String(origin));
+  } catch {
+    return 'Cross-site request refused.';
+  }
+  if (o.host && o.host === String(req.headers.host || '')) return null;
+  if (publicUrl && o.origin === urlOrigin(publicUrl)) return null;
+  return 'Cross-site request refused.';
+}
 
 function htmlSecurityHeaders(rel) {
   return {
@@ -632,6 +658,21 @@ export function startWebAppServer(deps) {
   const effectiveAdminId = String(allowedUserId || 'local-admin');
   const auth = createAuthStore({ file: join(hubDir, 'auth-sessions.json'), signingKey: signingSecret });
   const limiter = deps.rateLimiter || createRateLimiter();
+  const updater =
+    deps.updater ||
+    createUpdater({
+      hubDir,
+      ...(deps.updateAppDir ? { appDir: deps.updateAppDir } : {}),
+      ...(deps.updateFetch ? { fetchImpl: deps.updateFetch } : {}),
+      ...(deps.updateEnv ? { env: deps.updateEnv } : {}),
+      healthUrl: () => {
+        const a = server.address();
+        if (!a || typeof a === 'string') return '';
+        const h = !a.address || a.address === '0.0.0.0' || a.address === '::' ? '127.0.0.1' : a.address;
+        return `http://${h.includes(':') ? `[${h}]` : h}:${a.port}/healthz`;
+      },
+    });
+  let lastManualCheck = 0;
   if (auth.syncPasswordFingerprint(adminPassword, effectiveAdminId)) {
     console.log('Admin passphrase changed: signed out all owner sessions.');
   }
@@ -1560,9 +1601,36 @@ export function startWebAppServer(deps) {
     return `Edit ${a.path} outside the sandbox:\n- ${a.oldString.slice(0, 600)}\n+ ${a.newString.slice(0, 600)}`;
   }
 
-  // Elevation needs a fresh second factor from the approver: the admin
-  // passphrase, or freshly signed Telegram initData for Telegram accounts.
-  // Failures back off like sign-in attempts; successes are rate-limited.
+  // A fresh second factor from the acting user: the admin passphrase, or
+  // freshly signed Telegram initData for Telegram accounts. Failures back off
+  // like sign-in attempts. Returns null when confirmed, else an error result.
+  function verifySecondFactor(actor, body, keys, what) {
+    const method = elevationMethod(actor);
+    let ok = false;
+    if (method === 'password') {
+      ok = typeof body.password === 'string' && safeEqual(body.password.trim(), String(adminPassword).trim());
+    } else if (method === 'telegram') {
+      const v = verifyTelegramInitData(String(body.initData || ''), botToken, actor.id, 15 * 60);
+      ok = v.ok;
+    } else {
+      return { ok: false, status: 403, needsReauth: true, method, error: `${what.purpose} needs an admin passphrase. Set VIRELIA_ADMIN_PASSWORD and restart.` };
+    }
+    if (!ok) {
+      limiter.fail(keys);
+      return {
+        ok: false,
+        status: 403,
+        needsReauth: true,
+        method,
+        error: method === 'password' ? `Enter your Virelia passphrase to ${what.verb}.` : `Reopen Virelia from Telegram to confirm ${what.noun}.`,
+      };
+    }
+    limiter.succeed(keys);
+    return null;
+  }
+
+  // Elevation needs a fresh second factor from the approver; successes are
+  // rate-limited.
   function checkElevation(approver, owner, item, body, ip) {
     const keys = [`elev:${approver.id}`, ip];
     const gate = limiter.check(keys, { global: false });
@@ -1572,27 +1640,8 @@ export function startWebAppServer(deps) {
     if (target.type !== 'ssh' && !mayUseHostShell(owner)) {
       return { ok: false, status: 403, error: 'This account may not run actions on the host outside the sandbox.' };
     }
-    const method = elevationMethod(approver);
-    let ok = false;
-    if (method === 'password') {
-      ok = typeof body.password === 'string' && safeEqual(body.password.trim(), String(adminPassword).trim());
-    } else if (method === 'telegram') {
-      const v = verifyTelegramInitData(String(body.initData || ''), botToken, approver.id, 15 * 60);
-      ok = v.ok;
-    } else {
-      return { ok: false, status: 403, needsReauth: true, method, error: 'Allowing actions outside the sandbox needs an admin passphrase. Set VIRELIA_ADMIN_PASSWORD and restart.' };
-    }
-    if (!ok) {
-      limiter.fail(keys);
-      return {
-        ok: false,
-        status: 403,
-        needsReauth: true,
-        method,
-        error: method === 'password' ? 'Enter your Virelia passphrase to allow this action.' : 'Reopen Virelia from Telegram to confirm this action.',
-      };
-    }
-    limiter.succeed(keys);
+    const denied = verifySecondFactor(approver, body, keys, { purpose: 'Allowing actions outside the sandbox', verb: 'allow this action', noun: 'this action' });
+    if (denied) return denied;
     const now = Date.now();
     const recent = (elevationLog.get(String(approver.id)) || []).filter((t) => now - t < 3600_000);
     if (recent.length >= ELEVATIONS_PER_HOUR) return { ok: false, status: 429, error: 'Too many elevated actions this hour.' };
@@ -2678,6 +2727,58 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, { ok: true, orchestrator });
       }
 
+      // Version and updates (see updater.mjs). Everyone may read the version
+      // and the latest release (the desktop app uses it); everything that
+      // acts on the install is admin-only, JSON-only and same-origin.
+      if (req.method === 'GET' && pathname === '/api/version') {
+        return sendJson(res, 200, { version: updater.version, ...(user.role === 'admin' ? { installType: updater.install.type } : {}) });
+      }
+      if (req.method === 'GET' && pathname === '/api/update') {
+        return sendJson(res, 200, updater.status(user));
+      }
+      if (req.method === 'POST' && pathname === '/api/update/dismiss') {
+        const problem = crossSiteProblem(req);
+        if (problem) return sendJson(res, 403, { error: problem });
+        const body = await readJsonBody(req, 4096);
+        return sendJson(res, 200, { ok: true, dismissals: updater.dismiss(user.id, body) });
+      }
+      if (pathname.startsWith('/api/update/') && req.method !== 'GET') {
+        if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin access required' });
+        const problem = crossSiteProblem(req);
+        if (problem) return sendJson(res, 403, { error: problem });
+        if (req.method === 'PUT' && pathname === '/api/update/settings') {
+          const body = await readJsonBody(req, 4096);
+          return sendJson(res, 200, { ok: true, settings: updater.setSettings({ enabled: body.enabled, intervalHours: body.intervalHours }) });
+        }
+        if (req.method === 'POST' && pathname === '/api/update/check') {
+          if (Date.now() - lastManualCheck < 30_000) return sendJson(res, 429, { error: 'Checked a moment ago. Try again in half a minute.' });
+          lastManualCheck = Date.now();
+          await updater.checkNow();
+          return sendJson(res, 200, updater.status(user));
+        }
+        if (req.method === 'POST' && pathname === '/api/update/install') {
+          // The target is whatever release the server itself fetched from
+          // GitHub; the body only carries the confirmation.
+          const body = await readJsonBody(req, 16 * 1024);
+          const ip = `ip:${clientIp(req)}`;
+          const keys = [`update:${user.id}`, ip];
+          const gate = limiter.check(keys, { global: false });
+          if (!gate.ok) return sendJson(res, 429, { error: `Too many failed confirmations. Try again in ${gate.retryAfterSec}s.` });
+          const denied = verifySecondFactor(user, body, keys, { purpose: 'Installing updates', verb: 'install the update', noun: 'the update' });
+          if (denied) return sendJson(res, denied.status, denied);
+          try {
+            const out = await updater.installLatest({ actor: String(user.id) });
+            return sendJson(res, 202, out);
+          } catch (err) {
+            // Errors raised by the updater carry a status and a message
+            // written for the admin; anything else is answered generically.
+            if (!err.status) throw err;
+            return sendJson(res, err.status, { ok: false, error: err.message, reason: err.reason || null, instructions: err.instructions || [] });
+          }
+        }
+        return sendJson(res, 404, { error: 'Not found' });
+      }
+
       // Admin User & Invite Management
       if (pathname.startsWith('/api/admin/')) {
         if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin access required' });
@@ -3114,12 +3215,15 @@ export function startWebAppServer(deps) {
 
   server.listen(port, host, () => {
     console.log(`Telegram Mini App server listening on http://${host}:${port}`);
+    updater.markBooted().catch(() => {});
+    if (deps.updateAutoStart !== false) updater.start();
   });
 
   return {
     server,
     vault,
     auth,
+    updater,
     // One-time sign-in link; the session it creates is revocable like any other.
     issueLoginLink: (baseUrl, uid = allowedUserId, ttlSec = 15 * 60) =>
       `${baseUrl.replace(/\/+$/, '')}/#login=${encodeURIComponent(auth.issueLoginTicket(uid, ttlSec))}`,
@@ -3127,6 +3231,7 @@ export function startWebAppServer(deps) {
     close: () => {
       for (const run of activeRuns.values()) run.abort.abort();
       clearInterval(evictTimer);
+      updater.stop();
       closed = true;
       flushStores();
       unregisterFlusher();
