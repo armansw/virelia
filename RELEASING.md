@@ -55,4 +55,4 @@ With them, the app bundles are signed with the hardened runtime and notarized, a
 
 - `mobile/` installs with `npm ci` from `mobile/package-lock.json`.
 - `desktop/` installs with `npm ci` from `desktop/package-lock.json` (Electron 45, electron-builder 26; the macOS job uses Node 22). After changing a version in `desktop/package.json`, refresh the lockfile with `cd desktop && npm install --package-lock-only --ignore-scripts` and commit both files.
-- `actions/checkout` is pinned to a commit SHA. `setup-node`, `setup-java`, `upload-artifact` and `download-artifact` still use version tags; pin each with its verified SHA, e.g. `gh api repos/actions/setup-node/git/ref/tags/v4 --jq .object.sha` (dereference annotated tags with `gh api repos/actions/setup-node/git/tags/<sha>`).
+- Every action in the workflows is pinned to the full commit SHA of its release tag (the tag is noted next to it). To update one, resolve the new tag with `git ls-remote https://github.com/<owner>/<action> 'refs/tags/<tag>^{}'` and replace both the SHA and the comment.

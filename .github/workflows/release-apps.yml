@@ -5,9 +5,9 @@ name: Build Native Apps (Android APK & macOS DMG)
 # without "publish" is a test build: it is uploaded as a workflow artifact,
 # clearly named as unsigned, and never published.
 #
-# actions/checkout is pinned to a full commit SHA. The other actions still use
-# version tags because their SHAs could not be verified offline when this was
-# written; pin them with `gh api repos/<owner>/<action>/git/ref/tags/<tag>`.
+# Every action is pinned to the full commit SHA its release tag points to (the
+# tag is in the trailing comment). To move one, resolve the new tag with
+# `git ls-remote https://github.com/<owner>/<action> 'refs/tags/<tag>^{}'`.
 
 on:
   workflow_dispatch:
