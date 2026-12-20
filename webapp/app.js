@@ -444,19 +444,23 @@ function renderBlockHtml(msgId, idx, b) {
   if (b.type === 'sources') {
     const isRunning = b.status === 'running';
     const items = Array.isArray(b.items) ? b.items : [];
+    const via = b.provider ? ` (${esc(b.provider)})` : '';
     if (isRunning) {
       return (
         `<div class="sources-block">` +
-          `<div class="sources-summary"><span class="pulse-dot"></span><span>Searching the web…</span></div>` +
+          `<div class="sources-summary"><span class="pulse-dot"></span><span>Searching the web${via}…</span></div>` +
         `</div>`
       );
     }
-    if (!items.length) return '';
+    // Suggested / unavailable / failed / nothing found: always say so.
+    if (!items.length) {
+      return b.note ? `<div class="sources-block"><div class="sources-summary"><span>🌐 ${esc(b.note)}</span></div></div>` : '';
+    }
     return (
       `<details class="sources-block" data-detail-key="${esc(detailKey)}"${isOpen}>` +
         `<summary class="sources-summary">` +
           `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>` +
-          `<span>Searched the web · ${items.length} source${items.length === 1 ? '' : 's'}</span>` +
+          `<span>Searched the web${via} · ${items.length} source${items.length === 1 ? '' : 's'}</span>` +
         `</summary>` +
         `<div class="sources-grid">${items
           .map((h) => `<a class="source-pill" href="${esc(h.url)}" target="_blank" rel="noopener noreferrer" title="${esc(h.title || h.domain)}"><span class="source-idx">${esc(h.index)}</span><span class="truncate">${esc(h.domain || h.title)}</span></a>`)
@@ -571,8 +575,14 @@ function renderMessageHtml(msg) {
     : '';
 
   const nonTextBlocks = (msg.blocks || []).filter((b) => b.type !== 'text');
-  const blocksHtml = nonTextBlocks.length
-    ? `<div class="blocks-stack">${nonTextBlocks.map((b, idx) => renderBlockHtml(msg.id, idx, b)).join('')}</div>`
+  // A local runtime loading its model, or a retry wait, before any output.
+  const waitNote = isRunning && msg.loading
+    ? `<div class="sources-block"><div class="sources-summary"><span class="pulse-dot"></span><span>Loading model… (the local runtime is loading it into memory)</span></div></div>`
+    : isRunning && msg.retrying
+      ? `<div class="sources-block"><div class="sources-summary"><span class="pulse-dot"></span><span>Provider busy (${esc(msg.retrying.errorKind || 'error')}), retrying…</span></div></div>`
+      : '';
+  const blocksHtml = nonTextBlocks.length || waitNote
+    ? `<div class="blocks-stack">${nonTextBlocks.map((b, idx) => renderBlockHtml(msg.id, idx, b)).join('')}${waitNote}</div>`
     : '';
 
   const displayText = msg.text || (msg.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n\n');
@@ -1154,6 +1164,76 @@ function renderServersSection() {
     .join('');
 }
 
+const fmtCtx = (n) => (n ? (n >= 1024 ? `${Math.round(n / 1024)}k ctx` : `${n} ctx`) : '');
+const fmtSize = (b) => (b ? (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`) : '');
+
+// Discovered runtimes, grouped by host: what each one is, its version, and
+// its chat models with context/size/loaded state; one click adds a model.
+function renderLocalScan(res) {
+  const hosts = res?.hosts || [];
+  const errors = (res?.errors || []).map((e) => `<div class="picker-option-sub">⚠ ${esc(e.host)}: ${esc(e.error)}</div>`).join('');
+  const took = res?.ms !== undefined ? ` <span class="picker-option-sub">(${res.probed || 0} places checked in ${res.ms} ms)</span>` : '';
+  if (!hosts.length) {
+    return (
+      `<div><strong>No local model runtimes found.</strong>${took} Start Ollama (<code>ollama serve</code>), LM Studio's server, vLLM, llama.cpp, LocalAI, KoboldCpp, Jan, GPT4All or LiteLLM, ` +
+      `or add LAN/Tailscale hosts under Settings &gt; Orchestrator, then rescan.</div>${errors}`
+    );
+  }
+  const statusText = { online: 'online', loading: 'loading a model', needs_key: 'needs an API key' };
+  const body = hosts
+    .map((h) => {
+      const rts = h.runtimes
+        .map((rt) => {
+          const idx = res.runtimes.indexOf(rt);
+          const models = rt.models
+            .slice(0, 24)
+            .map((m) => {
+              const meta = [m.params && m.quant ? `${m.params} ${m.quant}` : m.params || m.quant, fmtSize(m.sizeBytes), fmtCtx(m.contextWindow), m.loaded ? 'loaded' : '', m.vision ? 'vision' : '', m.tools ? 'tools' : '']
+                .filter(Boolean)
+                .join(' · ');
+              return rt.addable
+                ? `<button class="preset-chip" type="button" title="${esc(meta)}" data-quick-add-local="${idx}|${esc(m.id)}">+ ${esc(m.id)}${meta ? ` <span class="picker-option-sub">${esc(meta)}</span>` : ''}</button>`
+                : `<span class="preset-chip">${esc(m.id)}</span>`;
+            })
+            .join('');
+          const hidden = rt.otherModels?.length ? `<div class="picker-option-sub">${rt.otherModels.length} embedding/rerank model${rt.otherModels.length === 1 ? '' : 's'} not offered for chat</div>` : '';
+          return (
+            `<div style="margin:6px 0 10px">` +
+              `<div><strong>${esc(rt.label)}</strong>${rt.version ? ` <span class="picker-option-sub">v${esc(String(rt.version).replace(/^v/, ''))}</span>` : ''} · <code class="mono">:${esc(rt.port)}</code> · ${esc(statusText[rt.status] || rt.status)}</div>` +
+              (rt.models.length ? `<div class="preset-chips" style="margin-top:6px">${models}</div>` : `<div class="picker-option-sub">No chat models listed.</div>`) +
+              hidden +
+            `</div>`
+          );
+        })
+        .join('');
+      return `<div style="margin-bottom:8px"><div class="picker-option-title">${esc(h.host === '127.0.0.1' ? 'This machine' : h.host)}</div>${rts}</div>`;
+    })
+    .join('');
+  return `<div><strong>Local runtimes found — click a model to connect it:</strong>${took}</div>${body}${errors}`;
+}
+
+// "16k ctx · 2.0 GB · loaded · tools on" for a local connection's model.
+function localMetaHtml(c) {
+  const m = c.modelMeta?.[c.model] || {};
+  const bits = [fmtCtx(m.contextWindow), fmtSize(m.sizeBytes), m.quant, c.localStatus?.loaded ? 'loaded' : '', c.localTools ? 'tools on' : ''].filter(Boolean);
+  const err = ['offline', 'error'].includes(c.status) ? ` · ${c.statusDetail || ''}` : '';
+  return bits.length || err ? `<span class="picker-option-sub">${esc(bits.join(' · ') + err)}</span>` : '';
+}
+
+// Pill for an API or local connection from what is actually known (S17).
+function connPill(c) {
+  const map = {
+    ok: ['is-ok', 'Connected'],
+    untested: ['is-off', 'Not tested yet'],
+    error: ['is-off', 'Error'],
+    offline: ['is-off', 'Offline'],
+    loading: ['is-ok', 'Loading model'],
+    not_configured: ['is-off', 'Incomplete'],
+  };
+  const [cls, text] = map[c.status] || [c.connected ? 'is-ok' : 'is-off', c.connected ? 'Ready' : 'Incomplete'];
+  return `<span class="conn-status-pill ${cls}" title="${esc(c.statusDetail || '')}">${text}</span>`;
+}
+
 function renderConnectionsView() {
   const cliList = $('cli-conns-list');
   const localList = $('local-conns-list');
@@ -1254,8 +1334,9 @@ function renderConnectionsView() {
               `<div class="conn-card-top">` +
                 `<div class="conn-card-title">` +
                   `<span>${esc(c.label)}</span>` +
-                  `<span class="step-chip">Local</span>` +
-                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                  `<span class="step-chip">${esc(c.localStatus?.label || c.runtime || 'Local')}</span>` +
+                  connPill(c) +
+                  localMetaHtml(c) +
                 `</div>` +
                 `<label class="switch">` +
                   `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
@@ -1291,7 +1372,7 @@ function renderConnectionsView() {
             `<div class="conn-card-top">` +
               `<div class="conn-card-title">` +
                 `<span>${esc(c.label)}</span>` +
-                `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                connPill(c) +
               `</div>` +
               `<label class="switch">` +
                 `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
@@ -1305,6 +1386,7 @@ function renderConnectionsView() {
               (c.apiKeyMasked ? `<span>·</span><code class="mono">${esc(c.apiKeyMasked)}</code>` : '') +
             `</div>` +
             `<div class="conn-card-meta"><code class="mono">${esc(c.baseUrl)}</code></div>` +
+            (c.status === 'error' ? `<div class="conn-card-meta"><span>⚠ ${esc(c.statusDetail || 'The last call failed')}</span></div>` : '') +
             `<div class="conn-card-actions">` +
               `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test connection</button>` +
               `<button class="btn btn-secondary btn-sm" type="button" data-edit-conn="${esc(c.id)}">Edit</button>` +
@@ -1376,6 +1458,11 @@ function renderOrchestratorView() {
   if ($('orch-prices') && document.activeElement !== $('orch-prices')) {
     $('orch-prices').value = orch.prices && Object.keys(orch.prices).length ? JSON.stringify(orch.prices, null, 2) : '';
   }
+  if ($('orch-web-search')) $('orch-web-search').value = ['off', 'ask', 'auto'].includes(orch.webSearch) ? orch.webSearch : 'ask';
+  if ($('orch-searxng') && document.activeElement !== $('orch-searxng')) $('orch-searxng').value = orch.searxngUrl || '';
+  if ($('orch-local-hosts') && document.activeElement !== $('orch-local-hosts')) $('orch-local-hosts').value = (orch.localHosts || []).join('\n');
+  const isOwner = appState.user?.role === 'admin';
+  for (const el of document.querySelectorAll('[data-owner-only]')) el.hidden = !isOwner;
   if ($('orch-skip-planner')) $('orch-skip-planner').checked = orch.skipPlannerOnSimple !== false;
   if ($('orch-notify-tg')) $('orch-notify-tg').checked = orch.notifyTelegramLongJobs !== false;
 
@@ -1901,6 +1988,15 @@ async function connectSSE() {
   es.addEventListener('schedules_updated', (ev) => {
     appState.schedules = JSON.parse(ev.data);
     if (appState.view === 'settings' && appState.settingsTab === 'schedules') renderSchedulesAndApprovals();
+  });
+  // Test-after-save results and local runtimes going online/offline.
+  es.addEventListener('connections_updated', (ev) => {
+    try {
+      appState.connections = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (appState.view === 'connections') renderConnectionsView();
   });
   es.addEventListener('approvals_updated', (ev) => {
     appState.approvals = JSON.parse(ev.data);
@@ -3376,32 +3472,16 @@ function bindEvents() {
     btn.disabled = true;
     btn.textContent = 'Scanning...';
     try {
-      const res = await api('/api/models/local-scan');
-      const runtimes = res.runtimes || [];
-      if (!runtimes.length) {
-        box.innerHTML = `<div><strong>No local runtimes detected on localhost.</strong> Start Ollama (<code>ollama serve</code>), LM Studio, or run <code>./local-bridge.sh</code> from your laptop/GPU PC.</div>`;
-      } else {
-        const itemsHtml = runtimes
-          .map(
-            (rt) =>
-              `<div style="margin-bottom:8px"><strong>${esc(rt.label)}</strong> <code class="mono">${esc(rt.baseUrl)}</code> (${rt.models.length} model${rt.models.length === 1 ? '' : 's'})` +
-              `<div class="preset-chips" style="margin-top:6px">${rt.models
-                .slice(0, 12)
-                .map(
-                  (m) =>
-                    `<button class="preset-chip" type="button" data-quick-add-local="${esc(rt.provider)}|${esc(rt.label)}|${esc(rt.baseUrl)}|${esc(m.id)}">+ ${esc(m.label || m.id)}</button>`,
-                )
-                .join('')}</div></div>`,
-          )
-          .join('');
-        box.innerHTML = `<div><strong>Detected local models — click any model to connect it to Virelia:</strong></div>${itemsHtml}`;
-      }
+      const res = await api('/api/models/local-scan?force=1');
+      appState.localScan = res;
+      box.innerHTML = renderLocalScan(res);
       box.hidden = false;
     } catch (err) {
-      showToast(err.message);
+      box.innerHTML = `<div><strong>Scan failed.</strong> ${esc(err.message)}</div>`;
+      box.hidden = false;
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Scan local runtimes';
+      btn.textContent = 'Rescan local runtimes';
     }
   });
   $('btn-fetch-local-models')?.addEventListener('click', async () => {
@@ -3419,6 +3499,7 @@ function bindEvents() {
         showToast(res.error || 'No models returned from endpoint');
       } else {
         $('local-models-datalist').innerHTML = res.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+        appState.localDiscovered = { baseUrl, runtime: res.runtime, version: res.version, modelMeta: res.modelMeta };
         if (!$('local-model').value.trim() || $('local-model').value === 'local-model') $('local-model').value = res.models[0].id;
         showToast(`Found ${res.models.length} model${res.models.length === 1 ? '' : 's'} — click Model ID to pick`);
       }
@@ -3442,6 +3523,7 @@ function bindEvents() {
           baseUrl,
           apiKey: $('conn-apikey').value.trim(),
           kind: $('conn-kind')?.value || undefined,
+          privateNetwork: Boolean($('conn-private')?.checked),
           connectionId: $('conn-edit-id').value.trim() || undefined,
         },
       });
@@ -3449,6 +3531,9 @@ function bindEvents() {
         showToast(res.error || 'Could not fetch models from endpoint');
       } else {
         $('api-models-datalist').innerHTML = res.models.map((m) => `<option value="${esc(m.id)}"></option>`).join('');
+        // A preset's default may be stale: prefer what the provider lists.
+        const cur = $('conn-model').value.trim();
+        if (!cur || !res.models.some((m) => m.id === cur)) $('conn-model').value = res.models[0].id;
         showToast(`Loaded ${res.models.length} models into Model ID picker`);
       }
     } catch (err) {
@@ -3470,6 +3555,10 @@ function bindEvents() {
       model: $('local-model').value.trim(),
       role: $('local-role').value,
       apiKey: $('local-apikey').value.trim(),
+      localTools: Boolean($('local-tools')?.checked),
+      ...(appState.localDiscovered && appState.localDiscovered.baseUrl === $('local-baseurl').value.trim()
+        ? { runtime: appState.localDiscovered.runtime || '', runtimeVersion: appState.localDiscovered.version || '', modelMeta: appState.localDiscovered.modelMeta || undefined }
+        : {}),
       enabled: true,
     };
     try {
@@ -3535,8 +3624,9 @@ function bindEvents() {
               `<div class="conn-card-top">` +
                 `<div class="conn-card-title">` +
                   `<span>${esc(c.label)}</span>` +
-                  `<span class="step-chip">Local</span>` +
-                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                  `<span class="step-chip">${esc(c.localStatus?.label || c.runtime || 'Local')}</span>` +
+                  connPill(c) +
+                  localMetaHtml(c) +
                 `</div>` +
                 `<label class="switch">` +
                   `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
@@ -3605,8 +3695,9 @@ function bindEvents() {
               `<div class="conn-card-top">` +
                 `<div class="conn-card-title">` +
                   `<span>${esc(c.label)}</span>` +
-                  `<span class="step-chip">Local</span>` +
-                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                  `<span class="step-chip">${esc(c.localStatus?.label || c.runtime || 'Local')}</span>` +
+                  connPill(c) +
+                  localMetaHtml(c) +
                 `</div>` +
                 `<label class="switch">` +
                   `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
@@ -3673,6 +3764,7 @@ function bindEvents() {
       role: $('conn-role').value,
       apiKey: $('conn-apikey').value.trim(),
       provider: $('conn-kind').value === 'anthropic' ? 'anthropic' : 'custom',
+      privateNetwork: Boolean($('conn-private')?.checked),
       enabled: true,
     };
     try {
@@ -3779,8 +3871,9 @@ function bindEvents() {
               `<div class="conn-card-top">` +
                 `<div class="conn-card-title">` +
                   `<span>${esc(c.label)}</span>` +
-                  `<span class="step-chip">Local</span>` +
-                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                  `<span class="step-chip">${esc(c.localStatus?.label || c.runtime || 'Local')}</span>` +
+                  connPill(c) +
+                  localMetaHtml(c) +
                 `</div>` +
                 `<label class="switch">` +
                   `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
@@ -3834,8 +3927,9 @@ function bindEvents() {
               `<div class="conn-card-top">` +
                 `<div class="conn-card-title">` +
                   `<span>${esc(c.label)}</span>` +
-                  `<span class="step-chip">Local</span>` +
-                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                  `<span class="step-chip">${esc(c.localStatus?.label || c.runtime || 'Local')}</span>` +
+                  connPill(c) +
+                  localMetaHtml(c) +
                 `</div>` +
                 `<label class="switch">` +
                   `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
@@ -3916,8 +4010,9 @@ function bindEvents() {
               `<div class="conn-card-top">` +
                 `<div class="conn-card-title">` +
                   `<span>${esc(c.label)}</span>` +
-                  `<span class="step-chip">Local</span>` +
-                  `<span class="conn-status-pill ${c.connected ? 'is-ok' : 'is-off'}">${c.connected ? 'Ready' : 'Incomplete'}</span>` +
+                  `<span class="step-chip">${esc(c.localStatus?.label || c.runtime || 'Local')}</span>` +
+                  connPill(c) +
+                  localMetaHtml(c) +
                 `</div>` +
                 `<label class="switch">` +
                   `<input type="checkbox" data-toggle-conn="${esc(c.id)}" ${c.enabled ? 'checked' : ''} />` +
@@ -3950,17 +4045,23 @@ function bindEvents() {
     }
     const quickLocal = e.target.closest('[data-quick-add-local]');
     if (quickLocal) {
-      const [provider, rtLabel, baseUrl, model] = quickLocal.dataset.quickAddLocal.split('|');
+      const [idx, ...rest] = quickLocal.dataset.quickAddLocal.split('|');
+      const model = rest.join('|');
+      const rt = appState.localScan?.runtimes?.[Number(idx)];
+      if (!rt) return;
       try {
         await api('/api/connections', {
           method: 'POST',
           json: {
             category: 'local',
             kind: 'openai_compat',
-            provider,
-            label: `${rtLabel} · ${model}`.slice(0, 64),
-            baseUrl,
+            provider: rt.provider,
+            label: `${rt.label.replace(/ \(likely\)$/, '')} · ${model}`.slice(0, 64),
+            baseUrl: rt.baseUrl,
             model,
+            runtime: rt.runtime,
+            runtimeVersion: rt.version || '',
+            modelMeta: rt.modelMeta,
             role: /coder|code|deepseek/i.test(model) ? 'coding' : 'general',
             enabled: true,
           },
@@ -3983,6 +4084,7 @@ function bindEvents() {
       $('local-model').value = c.model;
       $('local-role').value = c.role;
       $('local-apikey').value = '';
+      if ($('local-tools')) $('local-tools').checked = Boolean(c.localTools);
       $('btn-save-local').textContent = 'Update local model';
       $('local-conn-form').hidden = false;
       $('local-label').focus();
@@ -3998,6 +4100,7 @@ function bindEvents() {
       $('conn-baseurl').value = c.baseUrl;
       $('conn-model').value = c.model;
       $('conn-role').value = c.role;
+      if ($('conn-private')) $('conn-private').checked = Boolean(c.privateNetwork);
       $('conn-apikey').value = '';
       $('conn-apikey').placeholder = c.apiKeyMasked ? `Keep existing (${c.apiKeyMasked})` : 'Paste new API key';
       $('btn-save-conn').textContent = 'Update provider';
@@ -4052,6 +4155,13 @@ function bindEvents() {
           historyTokenBudget,
           summaryConnId,
           prices,
+          webSearch: $('orch-web-search')?.value || 'ask',
+          ...(appState.user?.role === 'admin'
+            ? {
+                searxngUrl: ($('orch-searxng')?.value || '').trim(),
+                localHosts: ($('orch-local-hosts')?.value || '').split(/[\n,]+/).map((h) => h.trim()).filter(Boolean),
+              }
+            : {}),
           plannerId,
           workerIds,
           pipelineIds: workerIds,

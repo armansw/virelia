@@ -3055,3 +3055,18 @@ select.v-select-native {
   min-height: 28px;
   background: var(--bg);
 }
+
+/* A checkbox row inside a connection form. */
+.check-field > span {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  text-transform: none;
+  letter-spacing: 0;
+  line-height: 1.4;
+}
+.check-field input[type='checkbox'] {
+  width: auto;
+  margin-top: 2px;
+  flex: none;
+}

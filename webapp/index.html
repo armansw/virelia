@@ -461,6 +461,9 @@
                   <span>Optional token (usually blank)</span>
                   <input id="local-apikey" class="mono" type="password" placeholder="Optional bearer token" autocomplete="new-password" />
                 </label>
+                <label class="field field-span-2 check-field">
+                  <span><input id="local-tools" type="checkbox" /> Let this model use tools: read files, and with your approval write files, run commands and search the web, inside the chat's working folder</span>
+                </label>
               </div>
               <div class="form-actions">
                 <button class="btn btn-primary" type="submit" id="btn-save-local">Save local model</button>
@@ -591,6 +594,9 @@
                   <span>API key (encrypted at rest; leave blank when editing to keep existing)</span>
                   <input id="conn-apikey" class="mono" type="password" placeholder="sk-..." autocomplete="new-password" />
                 </label>
+                <label class="field field-span-2 check-field" data-owner-only>
+                  <span><input id="conn-private" type="checkbox" /> Private network: this server is on this machine or my LAN (LiteLLM, one-api, a company gateway). Owner only.</span>
+                </label>
               </div>
               <div class="form-actions">
                 <button class="btn btn-primary" type="submit" id="btn-save-conn">Save provider</button>
@@ -708,6 +714,22 @@
                 <label class="field">
                   <span>Summaries of older turns made by</span>
                   <select id="orch-summary-conn"></select>
+                </label>
+                <label class="field">
+                  <span>Web search</span>
+                  <select id="orch-web-search">
+                    <option value="ask">Ask: offer it when a message needs current information (default)</option>
+                    <option value="auto">Auto: search those messages automatically</option>
+                    <option value="off">Off: only when I turn it on for a message</option>
+                  </select>
+                </label>
+                <label class="field" data-owner-only>
+                  <span>Search provider: SearXNG URL (or VIRELIA_BRAVE_API_KEY on the server)</span>
+                  <input id="orch-searxng" class="mono" type="url" placeholder="http://127.0.0.1:8888" />
+                </label>
+                <label class="field field-span-2" data-owner-only>
+                  <span>Extra hosts for the local model scan (LAN or Tailscale; "host" or "host:port", one per line)</span>
+                  <textarea id="orch-local-hosts" rows="2" spellcheck="false" class="mono" placeholder="gpu-box&#10;192.168.1.20:11434"></textarea>
                 </label>
               </div>
               <details class="field">
