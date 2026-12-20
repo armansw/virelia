@@ -497,7 +497,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
 
   function ensureUserDirs(user) {
     const uDir = join(usersDir, String(user.id));
-    mkdirSync(uDir, { recursive: true });
+    mkdirSync(uDir, { recursive: true, mode: 0o700 });
     if (user.workspaceDir && !existsSync(user.workspaceDir)) mkdirSync(user.workspaceDir, { recursive: true });
     if (user.cliHome && !existsSync(user.cliHome)) mkdirSync(user.cliHome, { recursive: true });
     return uDir;

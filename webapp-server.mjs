@@ -632,10 +632,74 @@ export function startWebAppServer(deps) {
     }
   }
 
+  // Files that belong to a session: job logs of its turns and the uploads
+  // attached to its messages. Removed with the session (and by retention).
+  function userFilesRoot(uid) {
+    const u = vault.getUser(uid);
+    return resolve(u?.role === 'admin' ? filesDir : join(filesDir, String(uid)));
+  }
+  function purgeSessionArtifacts(uid, session) {
+    const jobIds = new Set((session.messages || []).map((m) => m.jobId).filter(Boolean).map(String));
+    const jobsDir = resolve(join(hubDir, 'jobs'));
+    let stateChanged = false;
+    if (jobIds.size && Array.isArray(state?.jobs)) {
+      state.jobs = state.jobs.filter((j) => {
+        if (!jobIds.has(String(j.id)) || String(j.uid) !== String(uid)) return true;
+        stateChanged = true;
+        return false;
+      });
+    }
+    for (const jid of jobIds) {
+      const f = resolve(jobsDir, `${basename(jid)}.log`);
+      if (dirname(f) === jobsDir) rmSync(f, { force: true });
+    }
+    const root = userFilesRoot(uid);
+    for (const m of session.messages || []) {
+      for (const a of Array.isArray(m.attachments) ? m.attachments : []) {
+        const p = resolve(String(a?.path || ''));
+        if (a?.path && p.startsWith(root + '/')) rmSync(p, { force: true });
+      }
+    }
+    if (stateChanged) {
+      try {
+        saveState(state);
+      } catch {}
+    }
+  }
+
+  // Optional retention: VIRELIA_CHAT_RETENTION_DAYS=N deletes sessions (and
+  // their logs and uploads) not updated for N days. 0/unset keeps everything.
+  const RETENTION_DAYS = Number(process.env.VIRELIA_CHAT_RETENTION_DAYS || 0);
+  function applyRetention(uid) {
+    if (!(RETENTION_DAYS > 0)) return 0;
+    const key = String(uid);
+    const store = userStores.get(key);
+    if (!store) return 0;
+    const cutoff = Date.now() - RETENTION_DAYS * 86400_000;
+    const expired = store.sessions.filter(
+      (sess) => !activeRuns.has(`${key}:${sess.id}`) && Date.parse(sess.updatedAt || sess.createdAt || 0) < cutoff,
+    );
+    if (!expired.length) return 0;
+    for (const sess of expired) purgeSessionArtifacts(key, sess);
+    const gone = new Set(expired);
+    store.sessions = store.sessions.filter((sess) => !gone.has(sess));
+    persistUserStore(key);
+    return expired.length;
+  }
+  if (RETENTION_DAYS > 0) {
+    for (const u of vault.getRegistry().users || []) {
+      try {
+        getUserStore(u.id);
+        applyRetention(u.id);
+      } catch {}
+    }
+  }
+
   // Drop idle accounts' history from memory; it is reloaded from disk on use.
   const IDLE_STORE_MS = 30 * 60_000;
   const evictTimer = setInterval(() => {
     const now = Date.now();
+    for (const key of userStores.keys()) applyRetention(key);
     for (const [key, at] of storeUsedAt) {
       if (now - at < IDLE_STORE_MS || dirtyStores.has(key)) continue;
       if ([...activeRuns.keys()].some((k) => k.startsWith(`${key}:`))) continue;
@@ -670,7 +734,7 @@ export function startWebAppServer(deps) {
 
   function allowedRootsForUser(user) {
     if (user.role === 'admin') {
-      return ['/root/.grok/sessions/', '/tmp/agent-hub-files/', '/root/', '/srv/agents/', join(hubDir, 'users', user.id), user.workspaceDir];
+      return ['/root/.grok/sessions/', `${resolve(filesDir)}/`, '/root/', '/srv/agents/', join(hubDir, 'users', user.id), user.workspaceDir];
     }
     return [user.workspaceDir, user.cliHome, join(filesDir, String(user.id))];
   }
@@ -2521,6 +2585,7 @@ export function startWebAppServer(deps) {
           if (run) run.abort.abort();
           const store = getUserStore(user.id);
           store.sessions = store.sessions.filter((x) => x.id !== s.id);
+          purgeSessionArtifacts(user.id, s);
           persistUserStore(user.id);
           broadcast(user.id, 'session_deleted', { id: s.id });
           return sendJson(res, 200, { ok: true });
@@ -2668,11 +2733,11 @@ export function startWebAppServer(deps) {
       // Uploads (per-user folder)
       if (req.method === 'POST' && pathname === '/api/upload') {
         const userFilesDir = user.role === 'admin' ? filesDir : join(filesDir, String(user.id));
-        mkdirSync(userFilesDir, { recursive: true });
+        mkdirSync(userFilesDir, { recursive: true, mode: 0o700 });
         const safeName = basename(String(req.headers['x-filename'] || 'upload.bin')).replace(/[^a-zA-Z0-9._-]/g, '_');
         const buf = await readRawBody(req, 25 * 1024 * 1024);
         const dest = join(userFilesDir, `${Date.now()}_${safeName}`);
-        writeFileSync(dest, buf);
+        writeFileSync(dest, buf, { mode: 0o600 });
         return sendJson(res, 201, {
           ok: true,
           path: dest,
@@ -2684,11 +2749,11 @@ export function startWebAppServer(deps) {
 
       // Local Whisper voice transcription
       if (req.method === 'POST' && pathname === '/api/transcribe') {
-        mkdirSync(voiceDir, { recursive: true });
+        mkdirSync(voiceDir, { recursive: true, mode: 0o700 });
         const buf = await readRawBody(req, 15 * 1024 * 1024);
         const ext = String(req.headers['x-audio-ext'] || 'webm').replace(/[^a-z0-9]/gi, '') || 'webm';
         const localAudio = join(voiceDir, `web_${user.id}_${Date.now()}.${ext}`);
-        writeFileSync(localAudio, buf);
+        writeFileSync(localAudio, buf, { mode: 0o600 });
         try {
           const { stdout } = await execFileAsync(transcribeBin, [transcribeScript, localAudio], { timeout: 120_000 });
           return sendJson(res, 200, { ok: true, text: stdout.trim() });

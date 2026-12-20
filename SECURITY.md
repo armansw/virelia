@@ -13,9 +13,12 @@ Virelia is designed for self-hosted, multi-user, and multi-server operation:
 - **Sign-in limits**: unauthenticated request bodies are capped at 16 KB, and failed passphrase, invite and link attempts back off per client address (the right-most `X-Forwarded-For` entry when the request comes from a local reverse proxy; set `VIRELIA_TRUST_PROXY=0` to disable).
 - **Blocked agent actions**: when a CLI agent's sandbox refuses a specific action (reported in its structured events), Virelia can run exactly that action once after you confirm with your passphrase (or fresh Telegram sign-in), then resumes the agent in its sandbox. There is no full-access re-run.
 
+- **Data at rest and retention**: the data directory (`AGENT_HUB_DIR`) is set to mode `0700` at start-up; chat history (`users/<id>/sessions.json`), job logs (`jobs/`), uploads (`files/`) and voice notes (`voice/`) are written `0600` inside it. Chats are not encrypted, so treat the data directory like the machine's home folder. Deleting a chat also deletes its job logs, job records and the files uploaded to it. Job logs are pruned after 14 days (newest 50 kept), uploads after 7 days, voice notes after 1 day. Set `VIRELIA_CHAT_RETENTION_DAYS=N` to delete chats (with their logs and uploads) not updated for N days; by default chats are kept until you delete them. Stored history is capped per account and per chat (see `.env.example`).
+
 ## Upgrading to the hardened release
 
 - On first start the vault is migrated to a dedicated key in `$AGENT_HUB_DIR/.virelia-keys.json`; each old profile is kept as `profile.enc.json.bak-v1-*`. Back up the keys file together with your data. If a profile was encrypted with a secret you have since changed, start once with `VIRELIA_LEGACY_VAULT_SECRETS=<old secret>`; until then that profile is reported as locked and left untouched.
+- Uploads and voice notes moved from `/tmp/agent-hub-files` and `/tmp/agent-hub-voice` to `files/` and `voice/` in the data directory (override with `AGENT_HUB_FILES_DIR`). Files already in `/tmp` are not moved.
 - Existing sign-ins and old `#token=` links stop working. Sign in again with the passphrase (standalone: `.standalone-auth.json` in the data directory), the desktop launcher, `/app` in Telegram, or `node open-local.mjs --print <dataDir>` (set `WEBAPP_URL` to print a link for your public URL).
 
 ## Reporting a Vulnerability

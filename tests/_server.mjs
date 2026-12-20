@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { startWebAppServer } from '../webapp-server.mjs';
 
 export async function bootServer(overrides = {}) {
-  const hubDir = mkdtempSync(join(tmpdir(), 'virelia-http-'));
+  const hubDir = overrides.hubDir || mkdtempSync(join(tmpdir(), 'virelia-http-'));
   const ws = join(hubDir, 'workspace');
   mkdirSync(ws, { recursive: true });
   const prevCwd = process.env.AGENT_HUB_CWD;
@@ -54,12 +54,12 @@ export async function bootServer(overrides = {}) {
     const r = await call('/api/auth', { method: 'POST', json: { password } });
     return r.data.token;
   }
-  async function close() {
+  async function close({ keep = false } = {}) {
     handle.close();
     await new Promise((r) => setTimeout(r, 10));
     if (prevCwd === undefined) delete process.env.AGENT_HUB_CWD;
     else process.env.AGENT_HUB_CWD = prevCwd;
-    rmSync(hubDir, { recursive: true, force: true });
+    if (!keep) rmSync(hubDir, { recursive: true, force: true });
   }
   return { handle, hubDir, ws, base, call, login, close, pendingApprovals };
 }

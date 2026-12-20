@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { AGENT_ENV, checkStatus, DEFAULT_CWD, orchestrate, runAgent, runProcess, runTeam } from './agents.mjs';
@@ -16,8 +16,10 @@ const HUB_DIR =
 let webAppHandle = null;
 const STATE_FILE = join(HUB_DIR, 'state.json');
 const JOBS_DIR = join(HUB_DIR, 'jobs');
-const FILES_DIR = '/tmp/agent-hub-files';
-const VOICE_DIR = '/tmp/agent-hub-voice';
+// Uploads and voice notes live in the private data directory, not in a
+// predictable shared /tmp path.
+const FILES_DIR = process.env.AGENT_HUB_FILES_DIR || join(HUB_DIR, 'files');
+const VOICE_DIR = join(HUB_DIR, 'voice');
 const TRANSCRIBE_BIN = existsSync('/opt/agent-hub/.venv/bin/python3')
   ? '/opt/agent-hub/.venv/bin/python3'
   : 'python3';
@@ -429,7 +431,7 @@ async function downloadTelegramFile(fileId, destPath) {
     signal: AbortSignal.timeout(30_000),
   });
   if (!dl.ok) throw new Error(`Download failed (${dl.status})`);
-  writeFileSync(destPath, Buffer.from(await dl.arrayBuffer()));
+  writeFileSync(destPath, Buffer.from(await dl.arrayBuffer()), { mode: 0o600 });
   return filePath;
 }
 
@@ -453,10 +455,20 @@ function pushHistory(ctx, role, text) {
 }
 
 function saveJobLog(jobId, content) {
-  mkdirSync(JOBS_DIR, { recursive: true });
-  const file = join(JOBS_DIR, `${jobId}.log`);
-  writeFileSync(file, content);
+  mkdirSync(JOBS_DIR, { recursive: true, mode: 0o700 });
+  const file = join(JOBS_DIR, `${basename(String(jobId))}.log`);
+  writeFileSync(file, content, { mode: 0o600 });
   return file;
+}
+
+// The data directory holds keys, vaults, chats and logs: owner-only.
+function securePrivateDir(dir) {
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+  } catch (err) {
+    console.error(`Could not restrict ${dir} to mode 0700: ${err.message}`);
+  }
 }
 
 function recordJob(jobMeta) {
@@ -903,7 +915,7 @@ async function handleMessage(msg) {
   const photo = Array.isArray(msg.photo) && msg.photo.length ? msg.photo.at(-1) : null;
   const video = msg.video || msg.video_note;
   if (photo?.file_id || video?.file_id) {
-    mkdirSync(FILES_DIR, { recursive: true });
+    mkdirSync(FILES_DIR, { recursive: true, mode: 0o700 });
     const ext = photo ? 'jpg' : 'mp4';
     const dest = join(FILES_DIR, `media-${Date.now()}.${ext}`);
     try {
@@ -920,7 +932,7 @@ async function handleMessage(msg) {
   }
 
   if (msg.document?.file_id) {
-    mkdirSync(FILES_DIR, { recursive: true });
+    mkdirSync(FILES_DIR, { recursive: true, mode: 0o700 });
     const name = basename(msg.document.file_name || `upload-${Date.now()}`);
     const dest = join(FILES_DIR, name);
     try {
@@ -1203,6 +1215,8 @@ async function poll() {
 
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
   process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  securePrivateDir(HUB_DIR);
+  for (const d of [JOBS_DIR, FILES_DIR, VOICE_DIR]) securePrivateDir(d);
 
   runCleanup();
   setInterval(runCleanup, 6 * 3600_000);
