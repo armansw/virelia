@@ -288,9 +288,10 @@ class VireliaWindow(Gtk.Window):
 
 def main() -> int:
     if len(sys.argv) < 3:
-        print("Usage: virelia-desktop.py <url> <data_dir>", file=sys.stderr)
+        print("Usage: virelia-desktop.py <url|-> <data_dir>", file=sys.stderr)
         return 2
-    url = sys.argv[1]
+    # "-" reads the one-time sign-in link from stdin so it stays out of argv.
+    url = sys.stdin.readline().strip() if sys.argv[1] == "-" else sys.argv[1]
     data_dir = Path(sys.argv[2]).expanduser()
     here = Path(__file__).resolve().parent
     icon_path = here / "webapp" / "icon-512.png"

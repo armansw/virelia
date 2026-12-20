@@ -36,6 +36,7 @@ export function AuthScreen({ initialServerUrl = '', onAuthenticated }: Props) {
     let targetUrl = normalizeServerUrl(serverUrl);
     let token = '';
     let password = '';
+    let loginTicket = '';
 
     if (mode === 'token') {
       const parsed = extractTokenFromInput(credential);
@@ -44,6 +45,7 @@ export function AuthScreen({ initialServerUrl = '', onAuthenticated }: Props) {
         setServerUrl(parsed.serverUrl);
       }
       token = parsed.token;
+      loginTicket = parsed.loginTicket || '';
     } else {
       password = credential.trim();
     }
@@ -52,7 +54,7 @@ export function AuthScreen({ initialServerUrl = '', onAuthenticated }: Props) {
       setError('Enter your Virelia server URL (or paste a full login link).');
       return;
     }
-    if (!token && !password) {
+    if (!token && !password && !loginTicket) {
       setError(mode === 'token' ? 'Paste your login token or 1-click URL.' : 'Enter your admin passphrase.');
       return;
     }
@@ -61,7 +63,7 @@ export function AuthScreen({ initialServerUrl = '', onAuthenticated }: Props) {
     try {
       const res = await VireliaClient.authenticate(
         targetUrl,
-        mode === 'token' ? { token } : { password },
+        mode === 'token' ? (loginTicket ? { loginTicket } : { token }) : { password },
       );
       onAuthenticated({ serverUrl: targetUrl, token: res.token }, res.user);
     } catch (err: any) {
@@ -134,7 +136,7 @@ export function AuthScreen({ initialServerUrl = '', onAuthenticated }: Props) {
             onChangeText={setCredential}
             placeholder={
               mode === 'token'
-                ? 'Paste https://.../#token=... or raw token'
+                ? 'Paste https://.../#login=... or raw token'
                 : 'Enter VIRELIA_ADMIN_PASSWORD'
             }
             placeholderTextColor={colors.muted}

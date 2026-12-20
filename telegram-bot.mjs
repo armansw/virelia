@@ -1003,7 +1003,7 @@ async function handleMessage(msg) {
     const loginLink = webAppHandle ? webAppHandle.issueLoginLink(WEBAPP_URL) : WEBAPP_URL;
     await sendHtml(
       chatId,
-      `<b>🚀 Virelia</b>\n\nTap below to open inside Telegram, or open the link in Safari/Chrome and tap <b>Add to Home Screen</b> for a full-screen Virelia app (stays signed in for 30 days):\n\n<a href="${esc(loginLink)}">Open Virelia in Browser / PWA</a>`,
+      `<b>🚀 Virelia</b>\n\nTap below to open inside Telegram, or open the link in Safari/Chrome and tap <b>Add to Home Screen</b> for a full-screen Virelia app. The link works once and expires in 15 minutes; send /app again for a new one.\n\n<a href="${esc(loginLink)}">Open Virelia in Browser / PWA</a>`,
       {
         inline_keyboard: [[{ text: '🚀 Open Virelia', web_app: { url: WEBAPP_URL } }]],
       },
@@ -1241,8 +1241,10 @@ async function poll() {
     console.log('  Virelia — Standalone Web/PWA Mode (No Telegram required)');
     console.log(`  App URL:        ${baseUrl}`);
     if (process.env.VIRELIA_VIOLET === '1') return;
-    console.log(`  1-Click Login:  ${webAppHandle.issueLoginLink(baseUrl, 'local-admin')}`);
-    console.log(`  Passphrase:     ${adminPassword}`);
+    // Secrets never go to stdout: it ends up in journald / docker logs.
+    if (process.env.VIRELIA_ADMIN_PASSWORD) console.log('  Passphrase:     the VIRELIA_ADMIN_PASSWORD you configured');
+    else console.log(`  Passphrase:     stored in ${join(HUB_DIR, '.standalone-auth.json')} (chmod 600)`);
+    console.log(`  One-time link:  node open-local.mjs --print ${HUB_DIR}   (run in a terminal)`);
     console.log('============================================================');
     console.log('');
     return;

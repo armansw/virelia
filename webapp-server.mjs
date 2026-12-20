@@ -42,6 +42,7 @@ import {
   startCliDeviceLogin,
   testConnection,
 } from './agents.mjs';
+import { createAuthStore, readSignedToken, signToken } from './auth.mjs';
 import {
   createVaultManager,
   loadOrCreateHubKeys,
@@ -95,32 +96,17 @@ export function verifyTelegramInitData(initData, botToken, allowedUserId = null,
   return { ok: true, user };
 }
 
-export function issueAppToken(userId, botToken, ttlSec = 86_400) {
-  const payload = Buffer.from(
-    JSON.stringify({ uid: String(userId), exp: Math.floor(Date.now() / 1000) + ttlSec }),
-    'utf8',
-  ).toString('base64url');
-  const sig = createHmac('sha256', `AgentHubToken:${botToken}`).update(payload).digest('base64url');
-  return `${payload}.${sig}`;
+// Low-level signed claims, kept for tooling and tests. The server itself only
+// accepts tokens that are backed by a live session record (see auth.mjs).
+export function issueAppToken(userId, key, ttlSec = 86_400) {
+  return signToken({ uid: String(userId), exp: Math.floor(Date.now() / 1000) + ttlSec }, key);
 }
 
-export function verifyAppToken(token, botToken, allowedUserId = null) {
-  if (!token || !botToken || !token.includes('.')) return null;
-  const [payload, sig] = token.split('.');
-  if (!payload || !sig) return null;
-  const expected = createHmac('sha256', `AgentHubToken:${botToken}`).update(payload).digest('base64url');
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    if (!parsed?.uid || !parsed?.exp) return null;
-    if (Math.floor(Date.now() / 1000) > parsed.exp) return null;
-    if (allowedUserId && String(parsed.uid) !== String(allowedUserId)) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+export function verifyAppToken(token, key, allowedUserId = null) {
+  const parsed = readSignedToken(token, key);
+  if (!parsed) return null;
+  if (allowedUserId && String(parsed.uid) !== String(allowedUserId)) return null;
+  return parsed;
 }
 
 export function loadSessionsStore(filePath) {
@@ -409,6 +395,10 @@ export function startWebAppServer(deps) {
   const hubKeys = deps.keys || loadOrCreateHubKeys(hubDir);
   const signingSecret = hubKeys.signingKey;
   const effectiveAdminId = String(allowedUserId || 'local-admin');
+  const auth = createAuthStore({ file: join(hubDir, 'auth-sessions.json'), signingKey: signingSecret });
+  if (auth.syncPasswordFingerprint(adminPassword, effectiveAdminId)) {
+    console.log('Admin passphrase changed: signed out all owner sessions.');
+  }
 
   let standaloneLegacySecret = '';
   try {
@@ -510,6 +500,16 @@ export function startWebAppServer(deps) {
       } catch {
         sseClients.delete(res);
       }
+    }
+  }
+
+  function closeStreams(match) {
+    for (const [res, meta] of sseClients.entries()) {
+      if (!match(meta)) continue;
+      sseClients.delete(res);
+      try {
+        res.end();
+      } catch {}
     }
   }
 
@@ -621,17 +621,27 @@ export function startWebAppServer(deps) {
     return getUserStore(uid).sessions.find((s) => s.id === sessionId) || null;
   }
 
-  function authenticate(req, urlObj) {
+  // Bearer session tokens only come from the Authorization header. The only
+  // URL credential is a ticket, accepted solely for the purpose/path it names.
+  function authenticate(req, urlObj, ticketScope = null) {
     const authHeader = req.headers.authorization || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const queryTok = urlObj.searchParams.get('t') || '';
-    const token = bearer || queryTok;
-    if (token) {
-      const verified = verifyAppToken(token, signingSecret);
+    if (bearer) {
+      const verified = auth.verifySession(bearer);
       if (verified) {
         const user = vault.getUser(verified.uid);
-        if (user && user.status === 'active') return { ok: true, uid: user.id, user };
+        if (user && user.status === 'active') return { ok: true, uid: user.id, user, sid: verified.sid };
       }
+      return { ok: false };
+    }
+    const ticket = urlObj.searchParams.get('ticket') || '';
+    if (ticket && ticketScope) {
+      const verified = auth.verifyTicket(ticket, ticketScope);
+      if (verified) {
+        const user = vault.getUser(verified.uid);
+        if (user && user.status === 'active') return { ok: true, uid: user.id, user, sid: verified.sid };
+      }
+      return { ok: false };
     }
     const initHeader = req.headers['x-telegram-init-data'] || '';
     if (initHeader && botToken) {
@@ -1686,9 +1696,18 @@ export function startWebAppServer(deps) {
       // Auth endpoint (token + standalone passphrase + Telegram multi-user/invite)
       if (req.method === 'POST' && pathname === '/api/auth') {
         const body = await readJsonBody(req);
+        const ua = String(req.headers['user-agent'] || '');
+        if (typeof body.loginTicket === 'string' && body.loginTicket) {
+          const uid = auth.consumeLoginTicket(body.loginTicket);
+          if (!uid) return sendJson(res, 401, { error: 'This sign-in link has expired or was already used. Open a fresh one.' });
+          const user = vault.getUser(uid);
+          if (!user || user.status !== 'active') return sendJson(res, 403, { error: 'Account pending or disabled' });
+          const { token } = auth.issueSession(user.id, { method: 'link', ua });
+          return sendJson(res, 200, { ok: true, token, user });
+        }
         if (body.token) {
-          const v = verifyAppToken(body.token, signingSecret);
-          if (!v) return sendJson(res, 401, { error: 'Invalid or expired token' });
+          const v = auth.verifySession(String(body.token));
+          if (!v) return sendJson(res, 401, { error: 'Your session has ended. Sign in again.' });
           const user = vault.getUser(v.uid);
           if (!user || user.status !== 'active') return sendJson(res, 403, { error: 'Account pending or disabled' });
           return sendJson(res, 200, { ok: true, token: body.token, user });
@@ -1705,7 +1724,7 @@ export function startWebAppServer(deps) {
           }
           const user = vault.getUser(effectiveAdminId);
           if (!user) return sendJson(res, 500, { error: 'Admin user not initialized' });
-          const token = issueAppToken(user.id, signingSecret);
+          const { token } = auth.issueSession(user.id, { method: 'password', ua });
           return sendJson(res, 200, { ok: true, token, user });
         }
 
@@ -1738,13 +1757,53 @@ export function startWebAppServer(deps) {
           });
         }
 
-        const token = issueAppToken(user.id, signingSecret);
+        const { token } = auth.issueSession(user.id, { method: 'telegram', ua });
         return sendJson(res, 200, { ok: true, token, user });
       }
 
-      const auth = authenticate(req, urlObj);
-      if (!auth.ok) return sendJson(res, 401, { error: 'Unauthorized' });
-      const { user } = auth;
+      let ticketScope = null;
+      if (req.method === 'GET' && pathname === '/api/events') ticketScope = { purpose: 'events', path: '/api/events' };
+      if (req.method === 'GET' && pathname === '/api/media') {
+        ticketScope = { purpose: 'media', path: resolve(String(urlObj.searchParams.get('p') || '/')) };
+      }
+      const authResult = authenticate(req, urlObj, ticketScope);
+      if (!authResult.ok) return sendJson(res, 401, { error: 'Unauthorized' });
+      const { user } = authResult;
+
+      if (req.method === 'POST' && pathname === '/api/auth/logout') {
+        if (authResult.sid) {
+          auth.revoke(authResult.sid);
+          closeStreams((m) => m.sid === authResult.sid);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && pathname === '/api/auth/logout-all') {
+        const revoked = auth.revokeAll(user.id);
+        closeStreams((m) => m.uid === String(user.id));
+        return sendJson(res, 200, { ok: true, revoked });
+      }
+      if (req.method === 'GET' && pathname === '/api/auth/sessions') {
+        return sendJson(res, 200, { sessions: auth.listSessions(user.id).map((x) => ({ ...x, current: x.sid === authResult.sid, sid: undefined })) });
+      }
+
+      // Short-lived, single-purpose URL tickets for EventSource and <img>/<video>.
+      if (req.method === 'POST' && pathname === '/api/tickets') {
+        const body = await readJsonBody(req, 64 * 1024);
+        if (body.purpose === 'events') {
+          return sendJson(res, 200, auth.issueTicket({ uid: user.id, sid: authResult.sid, purpose: 'events', path: '/api/events' }));
+        }
+        if (body.purpose === 'media') {
+          const paths = (Array.isArray(body.paths) ? body.paths : [body.path]).filter((x) => typeof x === 'string').slice(0, 50);
+          const tickets = [];
+          for (const p of paths) {
+            const safe = safeMediaPathForUser(user, p);
+            if (!safe) continue;
+            tickets.push({ path: p, ...auth.issueTicket({ uid: user.id, sid: authResult.sid, purpose: 'media', path: safe }) });
+          }
+          return sendJson(res, 200, { tickets });
+        }
+        return sendJson(res, 400, { error: 'Unknown ticket purpose' });
+      }
 
       // Current user & presets
       if (req.method === 'GET' && pathname === '/api/me') {
@@ -1768,7 +1827,7 @@ export function startWebAppServer(deps) {
           'X-Accel-Buffering': 'no',
         });
         res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, uid: user.id, ts: Date.now() })}\n\n`);
-        sseClients.set(res, { uid: user.id });
+        sseClients.set(res, { uid: user.id, sid: authResult.sid || null });
         const keepalive = setInterval(() => {
           try {
             res.write(': ping\n\n');
@@ -2037,6 +2096,10 @@ export function startWebAppServer(deps) {
           const body = await readJsonBody(req);
           const updated = vault.updateUser(patchUserMatch[1], body);
           if (!updated) return sendJson(res, 404, { error: 'User not found' });
+          if (updated.status !== 'active') {
+            auth.revokeAll(updated.id);
+            closeStreams((m) => m.uid === String(updated.id));
+          }
           return sendJson(res, 200, { ok: true, user: updated });
         }
         if (req.method === 'POST' && pathname === '/api/admin/sandbox-token') {
@@ -2045,7 +2108,7 @@ export function startWebAppServer(deps) {
             { forcePending: false },
           );
           vault.updateUser(sandboxUser.id, { status: 'active', role: 'member', allowShell: false });
-          const token = issueAppToken(sandboxUser.id, signingSecret, 3600);
+          const { token } = auth.issueSession(sandboxUser.id, { method: 'sandbox', ttlSec: 3600 });
           return sendJson(res, 200, { ok: true, token, user: vault.getUser(sandboxUser.id) });
         }
       }
@@ -2439,8 +2502,9 @@ export function startWebAppServer(deps) {
   return {
     server,
     vault,
-    issueLoginLink: (baseUrl, uid = allowedUserId) =>
-      `${baseUrl.replace(/\/+$/, '')}/#token=${issueAppToken(uid, signingSecret, 30 * 86_400)}`,
+    // One-time sign-in link; the session it creates is revocable like any other.
+    issueLoginLink: (baseUrl, uid = allowedUserId, ttlSec = 15 * 60) =>
+      `${baseUrl.replace(/\/+$/, '')}/#login=${encodeURIComponent(auth.issueLoginTicket(uid, ttlSec))}`,
     close: () => {
       for (const run of activeRuns.values()) run.abort.abort();
       for (const res of sseClients.keys()) {

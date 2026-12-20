@@ -121,7 +121,8 @@ ipcMain.handle('virelia:connect', async (_evt, rawUrl) => {
   let url = String(rawUrl || '').trim();
   if (!url) throw new Error('Enter a Virelia server URL');
   if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  const cfg = { ...loadConfig(), serverUrl: url };
+  // Never persist a one-time sign-in link: store the server URL without its #fragment.
+  const cfg = { ...loadConfig(), serverUrl: url.split('#')[0] };
   saveConfig(cfg);
   if (mainWin) await mainWin.loadURL(url);
   return { ok: true };

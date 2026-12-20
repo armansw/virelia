@@ -48,7 +48,7 @@ cd virelia
 npm run setup            # interactive wizard (Standalone Web/PWA or Telegram mode)
 node --env-file=.env telegram-bot.mjs
 ```
-Or run instantly with zero config (auto-generates a passphrase & 1-click login URL in `./data`):
+Or run instantly with zero config (auto-generates a passphrase in `./data/.standalone-auth.json`; `node open-local.mjs --print ./data` prints a one-time sign-in link):
 ```bash
 npm start
 ```

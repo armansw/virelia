@@ -17,8 +17,13 @@ export function normalizeServerUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
-export function extractTokenFromInput(raw: string): { serverUrl?: string; token: string } {
+export function extractTokenFromInput(raw: string): { serverUrl?: string; token: string; loginTicket?: string } {
   const s = raw.trim();
+  // One-time sign-in link (#login=<ticket>), exchanged for a session on sign-in.
+  const loginMatch = s.match(/^(https?:\/\/[^#\s]+)#login=([A-Za-z0-9._%-]+)$/);
+  if (loginMatch) {
+    return { serverUrl: normalizeServerUrl(loginMatch[1]), token: '', loginTicket: decodeURIComponent(loginMatch[2]) };
+  }
   const hashMatch = s.match(/^(https?:\/\/[^#\s]+)#token=([A-Za-z0-9._-]+)$/);
   if (hashMatch) {
     return { serverUrl: normalizeServerUrl(hashMatch[1]), token: hashMatch[2] };
@@ -88,7 +93,7 @@ export class VireliaClient {
 
   static async authenticate(
     serverUrl: string,
-    opts: { token?: string; password?: string },
+    opts: { token?: string; password?: string; loginTicket?: string },
   ): Promise<{ token: string; user: UserProfile }> {
     const base = normalizeServerUrl(serverUrl);
     const res = await fetch(`${base}/api/auth`, {
@@ -187,9 +192,11 @@ export class VireliaClient {
       if (closed) return;
       let cursor = 0;
       let buffer = '';
-      const url = `${this.baseUrl}/api/events?token=${encodeURIComponent(this.token)}`;
+      // The session token goes in the Authorization header, never the URL.
+      const url = `${this.baseUrl}/api/events`;
       xhr = new XMLHttpRequest();
       xhr.open('GET', url, true);
+      xhr.setRequestHeader('Authorization', `Bearer ${this.token}`);
       xhr.setRequestHeader('Accept', 'text/event-stream');
       xhr.setRequestHeader('Cache-Control', 'no-cache');
 
