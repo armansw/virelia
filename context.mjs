@@ -62,6 +62,25 @@ const WINDOWS = [
   [/^qwen/, 32_768],
 ];
 
+// Most output tokens one reply may ask for, where a model's cap is below the
+// 16k Virelia asks for by default (asking for more is a 400 from Anthropic).
+const OUTPUT_CAPS = [
+  [/^claude-3-(opus|sonnet|haiku)(-|$)/, 4096],
+  [/^claude-3-5-/, 8192],
+  [/^gpt-4(-|$)/, 4096],
+  [/^gpt-4o|^gpt-4-turbo/, 16_384],
+];
+export const DEFAULT_MAX_OUTPUT = 16_384;
+
+/** Output tokens to ask for: discovery metadata, else the catalog, never above `want`. */
+export function maxOutputFor(conn = {}, model = conn?.model, want = DEFAULT_MAX_OUTPUT) {
+  const id = String(model || '').toLowerCase().replace(/^.*\//, '');
+  const meta = Number(conn?.modelMeta?.[model]?.maxOutput || 0);
+  if (meta > 0) return Math.min(want, meta);
+  for (const [re, n] of OUTPUT_CAPS) if (re.test(id)) return Math.min(want, n);
+  return want;
+}
+
 /** Context window in tokens for a connection + model, or the safe default. */
 export function contextWindowFor(conn = {}, model = conn?.model) {
   const id = String(model || '').toLowerCase().replace(/^.*\//, '');

@@ -1,6 +1,7 @@
 import { isValidSshName } from './agents.mjs';
 import { violetConnections, VIOLET_URL } from './violet.mjs';
 import { urlOrigin } from './netguard.mjs';
+import { parseHostEntry, sanitizeModelMeta } from './local-discovery.mjs';
 import { ensureMemberDirs, isIsolatedHome, memberDirs, memberIsolation } from './isolation.mjs';
 import { execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
@@ -28,7 +29,7 @@ export const PROVIDER_PRESETS = [
     kind: 'openai_compat',
     label: 'OpenAI API',
     baseUrl: 'https://api.openai.com/v1',
-    defaultModel: 'gpt-4.1',
+    defaultModel: 'gpt-5',
     role: 'coding',
     keyPlaceholder: 'sk-proj-...',
   },
@@ -37,7 +38,7 @@ export const PROVIDER_PRESETS = [
     kind: 'anthropic',
     label: 'Anthropic API',
     baseUrl: 'https://api.anthropic.com',
-    defaultModel: 'claude-sonnet-4-5',
+    defaultModel: 'claude-sonnet-5-5',
     role: 'architecture',
     keyPlaceholder: 'sk-ant-...',
   },
@@ -91,7 +92,7 @@ export const PROVIDER_PRESETS = [
     kind: 'openai_compat',
     label: 'Custom OpenAI-Compatible',
     baseUrl: 'https://api.example.com/v1',
-    defaultModel: 'gpt-4.1',
+    defaultModel: '',
     role: 'general',
     keyPlaceholder: 'Optional API key',
   },
@@ -461,6 +462,14 @@ export function defaultOrchestratorConfig(connections) {
     // Price overrides, USD per 1M tokens: { "<model id or prefix*>": {in, out, cached?, cacheWrite?} }
     prices: {},
     notifyTelegramLongJobs: true,
+    // Web search: 'off' | 'ask' (offer it when a message looks like it needs
+    // current information) | 'auto' (search those automatically). A provider
+    // must be set up either way (websearch.mjs).
+    webSearch: process.env.VIRELIA_VIOLET === '1' ? 'auto' : 'ask',
+    // Owner only: a SearXNG instance for web search ('' = none / env).
+    searxngUrl: '',
+    // Owner only: extra hosts for the local model scan ("gpu-box", "192.168.1.20:11434").
+    localHosts: [],
     workerIds: enabledIds,
     pipelineIds: enabledIds.slice(0, 3),
     fallbackIds: enabledIds.slice(1).concat(enabledIds.slice(0, 1)),
@@ -875,6 +884,12 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
       baseUrl: conn.baseUrl || '',
       hasApiKey: Boolean(conn.apiKey),
       apiKeyMasked: maskSecret(conn.apiKey),
+      localTools: Boolean(conn.localTools),
+      privateNetwork: Boolean(conn.privateNetwork),
+      runtime: conn.runtime || '',
+      runtimeVersion: conn.runtimeVersion || '',
+      modelMeta: conn.modelMeta || null,
+      lastCheck: conn.lastCheck || null,
       createdAt: conn.createdAt,
     };
   }
@@ -1008,8 +1023,21 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
             ? ''
             : existing?.apiKey || '',
       ...(existing?.keyDropped && !(typeof input.apiKey === 'string' && input.apiKey.trim()) ? { keyDropped: existing.keyDropped } : {}),
+      // Local models: let this model use Virelia's file/shell/web tools (with approvals).
+      localTools: typeof input.localTools === 'boolean' ? input.localTools : Boolean(existing?.localTools),
+      // Owner only (enforced by the server): a Custom/OpenAI connection to a
+      // proxy on this machine or the LAN (LiteLLM, one-api, a gateway).
+      privateNetwork: typeof input.privateNetwork === 'boolean' ? input.privateNetwork : Boolean(existing?.privateNetwork),
+      // What local discovery found: runtime, version and per-model metadata
+      // (context window used for history budgeting, size, chat vs embedding).
+      runtime: String(input.runtime ?? existing?.runtime ?? '').slice(0, 20),
+      runtimeVersion: String(input.runtimeVersion ?? existing?.runtimeVersion ?? '').slice(0, 40),
+      ...((input.modelMeta !== undefined ? sanitizeModelMeta(input.modelMeta) : existing?.modelMeta) ? { modelMeta: input.modelMeta !== undefined ? sanitizeModelMeta(input.modelMeta) : existing.modelMeta } : {}),
+      ...(existing?.lastCheck ? { lastCheck: existing.lastCheck } : {}),
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
+    // A new URL, key or model makes the last check meaningless.
+    if (existing?.lastCheck && (existing.baseUrl !== next.baseUrl || existing.model !== next.model || existing.apiKey !== next.apiKey)) delete next.lastCheck;
 
     // A stored key belongs to the host it was saved for. Pointing the
     // connection at another origin without supplying a new key drops the old
@@ -1039,6 +1067,37 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
 
     saveUserProfile(userId, profile);
     return { connection: next, profile };
+  }
+
+  /**
+   * Server-side state of a connection (not settable by clients): the last
+   * Test result ({ok, at, errorKind, error, latencyMs}) and what discovery
+   * found (runtime, runtimeVersion, modelMeta). Saves only on a change.
+   */
+  function setConnectionState(userId, connId, patch = {}) {
+    const profile = getUserProfile(userId);
+    const c = profile.connections.find((x) => x.id === connId);
+    if (!c) return null;
+    let changed = false;
+    if (patch.lastCheck !== undefined) {
+      c.lastCheck = patch.lastCheck;
+      changed = true;
+    }
+    for (const k of ['runtime', 'runtimeVersion']) {
+      if (typeof patch[k] === 'string' && patch[k] !== (c[k] || '')) {
+        c[k] = patch[k].slice(0, 40);
+        changed = true;
+      }
+    }
+    if (patch.modelMeta !== undefined) {
+      const m = sanitizeModelMeta(patch.modelMeta);
+      if (JSON.stringify(m) !== JSON.stringify(c.modelMeta)) {
+        c.modelMeta = m;
+        changed = true;
+      }
+    }
+    if (changed) saveUserProfile(userId, profile);
+    return c;
   }
 
   function deleteConnection(userId, connId) {
@@ -1083,6 +1142,16 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     }
     if (patch.prices && typeof patch.prices === 'object' && !Array.isArray(patch.prices)) o.prices = sanitizePrices(patch.prices);
     if (typeof patch.notifyTelegramLongJobs === 'boolean') o.notifyTelegramLongJobs = patch.notifyTelegramLongJobs;
+    if (['off', 'ask', 'auto'].includes(patch.webSearch)) o.webSearch = patch.webSearch;
+    const isOwner = getUser(userId)?.role === 'admin';
+    if (isOwner && typeof patch.searxngUrl === 'string') {
+      const url = patch.searxngUrl.trim().replace(/\/+$/, '');
+      if (url && !/^https?:\/\/[^\s/]+/i.test(url)) throw Object.assign(new Error('SearXNG URL must start with http:// or https://'), { status: 400 });
+      o.searxngUrl = url.slice(0, 240);
+    }
+    if (isOwner && Array.isArray(patch.localHosts)) {
+      o.localHosts = [...new Set(patch.localHosts.map((h) => String(h || '').trim()).filter((h) => h && parseHostEntry(h)))].slice(0, 20).map((h) => h.slice(0, 120));
+    }
     if (Array.isArray(patch.workerIds)) o.workerIds = [...new Set(patch.workerIds.filter((id) => validIds.has(id)))];
     if (Array.isArray(patch.pipelineIds)) o.pipelineIds = patch.pipelineIds.filter((id) => validIds.has(id)).slice(0, 6);
     if (Array.isArray(patch.fallbackIds)) o.fallbackIds = [...new Set(patch.fallbackIds.filter((id) => validIds.has(id)))];
@@ -1110,6 +1179,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     sanitizeConnectionForClient,
     sanitizeServerForClient,
     upsertConnection,
+    setConnectionState,
     deleteConnection,
     upsertServer,
     updateServerProbe,

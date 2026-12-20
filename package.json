@@ -14,7 +14,7 @@
     "setup": "node setup.mjs",
     "test": "node --test tests/*.test.mjs",
     "csp-smoke": "node scripts/csp-smoke.mjs",
-    "check": "node --check agents.mjs && node --check provider-errors.mjs && node --check context.mjs && node --check usage.mjs && node --check health.mjs && node --check auth.mjs && node --check vault.mjs && node --check webapp-server.mjs && node --check telegram-bot.mjs && node --check mcp-server.mjs && node --check setup.mjs && node --check open-local.mjs && node --check webapp/app.js && node --check agy-bridge.mjs && node --check netguard.mjs && node --check isolation.mjs && node --check updater.mjs && node --check scripts/update-watchdog.mjs && node --check scripts/stamp-version.mjs && node --check desktop/main.js && node --check desktop/preload.js && node --check desktop/url-policy.js && node --check scripts/csp-smoke.mjs"
+    "check": "node --check agents.mjs && node --check provider-errors.mjs && node --check context.mjs && node --check usage.mjs && node --check health.mjs && node --check local-discovery.mjs && node --check websearch.mjs && node --check auth.mjs && node --check vault.mjs && node --check webapp-server.mjs && node --check telegram-bot.mjs && node --check mcp-server.mjs && node --check setup.mjs && node --check open-local.mjs && node --check webapp/app.js && node --check agy-bridge.mjs && node --check netguard.mjs && node --check isolation.mjs && node --check updater.mjs && node --check scripts/update-watchdog.mjs && node --check scripts/stamp-version.mjs && node --check desktop/main.js && node --check desktop/preload.js && node --check desktop/url-policy.js && node --check scripts/csp-smoke.mjs"
   },
   "keywords": [
     "ai-orchestrator",

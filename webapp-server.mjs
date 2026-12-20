@@ -26,6 +26,11 @@ import {
   checkCliAuthStatus,
   checkStatus,
   cliConnectionStatus,
+  cliInstalled,
+  cliUserHome,
+  isLocalRuntimeConn,
+  isOwnerHome,
+  refreshCliAuthStatus,
   classifyTaskComplexity,
   DEFAULT_CWD,
   disconnectCliAuth,
@@ -51,6 +56,8 @@ import { contextWindowFor, eligibleHistory, foldIntoSummary, historyBudget, hist
 import { estimateTokens } from './provider-errors.mjs';
 import { createUsageLog, makeRecord, priceFor, PRICES_AS_OF, summarizeUsage } from './usage.mjs';
 import { connectionHealth } from './health.mjs';
+import { checkLocalRuntime } from './local-discovery.mjs';
+import { resolveSearchProvider, searchDecision, webSearch as runWebSearch } from './websearch.mjs';
 import { ensureMemberDirs, ensureMemberRoot, isIsolatedHome, memberIsolation, privateDirProblems, setMemberIsolation } from './isolation.mjs';
 import {
   createVaultManager,
@@ -713,8 +720,10 @@ export function startWebAppServer(deps) {
   // Which accounts may point a model connection at loopback/LAN addresses:
   // the owner for local-model providers; members only when the operator opts
   // in, since for them 127.0.0.1 is the hub's own services.
+  // A Custom/OpenAI connection with "Private network" on (owner only) may
+  // also reach a proxy on this machine or the LAN.
   function allowPrivateFor(user, conn) {
-    if (!connAllowsPrivate({ provider: conn?.provider, category: conn?.category })) return false;
+    if (!connAllowsPrivate({ provider: conn?.provider, category: conn?.category })) return Boolean(conn?.privateNetwork) && user?.role === 'admin';
     return user?.role === 'admin' || process.env.VIRELIA_MEMBER_LOCAL_MODELS === '1';
   }
   function runtimeProfile(user) {
@@ -1086,7 +1095,10 @@ export function startWebAppServer(deps) {
   const fmtK = (n) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
   function usageHooks(user, session, profile) {
     return {
-      onUsage: (conn, res, meta) => recordUsage(user, session, conn, res, meta),
+      onUsage: (conn, res, meta) => {
+        noteCallResult(user, conn, res);
+        return recordUsage(user, session, conn, res, meta);
+      },
       beforeCall: () => tokenCapProblem(user, session, profile),
     };
   }
@@ -1291,6 +1303,132 @@ export function startWebAppServer(deps) {
     return { ok: false };
   }
 
+  // ---- connection status (S17) and local runtimes
+  // Last result per connection: the stored Test result (lastCheck) or the
+  // most recent call (in memory), whichever is newer.
+  const lastCalls = new Map(); // `${uid}:${connId}` -> {ok, at, errorKind, error}
+  const localStatus = new Map(); // `${uid}:${connId}` -> {status, checkedAt, error, runtime, label, version}
+  // Model runtimes (by provider). An OpenAI/Anthropic connection that only
+  // points at loopback (category local) is an API, not a runtime to fingerprint.
+  const isLocalConn = (c) => Boolean(c) && c.kind !== 'cli' && isLocalRuntimeConn(c);
+  function lastResult(user, c) {
+    const mem = lastCalls.get(`${user.id}:${c.id}`);
+    const stored = c.lastCheck || null;
+    if (!mem) return stored;
+    if (!stored) return mem;
+    return Date.parse(mem.at) >= Date.parse(stored.at) ? mem : stored;
+  }
+  function noteCallResult(user, conn, res) {
+    if (!conn || conn.kind === 'cli' || !res) return;
+    // Our own refusals (token caps) and user stops say nothing about the connection.
+    if (['budget', 'cancelled'].includes(res.errorKind)) return;
+    lastCalls.set(`${user.id}:${conn.id}`, {
+      ok: Boolean(res.ok),
+      at: new Date().toISOString(),
+      ...(res.ok ? {} : { errorKind: res.errorKind || 'unknown', error: String(res.error || '').slice(0, 300) }),
+      via: 'call',
+    });
+  }
+  // Test a connection and keep the result on it (shown in the list).
+  async function testAndRecord(user, connId) {
+    const conn = runtimeProfile(user).connections.find((c) => c.id === connId);
+    if (!conn) return null;
+    const result = await testConnection(conn, user.cliHome);
+    if (conn.kind !== 'cli') {
+      lastCalls.delete(`${user.id}:${conn.id}`);
+      try {
+        vault.setConnectionState(user.id, conn.id, {
+          lastCheck: {
+            ok: Boolean(result.ok),
+            at: new Date().toISOString(),
+            latencyMs: result.latencyMs || 0,
+            via: 'test',
+            ...(result.ok ? {} : { errorKind: result.errorKind || 'unknown', error: String(result.error || '').slice(0, 300) }),
+          },
+        });
+      } catch {}
+    }
+    if (result.ok) connectionHealth.reset(String(user.id), connId);
+    return result;
+  }
+  // "Run Test automatically on save": in the background, then the list updates live.
+  function testAfterSave(user, conn) {
+    if (deps.testOnSave === false || process.env.VIRELIA_TEST_ON_SAVE === '0') return;
+    if (!conn?.enabled || conn.kind === 'cli' || !conn.baseUrl || !conn.model) return;
+    setTimeout(() => {
+      testAndRecord(user, conn.id)
+        .then(() => {
+          if (isLocalConn(conn)) return refreshLocalConnection(user, conn.id, { full: true });
+        })
+        .then(() => broadcast(user.id, 'connections_updated', enrichedConnections(user)))
+        .catch(() => {});
+    }, 50).unref?.();
+  }
+
+  // Health of saved local connections: online / loading / offline, and their
+  // model metadata (context window for history budgeting, sizes, chat vs
+  // embedding) refreshed from the runtime itself. Light checks every
+  // VIRELIA_LOCAL_HEALTH_MS (default 60 s, 0 = off); full metadata every 15 min.
+  const metaRefreshedAt = new Map();
+  async function refreshLocalConnection(user, connId, { full = false } = {}) {
+    const c = runtimeProfile(user).connections.find((x) => x.id === connId);
+    if (!isLocalConn(c) || !c.baseUrl || !allowPrivateFor(user, c)) return null;
+    const key = `${user.id}:${c.id}`;
+    const wantMeta = full || !c.modelMeta?.[c.model] || Date.now() - (metaRefreshedAt.get(key) || 0) > 15 * 60_000;
+    const st = await checkLocalRuntime(c.baseUrl, { light: !wantMeta }).catch((err) => ({ status: 'offline', error: err.message, checkedAt: new Date().toISOString() }));
+    const prev = localStatus.get(key);
+    const missingModel = st.status === 'online' && st.models && c.model && !st.models.some((m) => m.id === c.model) && !st.otherModels?.some((m) => m.id === c.model);
+    localStatus.set(key, {
+      status: st.status,
+      checkedAt: st.checkedAt,
+      ...(st.error ? { error: st.error } : {}),
+      ...(missingModel ? { error: `${c.model} is not on ${st.label || 'this runtime'} any more` } : {}),
+      ...(st.runtime ? { runtime: st.runtime, label: st.label, version: st.version || '' } : {}),
+      ...(st.models ? { loaded: Boolean(st.models.find((m) => m.id === c.model)?.loaded) } : {}),
+    });
+    if (wantMeta && st.status === 'online' && st.modelMeta) {
+      metaRefreshedAt.set(key, Date.now());
+      try {
+        vault.setConnectionState(user.id, c.id, { runtime: st.runtime, runtimeVersion: st.version || '', modelMeta: st.modelMeta });
+      } catch {}
+    }
+    if (prev?.status !== st.status) broadcast(user.id, 'connections_updated', enrichedConnections(user));
+    return st;
+  }
+  let localSweepRunning = false;
+  async function sweepLocalConnections() {
+    if (localSweepRunning || closed) return;
+    localSweepRunning = true;
+    try {
+      for (const u of vault.getRegistry().users) {
+        if (u.status !== 'active') continue;
+        let profile;
+        try {
+          profile = runtimeProfile(u);
+        } catch {
+          continue;
+        }
+        const locals = profile.connections.filter((c) => c.enabled && isLocalConn(c) && allowPrivateFor(u, c));
+        await Promise.all(locals.map((c) => refreshLocalConnection(u, c.id).catch(() => {})));
+      }
+    } finally {
+      localSweepRunning = false;
+    }
+  }
+  const LOCAL_HEALTH_MS = Number(deps.localHealthMs ?? process.env.VIRELIA_LOCAL_HEALTH_MS ?? 60_000);
+  const localHealthTimer = LOCAL_HEALTH_MS > 0 ? setInterval(() => sweepLocalConnections().catch(() => {}), LOCAL_HEALTH_MS) : null;
+  localHealthTimer?.unref?.();
+
+  // Ask the installed CLIs themselves whether they are signed in (cached for
+  // a minute); never holds a request for more than ~2.5 s.
+  async function warmCliAuth(user) {
+    const jobs = ['claude', 'codex', 'grok']
+      .filter((a) => cliInstalled(a).installed)
+      .map((a) => refreshCliAuthStatus(a, user.cliHome).catch(() => {}));
+    if (!jobs.length) return;
+    await Promise.race([Promise.all(jobs), new Promise((r) => setTimeout(r, 2500).unref?.())]);
+  }
+
   function enrichedConnections(user) {
     const profile = runtimeProfile(user);
     return profile.connections.map((c) => {
@@ -1309,10 +1447,38 @@ export function startWebAppServer(deps) {
         return { ...safe, connected: st.connected, installed: st.installed, signedIn: st.signedIn, status: st.state, statusDetail: c.keyDropped || st.detail, health };
       }
       const noKeyNeeded = c.category === 'local' || LOCAL_PROVIDERS.has(c.provider) || c.provider === 'custom';
+      const configured = Boolean(c.baseUrl && c.model && (c.apiKey || noKeyNeeded));
+      // What we actually know (S17): the last Test or call, and for local
+      // runtimes the background health check. "Configured" alone is not "connected".
+      const last = lastResult(user, c);
+      const local = isLocalConn(c) ? localStatus.get(`${user.id}:${c.id}`) || null : null;
+      const status = !configured
+        ? 'not_configured'
+        : local?.status === 'offline'
+          ? 'offline'
+          : local?.status === 'loading'
+            ? 'loading'
+            : last && !last.ok
+              ? 'error'
+              : last?.ok || local?.status === 'online'
+                ? 'ok'
+                : 'untested';
+      const detail =
+        c.keyDropped ||
+        (status === 'not_configured'
+          ? 'Configure base URL & model'
+          : status === 'offline'
+            ? local.error || 'The runtime is not answering'
+            : status === 'error'
+              ? last.error || 'The last call failed'
+              : `${c.model} · ${c.baseUrl}`);
       return {
         ...safe,
-        connected: Boolean(c.baseUrl && c.model && (c.apiKey || noKeyNeeded)),
-        statusDetail: c.keyDropped || (c.model ? `${c.model} · ${c.baseUrl}` : 'Configure base URL & model'),
+        connected: configured && !['offline', 'error'].includes(status),
+        status,
+        statusDetail: detail,
+        lastResult: last,
+        ...(local ? { localStatus: local } : {}),
         health,
       };
     });
@@ -1400,39 +1566,54 @@ export function startWebAppServer(deps) {
     return { ok: true, approved, cmdOk, output };
   }
 
-  function shouldSearchLocalWeb(prompt, mode) {
-    if (mode === 'on') return true;
-    if (mode === 'off') return false;
-    const q = String(prompt || '').trim();
-    const low = q.toLowerCase();
-    if (q.length < 6) return false;
-    if (/\b(search|google|look up|lookup|find online|web search|browse|latest news|current price|weather|stock price)\b/i.test(low)) return true;
-    if (/^(hi|hello|hey|yo|sup|thanks|thank you|ok|okay|yes|no|good (morning|afternoon|evening))\b[!?. ]*$/i.test(low)) return false;
-    if (/\b(today|tonight|yesterday|this week|this month|this year|current|currently|right now|nowadays|situation|state of|latest|newest|recent|recently|news|price|cost|weather|score|released|release date|version|changelog|benchmark|ceo|president|who won|who is|what happened|update|trend|2025|2026|2027|bitcoin|btc|eth|crypto|market)\b/i.test(low)) return true;
-    return false;
+  // ---- web search (websearch.mjs): only through a provider the owner set
+  // up, only when the message asks for it or the account's setting says so,
+  // and always visible as a sources block in the answer.
+  function searchMode(profile) {
+    const m = profile?.orchestrator?.webSearch;
+    return ['off', 'ask', 'auto'].includes(m) ? m : 'ask';
   }
-
-  async function runLocalWebSearch(query, signal) {
-    const sRes = await fetch('http://127.0.0.1:8080/api/search', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: String(query || '').slice(0, 240), max_results: 5, fetch_pages: 3 }),
-      signal,
-    });
-    if (!sRes.ok) return null;
-    const sData = await sRes.json();
-    const hits = Array.isArray(sData.results) ? sData.results : [];
-    if (!hits.length) return null;
-    const items = hits.map((h) => ({ index: h.index, title: h.title, url: h.url, domain: h.domain }));
-    const ctxBlocks = hits.map((h) => {
-      const body = h.excerpt ? `${h.snippet}\nExcerpt: ${h.excerpt}` : h.snippet;
-      return `[${h.index}] ${h.title} (${h.url})\n${body}`;
-    }).join('\n\n');
-    return {
-      date: sData.date || new Date().toISOString().slice(0, 10),
-      items,
-      ctxBlocks,
-    };
+  async function searchProviderFor(profile) {
+    let settings = {};
+    try {
+      settings = { searxngUrl: vault.getUserProfile(effectiveAdminId).orchestrator?.searxngUrl || '' };
+    } catch {}
+    const violetAllowed = process.env.VIRELIA_VIOLET === '1' || (profile?.connections || []).some((c) => c.provider === 'violet' && c.enabled);
+    return resolveSearchProvider({ settings, violetAllowed });
+  }
+  /**
+   * Search for one turn if the message or the setting calls for it. Returns
+   * {block, found} where block is the sources block to show (or null).
+   */
+  async function searchForTurn(profile, promptText, turnMode, signal, onRunning) {
+    const decision = searchDecision(promptText, turnMode, searchMode(profile));
+    if (decision === 'none') return { block: null, found: null };
+    const provider = await searchProviderFor(profile);
+    if (decision === 'suggest') {
+      return {
+        block: {
+          type: 'sources',
+          status: 'suggested',
+          items: [],
+          note: provider
+            ? 'This looks like it needs current information. Turn on web search for this message (globe button) to search the web.'
+            : 'This looks like it needs current information. Web search is not set up (Settings > Web search).',
+        },
+        found: null,
+      };
+    }
+    if (!provider) {
+      return { block: { type: 'sources', status: 'unavailable', items: [], note: 'Web search unavailable: no search provider is set up (Settings > Web search, or VIRELIA_SEARXNG_URL / VIRELIA_BRAVE_API_KEY).' }, found: null };
+    }
+    onRunning?.({ type: 'sources', status: 'running', items: [], provider: provider.label });
+    try {
+      const found = await runWebSearch(provider, promptText, { signal });
+      if (!found) return { block: { type: 'sources', status: 'done', items: [], provider: provider.label, query: String(promptText).slice(0, 240), note: 'The web search found nothing.' }, found: null };
+      return { block: { type: 'sources', status: 'done', items: found.items, provider: found.provider, query: found.query }, found };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return { block: { type: 'sources', status: 'error', items: [], provider: provider.label, note: `Web search failed: ${String(err.message || err).slice(0, 200)}` }, found: null };
+    }
   }
 
   function mayUseWriteTools(user, srv) {
@@ -1476,6 +1657,22 @@ export function startWebAppServer(deps) {
     return { saveCheckpoint, pushDelta, stop: () => clearInterval(timer) };
   }
 
+  // The text-tag tool loop (READ_FILE, WRITE_FILE, BASH, WEB_SEARCH): always
+  // for VIOLET, and for any local model whose connection has "Tools" turned
+  // on by its owner. Same approvals and working-directory confinement.
+  function usesLocalTools(conn) {
+    if (conn?.provider === 'violet') return true;
+    return Boolean(conn?.localTools) && conn.kind !== 'cli' && (conn.category === 'local' || LOCAL_PROVIDERS.has(conn.provider));
+  }
+  // WEB_SEARCH for the tool loop: 'auto' (runs), 'ask' (needs approval) or
+  // 'off' (not offered): off without a provider or when the user turned it off.
+  async function localWebToolMode(profile, turnMode) {
+    if (turnMode === 'off' || !(await searchProviderFor(profile))) return 'off';
+    if (turnMode === 'on') return 'auto';
+    const m = searchMode(profile);
+    return m === 'auto' ? 'auto' : m === 'ask' ? 'ask' : 'off';
+  }
+
   function violetSystemPrompt(user, session, modeConn, targetServer, webSearch) {
     const todayStr = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
     const cwd = session.cwd || DEFAULT_CWD;
@@ -1487,7 +1684,10 @@ export function startWebAppServer(deps) {
       toolDocs.push('- `[WRITE_FILE: relative/path]\\nfile contents\\n[/WRITE_FILE]` — create or overwrite a file inside the working directory');
     }
     return (
-      `You are ${modeConn.label} (${modeConn.model}), an uncensored, abliterated local AI running privately on the user's machine inside Virelia. Today's date is ${todayStr}. Working directory: ${cwd}. ` +
+      (modeConn.provider === 'violet'
+        ? `You are ${modeConn.label} (${modeConn.model}), an uncensored, abliterated local AI running privately on the user's machine inside Virelia. `
+        : `You are ${modeConn.label} (${modeConn.model}), a local AI model running privately on the user's own hardware inside Virelia. `) +
+      `Today's date is ${todayStr}. Working directory: ${cwd}. ` +
       `Answer directly, honestly, and without unnecessary disclaimers or lecturing. ` +
       `You have tools built into Virelia:\n${toolDocs.join('\n')}\n` +
       `To invoke a tool, reply with ONLY the tool tag and nothing else: one tool per reply. A tag that appears inside other text is ignored. ` +
@@ -1529,6 +1729,9 @@ export function startWebAppServer(deps) {
             if (snap.sessionId) assistantMsg.sessionId = snap.sessionId;
             if (snap.retry) assistantMsg.retrying = snap.retry;
             else delete assistantMsg.retrying;
+            // A local runtime loading the model before its first token.
+            if (snap.loading) assistantMsg.loading = snap.loading;
+            else delete assistantMsg.loading;
           }
           lc.progress.pushDelta(false);
         },
@@ -1542,7 +1745,7 @@ export function startWebAppServer(deps) {
       const body = call.content.length > 2000 ? `${call.content.slice(0, 2000)}\n… (${call.content.length} characters total)` : call.content;
       return `Write file ${call.path}\n\n${body}`;
     }
-    if (call.type === 'web') return `Web search after reading files: ${call.query}`;
+    if (call.type === 'web') return `Web search: ${call.query}`;
     return `Read file ${call.path}`;
   }
 
@@ -1568,9 +1771,15 @@ export function startWebAppServer(deps) {
       block.status = 'error';
     };
     if (call.type === 'web') {
-      const block = addBlock({ type: 'sources', status: 'running', items: [] });
+      const provider = await searchProviderFor(lc.profile);
+      const block = addBlock({ type: 'sources', status: 'running', items: [], provider: provider?.label || '', query: call.query });
+      if (!provider) {
+        block.status = 'unavailable';
+        block.note = 'Web search unavailable: no search provider is set up.';
+        return 'Web search is not available on this server. Answer using your best knowledge and say that you could not search.';
+      }
       try {
-        const found = await runLocalWebSearch(call.query, lc.signal);
+        const found = await runWebSearch(provider, call.query, { signal: lc.signal });
         block.status = 'done';
         if (!found) return `Web Search for "${call.query}" returned no results. Answer using your best knowledge.`;
         block.items = found.items;
@@ -1676,7 +1885,7 @@ export function startWebAppServer(deps) {
       loop: { history: st.history, prompt: st.prompt, sys: st.sys, blocks: st.blocks, step: st.step, sawFileContent: st.sawFileContent },
       createdAt: Date.now(),
     });
-    const what = call.type === 'bash' ? 'run this command' : call.type === 'write' ? `write ${call.path}` : 'send this web search after reading local files';
+    const what = call.type === 'bash' ? 'run this command' : call.type === 'write' ? `write ${call.path}` : st.sawFileContent ? 'send this web search after reading local files' : 'search the web';
     assistantMsg.blocks = st.blocks.map((b) => ({ ...b }));
     assistantMsg.text = session.readOnly
       ? `This session is Read-Only. Approve only if you want ${lc.modeConn.label} to ${what} anyway.`
@@ -1700,7 +1909,7 @@ export function startWebAppServer(deps) {
         await advanceVioletLoop(lc, rawOut, 'Shell and file-write tools are not available to this account on this machine. Answer without them.');
         continue;
       }
-      if (writes || (call.type === 'web' && st.sawFileContent)) {
+      if (writes || (call.type === 'web' && (st.sawFileContent || lc.webSearch === 'ask'))) {
         requestLocalToolApproval(lc, call, rawOut);
         return { waitingApproval: true };
       }
@@ -1746,7 +1955,7 @@ export function startWebAppServer(deps) {
     const progress = makeTurnProgress(owner.id, session, msg, abortCtrl.signal, startedAt);
     const lc = makeConnContext({
       user: owner, session, assistantMsg: msg, modeConn, targetServer, profile, progress, startedAt,
-      jobId: item.jobId, grokHome: join(owner.cliHome || '/root', '.grok'), signal: abortCtrl.signal,
+      jobId: item.jobId, grokHome: join(cliUserHome(owner.cliHome), '.grok'), signal: abortCtrl.signal,
       webSearch: item.webSearch, thinking: item.thinking, effectiveTier: item.effectiveTier,
       budgetProfile: item.budgetProfile, sessKey: item.sessKey, fullPrompt: item.fullPrompt,
       state: { ...item.loop, res: null },
@@ -1939,7 +2148,7 @@ export function startWebAppServer(deps) {
           `Do not try to repeat that action yourself. Continue the original task from here.`;
         const lc = makeConnContext({
           user: owner, session, assistantMsg: msg, modeConn: conn, targetServer, profile, progress, startedAt,
-          jobId: item.jobId, grokHome: join(owner.cliHome || '/root', '.grok'), signal: abortCtrl.signal,
+          jobId: item.jobId, grokHome: join(cliUserHome(owner.cliHome), '.grok'), signal: abortCtrl.signal,
           webSearch: 'off', thinking: item.thinking || 'auto', effectiveTier: item.effectiveTier, budgetProfile: profile.orchestrator?.budgetProfile || 'eco',
           sessKey: item.sessKey, fullPrompt: prompt, priorBlocks: (msg.blocks || []).map((b) => ({ ...b })),
           state: { history: [], prompt, sys: '', blocks: [], step: 0, sawFileContent: false, res: null },
@@ -2056,6 +2265,7 @@ export function startWebAppServer(deps) {
   // reply was cut off part-way (partial text kept).
   function setErrorFields(msg, res, aborted) {
     delete msg.retrying;
+    delete msg.loading;
     if (res?.ok || aborted || !res?.errorKind) {
       delete msg.errorKind;
       delete msg.error;
@@ -2195,7 +2405,7 @@ export function startWebAppServer(deps) {
       const progress = makeTurnProgress(user.id, session, assistantMsg, abortCtrl.signal, startedAt);
       const { saveCheckpoint, pushDelta } = progress;
 
-      const grokHome = join(user.cliHome || '/root', '.grok');
+      const grokHome = join(cliUserHome(user.cliHome), '.grok');
 
       try {
         if (isShell) {
@@ -2239,6 +2449,7 @@ export function startWebAppServer(deps) {
         const cacheKey = `virelia-${createHmac('sha256', 'virelia-cache').update(`${user.id}:${session.id}`).digest('hex').slice(0, 24)}`;
 
         if (session.mode === 'auto' || (personal(user) && session.mode === 'team')) {
+          await warmCliAuth(user);
           const orchCfg = { ...(profile.orchestrator || {}) };
           const ctx = await prepareHistory(user, session, profile, chatTargets(profile, { mode: 'auto' }), fullPrompt, abortCtrl.signal);
           const historyForApi = ctx.history;
@@ -2248,24 +2459,23 @@ export function startWebAppServer(deps) {
             pushDelta(true);
           }
           let orchPrompt = fullPrompt;
-          if (shouldSearchLocalWeb(promptText, webSearch)) {
-            assistantMsg.blocks = [...orchBlocks, { type: 'sources', status: 'running', items: [] }];
-            pushDelta(true);
-            try {
-              const found = await runLocalWebSearch(promptText, abortCtrl.signal);
-              if (found) {
-                orchBlocks.push({ type: 'sources', status: 'done', items: found.items });
-                assistantMsg.blocks = orchBlocks.map((b) => ({ ...b }));
-                pushDelta(true);
-                // Fetched pages are untrusted: they go into the user turn,
-                // never into the system prompt.
-                orchCfg.systemPrompt = [orchCfg.systemPrompt || '', `Today's date is ${found.date}. ${WEB_RESULTS_RULES}`]
-                  .filter(Boolean)
-                  .join('\n\n');
-                orchPrompt = `${fullPrompt}\n\n${wrapUntrusted('web_results', found.ctxBlocks)}`;
-              }
-            } catch {
-              // Proceed without web context if search fails
+          {
+            const { block, found } = await searchForTurn(profile, promptText, webSearch, abortCtrl.signal, (running) => {
+              assistantMsg.blocks = [...orchBlocks, running];
+              pushDelta(true);
+            });
+            if (block) {
+              orchBlocks.push(block);
+              assistantMsg.blocks = orchBlocks.map((b) => ({ ...b }));
+              pushDelta(true);
+            }
+            if (found) {
+              // Fetched pages are untrusted: they go into the user turn,
+              // never into the system prompt.
+              orchCfg.systemPrompt = [orchCfg.systemPrompt || '', `Today's date is ${found.date}. ${WEB_RESULTS_RULES}`]
+                .filter(Boolean)
+                .join('\n\n');
+              orchPrompt = `${fullPrompt}\n\n${wrapUntrusted('web_results', found.ctxBlocks)}`;
             }
           }
           const { plan, results, final, sessions, lastWorkerId, skipped = [], overhead = [] } = await orchestrateDynamic(orchPrompt, session.cwd, {
@@ -2414,34 +2624,33 @@ export function startWebAppServer(deps) {
               pushDelta(true);
             }
           }
-          if (modeConn.provider === 'violet') {
-            sysParts.push(violetSystemPrompt(user, session, modeConn, targetServer, webSearch));
-            if (shouldSearchLocalWeb(promptText, webSearch)) {
-              assistantMsg.blocks = [...initialBlocks, { type: 'sources', status: 'running', items: [] }];
+          const toolLoop = usesLocalTools(modeConn);
+          const webTool = toolLoop ? await localWebToolMode(profile, webSearch) : 'off';
+          if (toolLoop) sysParts.push(violetSystemPrompt(user, session, modeConn, targetServer, webTool));
+          if (modeConn.kind !== 'cli') {
+            const { block, found } = await searchForTurn(profile, promptText, webSearch, abortCtrl.signal, (running) => {
+              assistantMsg.blocks = [...initialBlocks, running];
               pushDelta(true);
-              try {
-                const found = await runLocalWebSearch(promptText, abortCtrl.signal);
-                if (found) {
-                  initialBlocks = [...initialBlocks, { type: 'sources', status: 'done', items: found.items }];
-                  assistantMsg.blocks = initialBlocks.map((b) => ({ ...b }));
-                  pushDelta(true);
-                  sysParts.push(`Today's date is ${found.date}. ${WEB_RESULTS_RULES}`);
-                  firstPrompt = `${fullPrompt}\n\n${wrapUntrusted('web_results', found.ctxBlocks)}`;
-                }
-              } catch {
-                // Keep going offline if local web search fails or is aborted
-              }
+            });
+            if (block) {
+              initialBlocks = [...initialBlocks, block];
+              assistantMsg.blocks = initialBlocks.map((b) => ({ ...b }));
+              pushDelta(true);
+            }
+            if (found) {
+              sysParts.push(`Today's date is ${found.date}. ${WEB_RESULTS_RULES}`);
+              firstPrompt = `${fullPrompt}\n\n${wrapUntrusted('web_results', found.ctxBlocks)}`;
             }
           }
           const lc = makeConnContext({
             user, session, assistantMsg, modeConn, targetServer, profile, progress, jobId, startedAt, grokHome,
-            signal: abortCtrl.signal, webSearch, thinking, effectiveTier, budgetProfile, sessKey, fullPrompt, hooks, cacheKey,
+            signal: abortCtrl.signal, webSearch: webTool, thinking, effectiveTier, budgetProfile, sessKey, fullPrompt, hooks, cacheKey,
             historyTokenBudget: profile.orchestrator?.historyTokenBudget || 0,
             state: { history: historyForApi, prompt: firstPrompt, sys: sysParts.join('\n\n'), blocks: [...initialBlocks], step: 0, sawFileContent: false, res: null },
           });
           lc.state.res = await lc.pass();
           let waitingApproval = false;
-          if (modeConn.provider === 'violet') ({ waitingApproval } = await runVioletLoop(lc));
+          if (toolLoop) ({ waitingApproval } = await runVioletLoop(lc));
           finishConnectionTurn(lc, waitingApproval);
         }
       } catch (err) {
@@ -2459,6 +2668,7 @@ export function startWebAppServer(deps) {
         }
       } finally {
         progress.stop();
+        delete assistantMsg.loading;
         const elapsedMs = Date.now() - startedAt;
         assistantMsg.elapsedSec = (elapsedMs / 1000).toFixed(1);
         session.updatedAt = new Date().toISOString();
@@ -2707,7 +2917,8 @@ export function startWebAppServer(deps) {
       if (req.method === 'GET' && pathname === '/api/me') {
         const vaultStatus = vault.profileStatus(user.id);
         return sendJson(res, 200, {
-          user,
+          // ownerCliHome: the CLIs run with the server's own sign-ins (no Disconnect from the UI).
+          user: { ...user, ownerCliHome: isOwnerHome(user.cliHome) },
           vaultError: vaultStatus.ok ? null : vaultStatus.error,
           elevation: elevationMethod(user),
           botUsername,
@@ -2800,6 +3011,7 @@ export function startWebAppServer(deps) {
 
       // Connections CRUD, Test, & Subscription Device OAuth
       if (req.method === 'GET' && pathname === '/api/connections') {
+        await warmCliAuth(user);
         const prof = vault.getUserProfile(user.id);
         return sendJson(res, 200, {
           connections: enrichedConnections(user),
@@ -2813,8 +3025,25 @@ export function startWebAppServer(deps) {
 
       // Live model discovery & local runtime auto-scan (Ollama / LM Studio / vLLM / llama.cpp / OpenAI-compat)
       if (req.method === 'GET' && pathname === '/api/models/local-scan') {
-        const runtimes = await scanLocalRuntimes();
-        return sendJson(res, 200, { ok: true, runtimes });
+        // Loopback/LAN are the hub's own network: the owner only (or members
+        // when the operator allows local models for them).
+        if (!allowPrivateFor(user, { provider: 'local_custom', category: 'local' })) {
+          return sendJson(res, 403, { ok: false, error: 'Scanning this machine for local models is only available to the owner. Ask the operator to set VIRELIA_MEMBER_LOCAL_MODELS=1 to allow it for members.' });
+        }
+        const extraHosts = user.role === 'admin' ? vault.getUserProfile(user.id).orchestrator?.localHosts || [] : [];
+        const scan = await scanLocalRuntimes({ extraHosts, force: urlObj.searchParams.get('force') === '1' });
+        // Saved local connections on a runtime that was found get its fresh
+        // model metadata and status.
+        const prof = runtimeProfile(user);
+        for (const c of prof.connections.filter(isLocalConn)) {
+          const rt = scan.runtimes.find((r) => urlOrigin(r.baseUrl) === urlOrigin(c.baseUrl));
+          if (!rt) continue;
+          localStatus.set(`${user.id}:${c.id}`, { status: rt.status, checkedAt: scan.scannedAt, runtime: rt.runtime, label: rt.label, version: rt.version, loaded: Boolean(rt.modelMeta?.[c.model]?.loaded) });
+          try {
+            vault.setConnectionState(user.id, c.id, { runtime: rt.runtime, runtimeVersion: rt.version || '', modelMeta: rt.modelMeta });
+          } catch {}
+        }
+        return sendJson(res, 200, scan);
       }
       if (req.method === 'POST' && pathname === '/api/models/discover') {
         const body = await readJsonBody(req);
@@ -2823,6 +3052,8 @@ export function startWebAppServer(deps) {
         let provider = String(body.provider || '').trim();
         let cliAgent = String(body.cliAgent || '').trim();
         let kind = String(body.kind || '').trim();
+        let category = String(body.category || '').trim();
+        let privateNetwork = body.privateNetwork === true;
         if (body.connectionId) {
           const prof = runtimeProfile(user);
           const existing = prof.connections.find((c) => c.id === body.connectionId);
@@ -2834,6 +3065,8 @@ export function startWebAppServer(deps) {
             if (!provider && existing.provider) provider = existing.provider;
             if (!cliAgent && existing.cliAgent) cliAgent = existing.cliAgent;
             if (!kind && existing.kind) kind = existing.kind;
+            if (!category && existing.category) category = existing.category;
+            if (body.privateNetwork === undefined) privateNetwork = Boolean(existing.privateNetwork);
           }
         }
         const resModels = await discoverModels({
@@ -2843,8 +3076,15 @@ export function startWebAppServer(deps) {
           kind,
           cliAgent,
           cliHome: user.cliHome,
-          allowPrivate: allowPrivateFor(user, { provider }),
+          // Same rule as chat (provider + category), so a connection that can
+          // chat can also list its models.
+          allowPrivate: allowPrivateFor(user, { provider, category, privateNetwork }),
         });
+        if (body.connectionId && resModels.modelMeta && resModels.ok) {
+          try {
+            vault.setConnectionState(user.id, body.connectionId, { runtime: resModels.runtime || '', runtimeVersion: resModels.version || '', modelMeta: resModels.modelMeta });
+          } catch {}
+        }
         return sendJson(res, 200, resModels);
       }
 
@@ -2927,6 +3167,7 @@ export function startWebAppServer(deps) {
       if (req.method === 'POST' && pathname === '/api/connections') {
         const body = await readJsonBody(req);
         const { connection } = vault.upsertConnection(user.id, body);
+        testAfterSave(user, connection);
         return sendJson(res, 201, {
           connection: vault.sanitizeConnectionForClient(connection),
           connections: enrichedConnections(user),
@@ -2942,6 +3183,8 @@ export function startWebAppServer(deps) {
           const { connection } = vault.upsertConnection(user.id, { ...body, id: connId });
           // A changed key, model or URL deserves a fresh chance in Auto.
           connectionHealth.reset(String(user.id), connId);
+          lastCalls.delete(`${user.id}:${connId}`);
+          if (['baseUrl', 'model', 'apiKey', 'enabled'].some((k) => k in body)) testAfterSave(user, connection);
           return sendJson(res, 200, {
             connection: vault.sanitizeConnectionForClient(connection),
             connections: enrichedConnections(user),
@@ -2967,8 +3210,8 @@ export function startWebAppServer(deps) {
         if (!conn) return sendJson(res, 404, { error: 'Connection not found' });
 
         if (action === 'test' && req.method === 'POST') {
-          const result = await testConnection(conn, user.cliHome);
-          if (result.ok) connectionHealth.reset(String(user.id), connId);
+          const result = await testAndRecord(user, connId);
+          if (isLocalConn(conn)) await refreshLocalConnection(user, connId, { full: true }).catch(() => {});
           return sendJson(res, 200, result);
         }
         if (personal(user)) return sendJson(res, 403, {error:'Manage account sign-in through the installed CLI.'});
@@ -3566,6 +3809,7 @@ export function startWebAppServer(deps) {
     close: () => {
       for (const run of activeRuns.values()) run.abort.abort();
       clearInterval(evictTimer);
+      if (localHealthTimer) clearInterval(localHealthTimer);
       updater.stop();
       closed = true;
       flushStores();

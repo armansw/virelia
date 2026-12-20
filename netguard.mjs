@@ -79,7 +79,9 @@ function checkAddress(ip, allowPrivate, host) {
   }
   if (cls === 'private' && !allowPrivate) {
     throw new OutboundBlockedError(
-      `Blocked request to ${host}: private and loopback addresses are only allowed for a local-model provider set up by the owner.`,
+      `Blocked request to ${host}: private and loopback addresses (this machine, your LAN) are only allowed for local models set up by the owner. ` +
+        `Use "LAN / SSH tunnel model" under Local models for a server on this machine or your LAN (LiteLLM, vLLM, a gateway), ` +
+        `or turn on "Private network" on a Custom connection. Members need the operator to set VIRELIA_MEMBER_LOCAL_MODELS=1.`,
     );
   }
 }

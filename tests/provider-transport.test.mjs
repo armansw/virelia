@@ -123,7 +123,8 @@ test.after(() => {
   server.close();
 });
 
-const oa = (model, extra = {}) => ({ id: `c-${model}`, label: 'Mock', provider: 'ollama', category: 'local', kind: 'openai_compat', baseUrl: `${base}/v1`, model, ...extra });
+// A generic OpenAI-compatible server on loopback (category local): local time limits, cloud-strict stream rules.
+const oa = (model, extra = {}) => ({ id: `c-${model}`, label: 'Mock', provider: 'custom', category: 'local', kind: 'openai_compat', baseUrl: `${base}/v1`, model, ...extra });
 const an = (model) => ({ id: `a-${model}`, label: 'MockAN', provider: 'anthropic', category: 'local', kind: 'anthropic', baseUrl: base, apiKey: 'sk-ant', model });
 const lastBody = () => requests[requests.length - 1].body;
 

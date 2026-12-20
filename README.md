@@ -16,7 +16,7 @@
   - **Code**: direct Code composer, target **Server** + **Repository** pills, 1-tap quick recipes, live tool & thinking timelines, `$_ Shell`, `Git diff` + **Stage & Commit**, and resumable native CLI session IDs.
 - **Mix Subscriptions + Local Models + Cloud APIs in One Orchestrator**
   - **AI Subscriptions**: OAuth device login for **Grok Build**, **Codex CLI**, **Claude Code**, plus **Antigravity** bridge.
-  - **Local Models**: Native integration with [`armansw/frontier-6gb-uncensored`](https://github.com/armansw/frontier-6gb-uncensored) (`http://127.0.0.1:8080`) plus 1-click **Scan local runtimes** for **Ollama**, **LM Studio**, **vLLM**, and **llama.cpp**.
+  - **Local Models**: Native integration with [`armansw/frontier-6gb-uncensored`](https://github.com/armansw/frontier-6gb-uncensored) (`http://127.0.0.1:8080`) plus 1-click **Scan local runtimes**, which finds and identifies **Ollama**, **LM Studio**, **vLLM**, **SGLang**, **llama.cpp**, **TGI**, **LocalAI**, **KoboldCpp**, **Jan**, **GPT4All**, **text-generation-webui**, **LiteLLM** and any OpenAI-compatible server (see [Local models](#local-models)).
   - **Cloud APIs**: AES-256-GCM encrypted BYOK vault with live **Fetch models** discovery.
 - **Universal Multi-Server Execution (`Local` + `SSH`)**
   - Add remote Linux/macOS servers inside the app with 1-click generated `ed25519` SSH keypairs, live `Test / Probe` (OS, RAM, Disk, installed CLIs), and 1-tap `Bootstrap CLIs`.
@@ -61,7 +61,7 @@ cp .env.example .env
 mkdir -p data && sudo chown -R 10001:10001 data   # the container runs as UID 10001, not root
 docker compose up -d
 ```
-Open `http://localhost:8788` and sign in with `VIRELIA_ADMIN_PASSWORD`. Host **Ollama** (`:11434`) and **LM Studio** (`:1234`) are auto-detected via `host.docker.internal`.
+Open `http://localhost:8788` and sign in with `VIRELIA_ADMIN_PASSWORD`. Model runtimes on the host (Ollama, LM Studio, vLLM, …) are found through `host.docker.internal` and the container's default gateway; make them listen on more than 127.0.0.1 (for Ollama `OLLAMA_HOST=0.0.0.0`). The container's home (`/home/virelia`, where Claude Code, Codex and Grok keep their sign-ins) is on the `virelia-home` volume, so sign-ins survive updates.
 
 The port is published on `127.0.0.1` only. To reach it from other machines, put a TLS reverse proxy (Caddy, nginx) in front; set `WEBAPP_BIND=0.0.0.0` only on a trusted private network. Upgrading from an image that ran as root: run the `chown` above once on your existing `data` folder. The agent working folder inside the container is `/data/workspace`.
 
@@ -106,6 +106,32 @@ Versions older than the update checker can't update themselves: update once by h
 - **Usage.** Usage is requested from every OpenAI-compatible provider (`stream_options.include_usage`, dropped automatically for a server that refuses it), and Anthropic cache reads and writes are recorded. When a provider reports nothing, tokens are estimated at about 4 characters per token and flagged as estimated.
 - **Thinking.** The Thinking selector is sent where the model supports it: Anthropic extended thinking (budget on Claude 3.7–4.5, adaptive + effort on 4.6 and later), `reasoning_effort` for OpenAI o-series / GPT-5+, xAI grok-3-mini and Gemini 2.5+, and `reasoning.effort` on OpenRouter. Other models get no extra fields.
 - **Test connection** makes a real 1-token streamed call and reports the kind of failure (key rejected, model not found, not a model response, timed out…).
+
+## Local models
+
+- **Scan local runtimes** (owner only) looks at the usual ports on this machine (11434, 1234, 8000, 8080, 30000, 5000, 5001, 1337, 4891, 3000, 8081, 4000), `OLLAMA_HOST` / `LLAMA_ARG_HOST` / `VIRELIA_LOCAL_HOSTS`, `host.docker.internal` and the default gateway inside a container, and the LAN or Tailscale hosts you list in **Settings → Extra hosts for the local model scan**. Only addresses that resolve to this machine or a private network are scanned. The scan takes under ~3 s and is cached for 20 s; the button always rescans.
+- **What is running is identified by its own API**, never by the port: Ollama (`/api/version`, `/api/tags`), LM Studio (`/api/v0/models`), vLLM (`/version`, `max_model_len`), SGLang (`/get_model_info`), llama.cpp (`/props`), TGI (`/info`), LocalAI (`/readyz`), KoboldCpp (`/api/extra/version`), text-generation-webui (`/v1/internal/model/info`), LiteLLM (`/health/liveliness`), VIOLET (`/api/hub/models`). Jan and GPT4All have no unique endpoint and are shown as "likely" when an OpenAI API answers on their port; anything else answering `/v1/models` is a generic OpenAI-compatible server.
+- **Per model** Virelia reads chat vs embedding/rerank (embedding and rerank models are never offered for chat), context length (Ollama `/api/show` and `/api/ps`, LM Studio's loaded/max context, vLLM `max_model_len`, llama.cpp `n_ctx`, TGI, KoboldCpp, LiteLLM model info), size, quantisation, whether it is loaded, and vision/tools/thinking support. This is saved on the connection and used to size the conversation history for that model.
+- **Ollama** is used through its own `/api/chat`, with `num_ctx` set from the model's context (capped by `VIRELIA_OLLAMA_NUM_CTX`, default 16k, since memory grows with it) and `keep_alive` (`VIRELIA_OLLAMA_KEEP_ALIVE`, default 30m), so long prompts are no longer cut at Ollama's small default. Other runtimes use their OpenAI-compatible API.
+- **Loading.** While a runtime loads a model the answer shows "Loading model…"; a `503 Loading model` is waited out within the first-byte limit. A local runtime that closes its stream cleanly without an end marker is accepted (and logged); cloud APIs stay strict.
+- **Health.** Saved local connections are checked every minute (`VIRELIA_LOCAL_HEALTH_MS`, 0 = off) and show Connected, Loading model or Offline (with the reason, e.g. the model is no longer on the runtime); their model metadata is refreshed every 15 minutes, on Test and on a scan.
+- **Tools.** VIOLET always has Virelia's text-tag tools (READ_FILE, WRITE_FILE, BASH, WEB_SEARCH). Any other local model gets them when its connection has **Let this model use tools** turned on; the same rules apply: writes and commands need your approval, files stay inside the chat's working folder.
+- **A proxy on this machine or the LAN** (LiteLLM, one-api, a company gateway): use **LAN / SSH tunnel model**, or add it as a Custom API with **Private network** turned on (owner only).
+
+## Web search
+
+Web search only runs through a provider you set up, and every answer that involved it says so ("Searched the web (SearXNG) · 3 sources", or why it didn't run):
+- **SearXNG**: the owner's **Settings → Search provider** URL or `VIRELIA_SEARXNG_URL` (enable `json` in its `search.formats`).
+- **Brave Search API**: `VIRELIA_BRAVE_API_KEY`.
+- **VIOLET**: its hub's search, used only after the hub on 127.0.0.1:8080 is identified by its `/api/hub/models` contract (VIOLET installs or accounts with a VIOLET connection).
+- `VIRELIA_SEARCH=searxng|brave|violet|off` picks one or turns search off.
+
+When to search is per account (**Settings → Web search**): **Ask** (default) offers a search when a message looks like it needs current information and sends nothing; **Auto** searches those messages; **Off** never. The globe toggle on a message ("on") always searches that message. Searches time out after 10 s. A local model's own WEB_SEARCH tool call needs approval in Ask mode.
+
+## Connections and sign-in
+
+- **Subscriptions** (Claude Code, Codex, Grok Build) are checked where their CLI really runs: the owner's CLIs use the server account's own home (`HOME`, plus `CLAUDE_CONFIG_DIR` / `CODEX_HOME`), not the workspace; members use their own home. Virelia asks the CLI itself (`claude auth status`, `codex login status`, `grok whoami`, cached for a minute) and falls back to the credential files, so Keychain sign-ins on macOS and expired tokens are reported correctly. **Antigravity** has no sign-in status command: it counts as connected when the agy bridge token is configured; agy's own sign-in shows up when the bridge runs a prompt.
+- **API and local connections** show what is known, not just whether they are filled in: Connected, Not tested yet, Error (with the reason from the last Test or call), Offline or Loading model. Saving a connection runs Test in the background.
 
 ## How Auto orchestrates
 

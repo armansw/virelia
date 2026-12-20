@@ -16,7 +16,8 @@ import {
 } from './provider-errors.mjs';
 import { HARD_KINDS, connectionHealth } from './health.mjs';
 import { ensureMemberHome, isIsolatedHome, memberIsolation } from './isolation.mjs';
-import { contextWindowFor, fitHistory, historyBudget, historyDigest, historyTokens } from './context.mjs';
+import { checkLocalRuntime, ollamaModelMeta, scanLocal } from './local-discovery.mjs';
+import { contextWindowFor, fitHistory, maxOutputFor, historyBudget, historyDigest, historyTokens } from './context.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
@@ -1390,15 +1391,18 @@ export function parsePlan(raw) {
  */
 export async function checkStatus(cliHome = homedir()) {
   const status = {};
-  for (const [name, runner] of Object.entries(RUNNERS)) {
-    let version = null;
-    try {
-      const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, env: AGENT_ENV });
-      version = stdout.trim().split('\n')[0];
-    } catch {}
-    const st = version ? cliConnectionStatus(name, cliHome, { fresh: true }) : { state: 'not_installed', signedIn: false, detail: `${CLI_NAMES[name]} isn't installed on this server.` };
-    status[name] = { available: Boolean(version), version, signedIn: st.signedIn, state: st.state, detail: st.detail };
-  }
+  await Promise.all(
+    Object.entries(RUNNERS).map(async ([name, runner]) => {
+      let version = null;
+      try {
+        const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, env: AGENT_ENV });
+        version = stdout.trim().split('\n')[0];
+      } catch {}
+      if (version) await refreshCliAuthStatus(name, cliHome, { force: true }).catch(() => {});
+      const st = version ? cliConnectionStatus(name, cliHome, { fresh: true }) : { state: 'not_installed', signedIn: false, detail: `${CLI_NAMES[name]} isn't installed on this server.` };
+      status[name] = { available: Boolean(version), version, signedIn: st.signedIn, state: st.state, detail: st.detail };
+    }),
+  );
   return status;
 }
 
@@ -1501,32 +1505,152 @@ export function autoEligible(c, { cliHome, remote = false } = {}) {
   return true;
 }
 
-export function checkCliAuthStatus(cliAgent, cliHome = '/root') {
-  const home = cliHome || '/root';
-  if (cliAgent === 'grok') {
-    const ok = existsSync(join(home, '.grok', 'auth.json'));
-    return { connected: ok, detail: ok ? 'Grok subscription sign-in found' : 'Not signed in' };
-  }
-  if (cliAgent === 'codex') {
-    const ok = existsSync(join(home, '.codex', 'auth.json'));
-    return { connected: ok, detail: ok ? 'ChatGPT / Codex sign-in found' : 'Not signed in' };
-  }
+// ---------------------------------------------------------------- sign-in
+// Where a CLI keeps its sign-in depends on whose process it is: the owner's
+// CLIs run with the hub user's real HOME (AGENT_ENV, plus CLAUDE_CONFIG_DIR /
+// CODEX_HOME when set), a member's with their own cliHome (memberEnv). The
+// owner's stored cliHome is a sentinel (the workspace, /root or HOME), never
+// the place to look for credentials.
+
+/** The HOME a CLI run for `cliHome` actually uses. */
+export function cliUserHome(cliHome) {
+  return isOwnerHome(cliHome) ? AGENT_ENV.HOME || homedir() : String(cliHome);
+}
+
+/** Files that hold (or prove) a CLI's sign-in, for the file fallback. */
+export function cliAuthFiles(cliAgent, cliHome) {
+  const owner = isOwnerHome(cliHome);
+  const home = cliUserHome(cliHome);
   if (cliAgent === 'claude') {
-    const ok = existsSync(join(home, '.claude', '.credentials.json'));
-    return { connected: ok, detail: ok ? 'Claude subscription sign-in found' : 'Not signed in' };
+    const dir = (owner && AGENT_ENV.CLAUDE_CONFIG_DIR) || join(home, '.claude');
+    // .credentials.json on Linux; on macOS the token is in the Keychain and
+    // only the account record in .claude.json is on disk.
+    return { credentials: [join(dir, '.credentials.json')], accountJson: [join(dir, '.claude.json'), join(home, '.claude.json')] };
   }
-  return { connected: false, detail: 'Unknown CLI agent' };
+  if (cliAgent === 'codex') return { credentials: [join((owner && AGENT_ENV.CODEX_HOME) || join(home, '.codex'), 'auth.json')], accountJson: [] };
+  if (cliAgent === 'grok') return { credentials: [join(home, '.grok', 'auth.json')], accountJson: [] };
+  return { credentials: [], accountJson: [] };
+}
+
+function fileSignIn(cliAgent, cliHome) {
+  const f = cliAuthFiles(cliAgent, cliHome);
+  if (f.credentials.some((x) => existsSync(x))) return true;
+  for (const j of f.accountJson) {
+    try {
+      if (JSON.parse(readFileSync(j, 'utf8'))?.oauthAccount?.accountUuid) return true;
+    } catch {}
+  }
+  return false;
+}
+
+// Each CLI's own status command. `parse(code, out)` returns true / false, or
+// null when the answer is not recognisable (old CLI, unknown command, a fake
+// in tests): then the file check decides.
+const AUTH_STATUS = {
+  claude: {
+    args: ['auth', 'status', '--json'],
+    parse(code, out) {
+      const m = out.match(/\{[\s\S]*\}/);
+      if (m) {
+        try {
+          const j = JSON.parse(m[0]);
+          if (typeof j.loggedIn === 'boolean') return j.loggedIn;
+        } catch {}
+      }
+      if (/not logged in|not signed in/i.test(out)) return false;
+      return null;
+    },
+  },
+  codex: {
+    args: ['login', 'status'],
+    parse(code, out) {
+      if (/not logged in|not signed in/i.test(out)) return false;
+      if (/logged in (using|as|with)/i.test(out)) return true;
+      return null;
+    },
+  },
+  grok: {
+    args: ['whoami'],
+    parse(code, out) {
+      if (/not (logged|signed) in|please (log|sign) in|run [`'"]?grok login/i.test(out)) return false;
+      if (code === 0 && /(logged|signed) in as|email:|account:/i.test(out)) return true;
+      return null;
+    },
+  },
+};
+const authCache = new Map(); // `${agent}|${home}` -> { at, signedIn, via }
+const AUTH_TTL_MS = envMs('VIRELIA_CLI_AUTH_TTL_MS', 60_000);
+const authInflight = new Map();
+
+/**
+ * Ask the CLI itself whether it is signed in (short timeout, cached). Runs as
+ * the user the CLI would run as (owner: real HOME; member: their home and,
+ * with isolation, their account). Falls back to the credential files when
+ * the CLI gives no recognisable answer. Returns {connected, detail, via}.
+ */
+export async function refreshCliAuthStatus(cliAgent, cliHome, { force = false, timeoutMs = 6_000 } = {}) {
+  const spec = AUTH_STATUS[cliAgent];
+  if (!spec) return checkCliAuthStatus(cliAgent, cliHome);
+  const key = `${cliAgent}|${cliUserHome(cliHome)}`;
+  const hit = authCache.get(key);
+  if (!force && hit && Date.now() - hit.at < AUTH_TTL_MS) return checkCliAuthStatus(cliAgent, cliHome);
+  if (!cliInstalled(cliAgent).installed) return checkCliAuthStatus(cliAgent, cliHome);
+  if (!authInflight.has(key)) {
+    const job = (async () => {
+      let code = 0;
+      let out = '';
+      try {
+        const run = spawnOptionsForCliHome(cliHome);
+        const r = await runProcess(RUNNERS[cliAgent].bin, spec.args, { cwd: homeCwd(cliHome), env: run.env, uid: run.uid, gid: run.gid, timeoutMs, maxBuffer: 64 * 1024, graceMs: 500 });
+        out = `${r.stdout}\n${r.stderr}`;
+      } catch (err) {
+        if (err.killed || typeof err.code !== 'number') {
+          authCache.set(key, { at: Date.now(), signedIn: null, via: 'file' });
+          return;
+        }
+        code = err.code;
+        out = `${err.stdout || ''}\n${err.stderr || ''}`;
+      }
+      const v = spec.parse(code, stripAnsi(out).slice(0, 8000));
+      authCache.set(key, { at: Date.now(), signedIn: v, via: v === null ? 'file' : 'cli' });
+    })().finally(() => authInflight.delete(key));
+    authInflight.set(key, job);
+  }
+  await authInflight.get(key);
+  return checkCliAuthStatus(cliAgent, cliHome);
+}
+
+/** Forget cached sign-in answers (after a login or logout). */
+export function forgetCliAuth(cliAgent, cliHome) {
+  authCache.delete(`${cliAgent}|${cliUserHome(cliHome)}`);
+}
+
+/**
+ * Signed in or not, without spawning anything: the CLI's own last answer
+ * (refreshCliAuthStatus) while it is fresh, otherwise the credential files
+ * in the HOME the CLI really uses.
+ */
+export function checkCliAuthStatus(cliAgent, cliHome = '/root') {
+  const names = { grok: 'Grok', codex: 'ChatGPT / Codex', claude: 'Claude' };
+  if (!names[cliAgent]) return { connected: false, detail: 'Unknown CLI agent' };
+  const hit = authCache.get(`${cliAgent}|${cliUserHome(cliHome)}`);
+  if (hit && hit.signedIn !== null && Date.now() - hit.at < AUTH_TTL_MS * 10) {
+    return {
+      connected: hit.signedIn,
+      via: 'cli',
+      detail: hit.signedIn ? `${names[cliAgent]} subscription signed in (reported by the CLI)` : 'Not signed in (reported by the CLI)',
+    };
+  }
+  const ok = fileSignIn(cliAgent, cliHome);
+  return { connected: ok, via: 'file', detail: ok ? `${names[cliAgent]} subscription sign-in found` : 'Not signed in' };
 }
 
 export function disconnectCliAuth(cliAgent, cliHome) {
   if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME) {
     return { ok: false, error: 'Refusing to clear root server credentials from UI; disable the connection toggle instead.' };
   }
-  const file =
-    cliAgent === 'grok' ? join(cliHome, '.grok', 'auth.json')
-    : cliAgent === 'codex' ? join(cliHome, '.codex', 'auth.json')
-    : cliAgent === 'claude' ? join(cliHome, '.claude', '.credentials.json')
-    : null;
+  forgetCliAuth(cliAgent, cliHome);
+  const file = cliAuthFiles(cliAgent, cliHome).credentials[0] || null;
   if (!file) return { ok: true };
   const run = spawnOptionsForCliHome(cliHome);
   // An isolated member's files are removed by the member account, so a link
@@ -1603,6 +1727,7 @@ export function startCliDeviceLogin(userId, cliAgent, cliHome) {
 
   child.on('close', (exitCode) => {
     clearTimeout(timer);
+    forgetCliAuth(cliAgent, cliHome);
     if (state.status === 'pending') {
       const authNow = checkCliAuthStatus(cliAgent, cliHome);
       state.status = exitCode === 0 || authNow.connected ? 'connected' : 'error';
@@ -1886,6 +2011,22 @@ function failedResult(conn, model, kind, providerMessage, { startedAt, status = 
   };
 }
 
+/**
+ * A model server on this machine or the LAN (Ollama, LM Studio, vLLM,
+ * llama.cpp, a LAN/tunnel model, VIOLET), as opposed to a cloud API.
+ * Antigravity is a local bridge to a cloud model and counts as cloud.
+ */
+export function isLocalRuntimeConn(conn) {
+  return ['violet', 'ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom', 'local'].includes(String(conn?.provider || '')) && conn?.kind !== 'anthropic';
+}
+
+/** Talk to Ollama natively (/api/chat): context size (num_ctx) and keep_alive can be set there. */
+export function usesOllamaNative(conn) {
+  if (process.env.VIRELIA_OLLAMA_NATIVE === '0' || conn?.kind === 'anthropic') return false;
+  if (conn?.runtime) return conn.runtime === 'ollama';
+  return conn?.provider === 'ollama';
+}
+
 async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [], probe = false, maxRetries, historyTokenBudget = 0, historyShare = 1, cacheKey = '' } = {}) {
   const startedAt = Date.now();
   const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
@@ -1896,6 +2037,14 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
   const label = conn.label || conn.provider || 'Provider';
   const timeouts = providerTimeouts(conn, { thinking, probe });
   const retryLimit = probe ? 0 : maxRetries ?? envMs('VIRELIA_API_MAX_RETRIES', RETRY_DEFAULTS.maxRetries);
+  const localRuntime = isLocalRuntimeConn(conn);
+  let ollama = usesOllamaNative(conn);
+  const ollamaRoot = baseUrl.replace(/\/v1$/i, '');
+  if (ollama && !conn.modelMeta?.[model]?.contextWindow && allowPrivate) {
+    // Saved before discovery knew this model: learn its context once (cached).
+    const meta = await ollamaModelMeta(ollamaRoot, model).catch(() => null);
+    if (meta) conn = { ...conn, modelMeta: { ...(conn.modelMeta || {}), [model]: meta } };
+  }
 
   // ---- request
   // History is budgeted against this model's context window (context.mjs).
@@ -1940,7 +2089,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     makeBody = () =>
       JSON.stringify({
         model,
-        max_tokens: probe ? 1 : 16384,
+        max_tokens: probe ? 1 : maxOutputFor(conn, model),
         stream: true,
         ...(system ? { system } : {}),
         ...think,
@@ -2004,6 +2153,27 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
         messages,
       });
   }
+  // Ollama's own API: the context it allocates (num_ctx, from the model's
+  // metadata, so long prompts aren't silently cut at Ollama's small default)
+  // and how long it keeps the model loaded.
+  const openaiUrl = url;
+  const openaiBody = makeBody;
+  const meta = conn.modelMeta?.[model] || {};
+  const ollamaBody = () =>
+    JSON.stringify({
+      model,
+      messages,
+      stream: true,
+      keep_alive: process.env.VIRELIA_OLLAMA_KEEP_ALIVE || '30m',
+      options: { num_ctx: contextWindowFor(conn, model), ...(probe ? { num_predict: 1 } : {}) },
+      ...(meta.thinking && !probe && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking).toLowerCase()) ? { think: true } : {}),
+      ...(meta.thinking && ['none', 'off'].includes(String(thinking).toLowerCase()) ? { think: false } : {}),
+    });
+  const useMode = () => {
+    url = ollama ? `${ollamaRoot}/api/chat` : openaiUrl;
+    makeBody = ollama ? ollamaBody : openaiBody;
+  };
+  useMode();
 
   // ---- state shared across attempts (reset while nothing was shown yet)
   const blocks = Array.isArray(initialBlocks) ? initialBlocks.map((b) => ({ ...b })) : [];
@@ -2181,10 +2351,57 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     if (j.usage) onOpenAIEvent({ usage: j.usage });
   };
 
+  // Ollama's NDJSON stream: {message:{content,thinking}, done, done_reason, prompt_eval_count, eval_count}
+  const onOllamaLine = (line) => {
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      garbage++;
+      return;
+    }
+    if (!ev || typeof ev !== 'object') {
+      garbage++;
+      return;
+    }
+    if (ev.error) {
+      const e = { message: String(ev.error) };
+      throw new ProviderError(classifyProviderError({ error: e }), e.message, { phase: 'stream' });
+    }
+    sawEvent = true;
+    const msg = ev.message || {};
+    if (msg.thinking) addThinking(String(msg.thinking));
+    if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) toolCalls++;
+    if (msg.content) addText(String(msg.content));
+    if (ev.prompt_eval_count !== undefined) tokens.input = Number(ev.prompt_eval_count || 0);
+    if (ev.eval_count !== undefined) tokens.output = Number(ev.eval_count || 0);
+    if (ev.done) {
+      finished = true;
+      stopReason = ev.done_reason || 'stop';
+    }
+  };
+
   const attempt = async (includeUsage) => {
     await guardUrl(url, allowPrivate);
-    const s = await openTimedStream(url, { headers, body: makeBody(includeUsage), signal, allowPrivate, timeouts, label });
+    // A local runtime that is still loading the model sends nothing for a
+    // while: say so instead of looking stuck.
+    let loadingShown = false;
+    const loadingTimer = localRuntime && !probe
+      ? setTimeout(() => {
+          loadingShown = true;
+          pushSnap({ loading: { since: Date.now() } });
+        }, envMs('VIRELIA_LOCAL_LOADING_NOTICE_MS', 2500))
+      : null;
+    loadingTimer?.unref?.();
+    let s;
     try {
+      s = await openTimedStream(url, { headers, body: makeBody(includeUsage), signal, allowPrivate, timeouts, label });
+    } catch (err) {
+      clearTimeout(loadingTimer);
+      throw err;
+    }
+    try {
+      if (!s.res.ok) clearTimeout(loadingTimer);
       if (!s.res.ok) {
         const text = await s.text(16 * 1024).catch(() => '');
         const kind = classifyProviderError({ status: s.res.status, body: text });
@@ -2193,6 +2410,25 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       if (s.contentType.includes('text/html')) {
         const text = await s.text(4096).catch(() => '');
         throw new ProviderError('malformed', extractProviderMessage(text) || 'HTML page instead of a model stream', { status: s.res.status, phase: 'body' });
+      }
+      if (ollama) {
+        let line = '';
+        for (;;) {
+          const chunk = await s.next();
+          if (chunk === null) break;
+          if (loadingTimer) clearTimeout(loadingTimer);
+          if (loadingShown) {
+            loadingShown = false;
+            pushSnap();
+          }
+          line += chunk;
+          const parts = line.split('\n');
+          line = parts.pop() ?? '';
+          for (const l of parts) if (l.trim()) onOllamaLine(l.trim());
+        }
+        if (line.trim()) onOllamaLine(line.trim());
+        if (!sawEvent) throw new ProviderError(garbage ? 'malformed' : 'empty', garbage ? 'Not an Ollama stream' : 'The stream had no events', { phase: 'body' });
+        return;
       }
       if (s.contentType.includes('application/json') && !s.contentType.includes('event-stream')) {
         onJsonReply(await s.text(8 * 1024 * 1024));
@@ -2230,6 +2466,11 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       while (!loopStopped) {
         const chunk = await s.next();
         if (chunk === null) break;
+        if (loadingTimer) clearTimeout(loadingTimer);
+        if (loadingShown) {
+          loadingShown = false;
+          pushSnap();
+        }
         if (firstBytes.length < 200) firstBytes += chunk.slice(0, 200 - firstBytes.length);
         buf += chunk;
         const lines = buf.split('\n');
@@ -2249,6 +2490,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
         throw new ProviderError('empty', 'The stream had no events', { phase: 'body' });
       }
     } finally {
+      clearTimeout(loadingTimer);
       s.close();
     }
   };
@@ -2264,6 +2506,25 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       const aborted = err?.name === 'AbortError' || Boolean(signal?.aborted);
       const kind = classifyException(err, { aborted });
       const providerMessage = err instanceof ProviderError ? err.providerMessage : String(err?.message || err);
+      // A local runtime answering 503 "Loading model" (llama.cpp, LocalAI):
+      // wait for it instead of failing, within the first-byte limit.
+      if (localRuntime && !probe && !emitted && !aborted && err?.status === 503 && /load/i.test(providerMessage) && Date.now() - startedAt < (timeouts.firstByteMs || 300_000)) {
+        pushSnap({ loading: { since: startedAt } });
+        try {
+          await sleepAbortable(envMs('VIRELIA_LOCAL_LOADING_POLL_MS', 3000), signal);
+        } catch {
+          return failedResult(conn, model, 'cancelled', '', { startedAt, blocks, tokens, retries });
+        }
+        resetState();
+        continue;
+      }
+      // "Ollama" that only speaks the OpenAI API (a proxy): fall back once.
+      if (ollama && !emitted && kind === 'not_found' && !/model/i.test(providerMessage)) {
+        ollama = false;
+        useMode();
+        resetState();
+        continue;
+      }
       // A server that refuses stream_options: retry once without it (free).
       if (kind === 'bad_request' && includeUsage && !emitted && /stream_options|include_usage/i.test(providerMessage)) {
         includeUsage = false;
@@ -2339,6 +2600,13 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       tokens,
       retries,
     });
+  }
+  if (!probe && !finished && localRuntime && fullText.trim()) {
+    // Local runtimes (older llama.cpp, some proxies) may close the stream
+    // cleanly without [DONE] or a finish_reason. Text arrived and nothing
+    // failed, so take it as complete, but leave a trace. Cloud APIs stay strict.
+    console.warn(`[local] ${label} (${model}): stream closed without an end-of-reply marker; treating the reply as complete.`);
+    finished = true;
   }
   if (!probe && !finished) {
     // The connection closed without the provider's end-of-reply marker:
@@ -2442,7 +2710,7 @@ async function runConnectionOnce(conn, prompt, cwd, opts) {
 }
 
 async function discoverSubscriptionModels(cliKey, cliHome = null) {
-  const home = cliHome || process.env.HOME || homedir();
+  const home = cliUserHome(cliHome);
   const safeReadJson = (p) => {
     try {
       return JSON.parse(readFileSync(p, 'utf8'));
@@ -2614,6 +2882,30 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '', kind
     return { ok: false, models: [], error: err.message, latencyMs: Date.now() - t0 };
   }
   if (kind === 'anthropic' || provider === 'anthropic') return discoverAnthropicModels(raw, apiKey, t0);
+  // A local runtime: identify it and read per-model metadata (context, size,
+  // chat vs embedding). Embedding/rerank models are returned separately so
+  // chat pickers don't offer them.
+  if (typeof allowPrivate === 'boolean' ? allowPrivate : connAllowsPrivate({ provider })) {
+    const rt = await checkLocalRuntime(raw).catch(() => null);
+    if (rt && rt.status !== 'offline' && (rt.models?.length || rt.status !== 'online')) {
+      const label = (m) => (m.description ? `${m.id} (${m.description})` : m.id);
+      return {
+        ok: rt.models.length > 0,
+        models: rt.models.map((m) => ({ id: m.id, label: label(m), ownedBy: rt.runtime, contextWindow: m.contextWindow || 0 })),
+        otherModels: Object.entries(rt.modelMeta || {})
+          .filter(([, m]) => m.kind !== 'chat')
+          .map(([id, m]) => ({ id, kind: m.kind })),
+        modelMeta: rt.modelMeta,
+        runtime: rt.runtime,
+        runtimeLabel: rt.label,
+        version: rt.version,
+        status: rt.status,
+        endpoint: raw,
+        latencyMs: Date.now() - t0,
+        ...(rt.models.length ? {} : { error: rt.status === 'needs_key' ? `${rt.label} needs an API key to list its models.` : rt.status === 'loading' ? `${rt.label} is still loading its model; try again in a moment.` : `${rt.label} has no chat models (only embedding/rerank models were found).` }),
+      };
+    }
+  }
   // 1) Try standard OpenAI-compatible /models endpoint
   const modelsUrl = raw.endsWith('/models') ? raw : `${raw}/models`;
   try {
@@ -2702,27 +2994,13 @@ async function discoverAnthropicModels(raw, apiKey, t0) {
   return { ok: true, models, endpoint, latencyMs: Date.now() - t0 };
 }
 
-export async function scanLocalRuntimes() {
-  const candidates = [
-    { provider: 'ollama', label: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1' },
-    { provider: 'lmstudio', label: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1' },
-    { provider: 'vllm', label: 'vLLM / SGLang', baseUrl: 'http://127.0.0.1:8000/v1' },
-    { provider: 'llamacpp', label: 'llama.cpp', baseUrl: 'http://127.0.0.1:8080/v1' },
-  ];
-  if (process.env.DOCKER_CONTAINER === '1' || existsSync('/.dockerenv')) {
-    candidates.push(
-      { provider: 'ollama', label: 'Ollama (Host)', baseUrl: 'http://host.docker.internal:11434/v1' },
-      { provider: 'lmstudio', label: 'LM Studio (Host)', baseUrl: 'http://host.docker.internal:1234/v1' },
-    );
-  }
-  const results = await Promise.all(
-    candidates.map(async (c) => {
-      const r = await discoverModels({ baseUrl: c.baseUrl, provider: c.provider });
-      if (r.models?.[0]?.ownedBy === 'VIOLET') return {...c,...r,provider:'violet',label:'On this computer'};
-      return { ...c, ...r };
-    }),
-  );
-  return results.filter((r) => r.ok && r.models.length > 0);
+/**
+ * Find model runtimes on this machine (and the owner's extra hosts) and what
+ * they serve: see local-discovery.mjs. `runtimes` keeps the old flat shape
+ * (provider, label, baseUrl, models) for existing callers.
+ */
+export async function scanLocalRuntimes(opts = {}) {
+  return scanLocal(opts);
 }
 
 export async function testConnection(conn, cliHome = '/root') {
@@ -2741,6 +3019,7 @@ export async function testConnection(conn, cliHome = '/root') {
     return {ok, latencyMs:Date.now()-t0, ...(ok ? {detail:'Local profile available'} : {error:result.error || 'Profile unavailable'})};
   }
   if (conn.kind === 'cli') {
+    if (cliInstalled(conn.cliAgent, { fresh: true }).installed) await refreshCliAuthStatus(conn.cliAgent, cliHome, { force: true }).catch(() => {});
     const st = cliConnectionStatus(conn.cliAgent, cliHome, { fresh: true });
     if (st.state === 'not_installed') return { ok: false, latencyMs: Date.now() - t0, errorKind: 'unavailable', state: st.state, error: st.detail };
     if (st.state !== 'signed_in') {
