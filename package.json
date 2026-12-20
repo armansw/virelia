@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node telegram-bot.mjs",
+    "agy-bridge": "node agy-bridge.mjs",
     "desktop": "bash ./start-desktop.sh",
     "install-desktop": "bash ./scripts/install-desktop.sh",
     "setup": "node setup.mjs",
