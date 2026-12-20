@@ -14,6 +14,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -151,8 +152,19 @@ export const LOCAL_MODEL_PRESETS = [
 
 export const LOCAL_PROVIDERS = new Set(['violet', 'ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom', 'local']);
 
+// Legacy (v1) key derivation, used only to read and migrate old profiles.
+// scryptSync blocks the event loop for tens of ms, so each secret is derived
+// once per process and reused.
+const derivedKeys = new Map();
 function deriveKey(secret) {
-  return scryptSync(String(secret || 'agent-hub-default-secret'), 'agent-hub-vault-salt-v1', 32);
+  const s = String(secret || 'agent-hub-default-secret');
+  let k = derivedKeys.get(s);
+  if (!k) {
+    k = scryptSync(s, 'agent-hub-vault-salt-v1', 32);
+    if (derivedKeys.size > 32) derivedKeys.clear();
+    derivedKeys.set(s, k);
+  }
+  return k;
 }
 
 export function encryptJson(obj, secret) {
@@ -607,7 +619,37 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
   // Returns the decrypted profile payload. v1 payloads are migrated to the
   // dedicated vault key after a backup. Throws VaultLockedError, never writes,
   // when the file cannot be decrypted.
+  // Decrypted profiles are cached per file and revalidated by mtime/size, so
+  // the several profile reads one request makes don't each read, parse and
+  // decrypt the file (and a locked legacy file doesn't re-run scrypt for every
+  // candidate secret on every request).
+  const profileCache = new Map(); // file -> { mtimeMs, size, dec } | { mtimeMs, size, error }
+  function fileStamp(file) {
+    try {
+      const st = statSync(file);
+      return { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      return null;
+    }
+  }
   function openProfileFile(file) {
+    const stamp = fileStamp(file);
+    const hit = stamp && profileCache.get(file);
+    if (hit && hit.mtimeMs === stamp.mtimeMs && hit.size === stamp.size) {
+      if (hit.error) throw hit.error;
+      return { dec: structuredClone(hit.dec), migrated: false };
+    }
+    try {
+      const out = openProfileFileUncached(file);
+      const after = fileStamp(file);
+      if (after) profileCache.set(file, { ...after, dec: structuredClone(out.dec) });
+      return out;
+    } catch (err) {
+      if (stamp && err instanceof VaultLockedError) profileCache.set(file, { ...stamp, error: err });
+      throw err;
+    }
+  }
+  function openProfileFileUncached(file) {
     let raw;
     let parsed;
     try {
@@ -699,6 +741,9 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
       backupFile(file, 'save', 5);
     }
     writeAtomic(file, encryptWithKey(profile, key), { fsync: true });
+    const after = fileStamp(file);
+    if (after) profileCache.set(file, { ...after, dec: structuredClone(profile) });
+    else profileCache.delete(file);
     return profile;
   }
 

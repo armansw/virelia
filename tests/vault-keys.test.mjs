@@ -127,3 +127,29 @@ test('every re-save keeps a timestamped backup (bounded) of the previous file', 
     rmSync(hub, { recursive: true, force: true });
   }
 });
+
+test('profiles are decrypted once and served from a cache that follows file changes', async () => {
+  const hub = tempHub();
+  try {
+    const vault = createVaultManager({ hubDir: hub, adminUserId: '1' });
+    const p = vault.getUserProfile('1');
+    p.connections[0].label = 'Changed in memory';
+    // Callers get copies: mutating one doesn't leak into the cache.
+    assert.notEqual(vault.getUserProfile('1').connections[0].label, 'Changed in memory');
+    vault.saveUserProfile('1', p);
+    assert.equal(vault.getUserProfile('1').connections[0].label, 'Changed in memory');
+
+    // A locked legacy file is reported repeatedly without re-deriving keys each time.
+    const file = writeProfile(hub, '300', encryptJson(legacyProfile(), 'unknown-secret'));
+    const t0 = process.hrtime.bigint();
+    assert.throws(() => vault.getUserProfile('300'), /could not be opened/);
+    const first = Number(process.hrtime.bigint() - t0);
+    const t1 = process.hrtime.bigint();
+    for (let i = 0; i < 5; i++) assert.throws(() => vault.getUserProfile('300'), /could not be opened/);
+    const five = Number(process.hrtime.bigint() - t1);
+    assert.ok(five < first, `cached failures should be cheap (${five} vs ${first})`);
+    assert.ok(readFileSync(file, 'utf8').includes('"v":1'));
+  } finally {
+    rmSync(hub, { recursive: true, force: true });
+  }
+});
