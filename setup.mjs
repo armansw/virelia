@@ -26,12 +26,10 @@ try {
   const mode = (await ask('Mode: (1) Standalone Web/PWA [recommended], (2) Telegram Bot + Mini App', '1')).trim();
   const port = await ask('Web server port', '8788');
   const host = await ask('Bind host (127.0.0.1 for local/reverse-proxy, 0.0.0.0 for LAN/Docker)', '127.0.0.1');
-  const vaultSecret = randomBytes(32).toString('hex');
 
   const lines = [
     `WEBAPP_HOST=${host}`,
     `WEBAPP_PORT=${port}`,
-    `HUB_VAULT_SECRET=${vaultSecret}`,
     `AGENT_HUB_DIR=${resolve(process.cwd(), 'data')}`,
   ];
 

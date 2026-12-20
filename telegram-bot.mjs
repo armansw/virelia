@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, s
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { AGENT_ENV, checkStatus, DEFAULT_CWD, orchestrate, runAgent, runTeam } from './agents.mjs';
-import { issueAppToken, startWebAppServer } from './webapp-server.mjs';
+import { startWebAppServer } from './webapp-server.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -1177,14 +1177,21 @@ function loadOrCreateStandaloneSecrets() {
       const parsed = JSON.parse(readFileSync(secFile, 'utf8'));
       if (parsed.authSecret && parsed.password) return parsed;
     } catch {
-      // regenerate
+      // fall through: keep the damaged file for recovery, then regenerate
     }
+    // The vault no longer depends on this file, but older vaults may still need
+    // its authSecret for migration, so never discard it.
+    const kept = `${secFile}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+    renameSync(secFile, kept);
+    console.error(`Standalone auth file was unreadable; kept it as ${kept} and generated a new passphrase.`);
   }
   const next = {
     authSecret: randomBytes(32).toString('hex'),
     password: randomBytes(9).toString('base64url'),
   };
-  writeFileSync(secFile, JSON.stringify(next, null, 2), { mode: 0o600 });
+  const tmp = `${secFile}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+  renameSync(tmp, secFile);
   return next;
 }
 
@@ -1228,14 +1235,13 @@ async function poll() {
 
   if (!hasTelegram) {
     const port = Number(process.env.WEBAPP_PORT || 8788);
-    const loginTok = issueAppToken('local-admin', authSecret);
     const baseUrl = process.env.WEBAPP_URL || `http://127.0.0.1:${port}`;
     console.log('');
     console.log('============================================================');
     console.log('  Virelia — Standalone Web/PWA Mode (No Telegram required)');
     console.log(`  App URL:        ${baseUrl}`);
     if (process.env.VIRELIA_VIOLET === '1') return;
-    console.log(`  1-Click Login:  ${baseUrl}/#token=${encodeURIComponent(loginTok)}`);
+    console.log(`  1-Click Login:  ${webAppHandle.issueLoginLink(baseUrl, 'local-admin')}`);
     console.log(`  Passphrase:     ${adminPassword}`);
     console.log('============================================================');
     console.log('');

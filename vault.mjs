@@ -1,7 +1,20 @@
 import { violetConnections, VIOLET_URL } from './violet.mjs';
 import { execFileSync } from 'node:child_process';
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -168,6 +181,106 @@ export function decryptJson(raw, secret) {
   return JSON.parse(plain.toString('utf8'));
 }
 
+// ---------------------------------------------------------------------------
+// Dedicated hub keys. The vault key and the token signing key are random and
+// live in <hubDir>/.virelia-keys.json (0600). They are never derived from the
+// Telegram bot token or the standalone passphrase file, so rotating either of
+// those can no longer wipe or unlock the vault, and an agent that can read the
+// bot token from its environment can no longer forge session tokens.
+// ---------------------------------------------------------------------------
+export const HUB_KEYS_FILE = '.virelia-keys.json';
+const HEX64 = /^[0-9a-f]{64}$/;
+
+export function readHubKeys(hubDir) {
+  const file = join(hubDir, HUB_KEYS_FILE);
+  if (!existsSync(file)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `${file} is unreadable (${err.message}). Refusing to continue: generating new keys would make the encrypted vault unreadable. Restore this file from a backup.`,
+    );
+  }
+  if (!HEX64.test(String(parsed?.vaultKey || '')) || !HEX64.test(String(parsed?.signingKey || ''))) {
+    throw new Error(`${file} is missing vaultKey/signingKey. Restore this file from a backup.`);
+  }
+  return { file, vaultKey: Buffer.from(parsed.vaultKey, 'hex'), signingKey: parsed.signingKey };
+}
+
+export function loadOrCreateHubKeys(hubDir) {
+  const existing = readHubKeys(hubDir);
+  if (existing) return { ...existing, created: false };
+  mkdirSync(hubDir, { recursive: true, mode: 0o700 });
+  const next = {
+    v: 1,
+    vaultKey: randomBytes(32).toString('hex'),
+    signingKey: randomBytes(32).toString('hex'),
+    createdAt: new Date().toISOString(),
+  };
+  writeAtomic(join(hubDir, HUB_KEYS_FILE), JSON.stringify(next, null, 2), { fsync: true });
+  return { ...readHubKeys(hubDir), created: true };
+}
+
+export function vaultKeyId(key) {
+  return createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+export function encryptWithKey(obj, key) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(obj), 'utf8')), cipher.final()]);
+  return JSON.stringify({
+    v: 2,
+    kid: vaultKeyId(key),
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    data: enc.toString('base64'),
+  });
+}
+
+export function decryptWithKey(raw, key) {
+  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  if (!parsed || parsed.v !== 2 || !parsed.iv || !parsed.tag || !parsed.data) {
+    throw new Error('Invalid encrypted vault payload');
+  }
+  if (parsed.kid && parsed.kid !== vaultKeyId(key)) {
+    throw new Error('Encrypted with a different vault key');
+  }
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(parsed.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'));
+  const plain = Buffer.concat([decipher.update(Buffer.from(parsed.data, 'base64')), decipher.final()]);
+  return JSON.parse(plain.toString('utf8'));
+}
+
+export class VaultLockedError extends Error {
+  constructor(message, file) {
+    super(message);
+    this.name = 'VaultLockedError';
+    this.code = 'VAULT_LOCKED';
+    this.status = 503;
+    this.file = file;
+  }
+}
+
+function backupStamp() {
+  return new Date().toISOString().replace(/[:.]/g, '-');
+}
+
+// Copy `file` to `<file>.bak-<tag>-<timestamp>` (0600). With `keep`, only the
+// newest `keep` backups for that tag are retained.
+export function backupFile(file, tag, keep = 0) {
+  const dest = `${file}.bak-${tag}-${backupStamp()}-${randomBytes(2).toString('hex')}`;
+  copyFileSync(file, dest);
+  if (keep > 0) {
+    const dir = dirname(file);
+    const prefix = `${file.slice(dir.length + 1)}.bak-${tag}-`;
+    const olds = readdirSync(dir).filter((n) => n.startsWith(prefix)).sort();
+    for (const name of olds.slice(0, Math.max(0, olds.length - keep))) rmSync(join(dir, name), { force: true });
+  }
+  return dest;
+}
+
 export function maskSecret(key) {
   const s = String(key || '').trim();
   if (!s) return '';
@@ -175,10 +288,20 @@ export function maskSecret(key) {
   return `${s.slice(0, 5)}••••${s.slice(-4)}`;
 }
 
-function writeAtomic(filePath, content) {
+function writeAtomic(filePath, content, { fsync = false } = {}) {
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, content, { mode: 0o600 });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(3).toString('hex')}.tmp`;
+  if (fsync) {
+    const fd = openSync(tmp, 'w', 0o600);
+    try {
+      writeFileSync(fd, content);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } else {
+    writeFileSync(tmp, content, { mode: 0o600 });
+  }
   renameSync(tmp, filePath);
 }
 
@@ -297,11 +420,31 @@ export function defaultOrchestratorConfig(connections) {
   };
 }
 
-export function createVaultManager({ hubDir, adminUserId, secret }) {
+// `vaultKey` is the dedicated 32-byte key (defaults to <hubDir>/.virelia-keys.json).
+// `secret` and `legacySecrets` are only used to read profiles written by older
+// versions (v1, scrypt of the bot token / standalone secret); those profiles
+// are backed up and re-encrypted with the vault key on first read.
+export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secret = '', legacySecrets = [] }) {
   const usersFile = join(hubDir, 'users.json');
   const usersDir = join(hubDir, 'users');
   const workspacesDir = join(hubDir, 'workspaces');
   const adminId = String(adminUserId || '');
+  const key = vaultKey ? Buffer.from(vaultKey) : loadOrCreateHubKeys(hubDir).vaultKey;
+  if (key.length !== 32) throw new Error('Vault key must be 32 bytes');
+  const kid = vaultKeyId(key);
+  const legacy = [
+    ...new Set(
+      [
+        secret,
+        ...legacySecrets,
+        ...String(process.env.VIRELIA_LEGACY_VAULT_SECRETS || '').split(','),
+        'agent-hub-default-secret',
+        'virelia-local-secret',
+      ]
+        .map((x) => String(x || '').trim())
+        .filter(Boolean),
+    ),
+  ];
 
   function loadRegistry() {
     let reg = { policy: 'invite', invites: [], users: {} };
@@ -450,40 +593,83 @@ export function createVaultManager({ hubDir, adminUserId, secret }) {
     return join(usersDir, String(userId), 'profile.enc.json');
   }
 
+  function lockedError(file, reason) {
+    const msg =
+      `Encrypted settings for this account could not be opened (${reason}). ` +
+      `Nothing was overwritten: the file is kept at ${file}. ` +
+      `Restore ${join(hubDir, HUB_KEYS_FILE)} or set VIRELIA_LEGACY_VAULT_SECRETS to the previous secret, then restart.`;
+    return new VaultLockedError(msg, file);
+  }
+
+  // Returns the decrypted profile payload. v1 payloads are migrated to the
+  // dedicated vault key after a backup. Throws VaultLockedError, never writes,
+  // when the file cannot be decrypted.
+  function openProfileFile(file) {
+    let raw;
+    let parsed;
+    try {
+      raw = readFileSync(file, 'utf8');
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw lockedError(file, `unreadable or truncated: ${err.message}`);
+    }
+    if (parsed?.v === 2) {
+      try {
+        const dec = decryptWithKey(parsed, key);
+        return { dec, migrated: false };
+      } catch (err) {
+        throw lockedError(file, err.message);
+      }
+    }
+    if (parsed?.v === 1) {
+      for (const candidate of legacy) {
+        let dec;
+        try {
+          dec = decryptJson(raw, candidate);
+        } catch {
+          continue;
+        }
+        backupFile(file, 'v1');
+        writeAtomic(file, encryptWithKey(dec, key), { fsync: true });
+        return { dec, migrated: true };
+      }
+      throw lockedError(file, 'written with a previous key that is no longer configured');
+    }
+    throw lockedError(file, 'unknown vault format');
+  }
+
   function getUserProfile(userId) {
     const user = getUser(userId);
     const isAdmin = user?.role === 'admin';
     const file = profileFile(userId);
     if (existsSync(file)) {
-      try {
-        const dec = decryptJson(readFileSync(file, 'utf8'), secret);
-        if (Array.isArray(dec.connections) && dec.orchestrator) {
-          const normalizedConns = dec.connections.map((c) => ({
-            ...c,
-            category:
-              c.category ||
-              (c.kind === 'cli' || c.provider === 'antigravity' || c.id === 'antigravity-local'
-                ? 'subscription'
-                : LOCAL_PROVIDERS.has(c.provider)
-                  ? 'local'
-                  : 'api'),
-          }));
-          // Ensure built-in Antigravity subscription slot exists for every user
-          if (!normalizedConns.some((c) => c.id === 'antigravity-local' || c.provider === 'antigravity')) {
-            const agyDefault = defaultConnectionsForRole(isAdmin).find((c) => c.id === 'antigravity-local');
-            if (agyDefault) normalizedConns.push(agyDefault);
-          }
-          const servers =
-            Array.isArray(dec.servers) && dec.servers.length ? dec.servers : defaultServersForUser(user);
-          return {
-            connections: normalizedConns,
-            orchestrator: { ...defaultOrchestratorConfig(normalizedConns), ...dec.orchestrator },
-            servers,
-          };
+      const { dec } = openProfileFile(file);
+      if (Array.isArray(dec?.connections) && dec.orchestrator) {
+        const normalizedConns = dec.connections.map((c) => ({
+          ...c,
+          category:
+            c.category ||
+            (c.kind === 'cli' || c.provider === 'antigravity' || c.id === 'antigravity-local'
+              ? 'subscription'
+              : LOCAL_PROVIDERS.has(c.provider)
+                ? 'local'
+                : 'api'),
+        }));
+        // Ensure built-in Antigravity subscription slot exists for every user
+        if (!normalizedConns.some((c) => c.id === 'antigravity-local' || c.provider === 'antigravity')) {
+          const agyDefault = defaultConnectionsForRole(isAdmin).find((c) => c.id === 'antigravity-local');
+          if (agyDefault) normalizedConns.push(agyDefault);
         }
-      } catch {
-        // fall back to fresh defaults
+        const servers =
+          Array.isArray(dec.servers) && dec.servers.length ? dec.servers : defaultServersForUser(user);
+        return {
+          connections: normalizedConns,
+          orchestrator: { ...defaultOrchestratorConfig(normalizedConns), ...dec.orchestrator },
+          servers,
+        };
       }
+      // Decrypted but structurally unusable: keep a copy before resetting.
+      backupFile(file, 'invalid');
     }
     const local = isAdmin && process.env.VIRELIA_VIOLET === '1';
     const connections = local ? [...violetConnections(), ...defaultConnectionsForRole(false)] : defaultConnectionsForRole(isAdmin);
@@ -497,9 +683,49 @@ export function createVaultManager({ hubDir, adminUserId, secret }) {
   }
 
   function saveUserProfile(userId, profile) {
-    const enc = encryptJson(profile, secret);
-    writeAtomic(profileFile(userId), enc);
+    const file = profileFile(userId);
+    if (existsSync(file)) {
+      // Never replace a file we cannot read with the current key.
+      let current = null;
+      try {
+        current = JSON.parse(readFileSync(file, 'utf8'));
+      } catch {
+        current = null;
+      }
+      if (current?.v !== 2 || current.kid !== kid) openProfileFile(file);
+      backupFile(file, 'save', 5);
+    }
+    writeAtomic(file, encryptWithKey(profile, key), { fsync: true });
     return profile;
+  }
+
+  // Migrate every v1 profile at start-up and report what could not be opened.
+  function migrateAllProfiles() {
+    const summary = { migrated: 0, ok: 0, locked: [] };
+    if (!existsSync(usersDir)) return summary;
+    for (const uid of readdirSync(usersDir)) {
+      const file = profileFile(uid);
+      if (!existsSync(file)) continue;
+      try {
+        const { migrated } = openProfileFile(file);
+        if (migrated) summary.migrated += 1;
+        else summary.ok += 1;
+      } catch (err) {
+        summary.locked.push({ uid, error: err.message });
+      }
+    }
+    return summary;
+  }
+
+  function profileStatus(userId) {
+    const file = profileFile(userId);
+    if (!existsSync(file)) return { ok: true };
+    try {
+      openProfileFile(file);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
   }
 
   function sanitizeConnectionForClient(conn) {
@@ -715,6 +941,8 @@ export function createVaultManager({ hubDir, adminUserId, secret }) {
     updateUser,
     getUserProfile,
     saveUserProfile,
+    migrateAllProfiles,
+    profileStatus,
     sanitizeConnectionForClient,
     sanitizeServerForClient,
     upsertConnection,

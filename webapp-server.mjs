@@ -35,7 +35,13 @@ import {
   startCliDeviceLogin,
   testConnection,
 } from './agents.mjs';
-import { createVaultManager, LOCAL_MODEL_PRESETS, LOCAL_PROVIDERS, PROVIDER_PRESETS } from './vault.mjs';
+import {
+  createVaultManager,
+  loadOrCreateHubKeys,
+  LOCAL_MODEL_PRESETS,
+  LOCAL_PROVIDERS,
+  PROVIDER_PRESETS,
+} from './vault.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -300,14 +306,25 @@ export function startWebAppServer(deps) {
     onNotifyTelegram = null,
   } = deps;
 
-  const signingSecret = String(authSecret || botToken || process.env.HUB_VAULT_SECRET || 'virelia-local-secret');
+  // Dedicated random keys (see vault.mjs). The bot token, HUB_VAULT_SECRET and
+  // the standalone authSecret are only legacy inputs for migrating old vaults.
+  const hubKeys = deps.keys || loadOrCreateHubKeys(hubDir);
+  const signingSecret = hubKeys.signingKey;
   const effectiveAdminId = String(allowedUserId || 'local-admin');
 
+  let standaloneLegacySecret = '';
+  try {
+    standaloneLegacySecret = JSON.parse(readFileSync(join(hubDir, '.standalone-auth.json'), 'utf8')).authSecret || '';
+  } catch {}
   const vault = createVaultManager({
     hubDir,
     adminUserId: effectiveAdminId,
-    secret: process.env.HUB_VAULT_SECRET || signingSecret,
+    vaultKey: hubKeys.vaultKey,
+    legacySecrets: [process.env.HUB_VAULT_SECRET, authSecret, botToken, standaloneLegacySecret],
   });
+  const vaultSummary = vault.migrateAllProfiles();
+  if (vaultSummary.migrated) console.log(`Vault: migrated ${vaultSummary.migrated} profile(s) to the dedicated vault key (backups kept as *.bak-v1-*).`);
+  for (const l of vaultSummary.locked) console.error(`Vault: profile for user ${l.uid} is locked: ${l.error}`);
 
   const personal = user => process.env.VIRELIA_VIOLET === '1' && user?.id === 'local-admin' && user.role === 'admin';
   function bridgeKey(c) {
@@ -326,13 +343,17 @@ export function startWebAppServer(deps) {
   }
   const owner = vault.getUser(effectiveAdminId);
   if (personal(owner)) {
-    const p = vault.getUserProfile(owner.id);
-    if (!p.orchestrator.desktopAccountsImported) {
-      for (const c of p.connections) {
-        if (c.kind === 'cli' ? checkCliAuthStatus(c.cliAgent,owner.cliHome).connected : bridgeKey(c)) c.enabled = true;
+    try {
+      const p = vault.getUserProfile(owner.id);
+      if (!p.orchestrator.desktopAccountsImported) {
+        for (const c of p.connections) {
+          if (c.kind === 'cli' ? checkCliAuthStatus(c.cliAgent,owner.cliHome).connected : bridgeKey(c)) c.enabled = true;
+        }
+        p.orchestrator.desktopAccountsImported = true;
+        vault.saveUserProfile(owner.id,p);
       }
-      p.orchestrator.desktopAccountsImported = true;
-      vault.saveUserProfile(owner.id,p);
+    } catch (err) {
+      console.error(`Vault: ${err.message}`);
     }
   }
 
@@ -1483,8 +1504,10 @@ export function startWebAppServer(deps) {
 
       // Current user & presets
       if (req.method === 'GET' && pathname === '/api/me') {
+        const vaultStatus = vault.profileStatus(user.id);
         return sendJson(res, 200, {
           user,
+          vaultError: vaultStatus.ok ? null : vaultStatus.error,
           botUsername,
           presets: PROVIDER_PRESETS,
           localPresets: LOCAL_MODEL_PRESETS,
@@ -2162,7 +2185,7 @@ export function startWebAppServer(deps) {
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       console.error('WebApp API error:', err);
-      sendJson(res, 500, { error: err.message || 'Internal error' });
+      sendJson(res, err.status || 500, { error: err.message || 'Internal error', ...(err.code ? { code: err.code } : {}) });
     }
   });
 
@@ -2174,7 +2197,7 @@ export function startWebAppServer(deps) {
     server,
     vault,
     issueLoginLink: (baseUrl, uid = allowedUserId) =>
-      `${baseUrl.replace(/\/+$/, '')}/#token=${issueAppToken(uid, botToken, 30 * 86_400)}`,
+      `${baseUrl.replace(/\/+$/, '')}/#token=${issueAppToken(uid, signingSecret, 30 * 86_400)}`,
     close: () => {
       for (const run of activeRuns.values()) run.abort.abort();
       for (const res of sseClients.keys()) {

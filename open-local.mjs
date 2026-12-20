@@ -1,13 +1,15 @@
-import {readFileSync, mkdirSync} from 'node:fs';
+import {mkdirSync} from 'node:fs';
 import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn, spawnSync} from 'node:child_process';
 import {issueAppToken} from './webapp-server.mjs';
+import {readHubKeys} from './vault.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = process.argv[2];
-const {authSecret} = JSON.parse(readFileSync(join(dataDir, '.standalone-auth.json'), 'utf8'));
-const token = issueAppToken('local-admin', authSecret);
+const keys = readHubKeys(dataDir);
+if (!keys) throw new Error(`Virelia keys not found in ${dataDir}; start the service first.`);
+const token = issueAppToken('local-admin', keys.signingKey);
 const url = 'http://127.0.0.1:8788/#token=' + token;
 
 // Prefer native frameless GTK3 + WebKit2 desktop shell (Claude Desktop look, zero Chrome chrome)

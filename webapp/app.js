@@ -2098,6 +2098,16 @@ function applyTheme(theme) {
 async function bootAuthorizedSession() {
   $('auth-gate').hidden = true;
   const [me, dirsData] = await Promise.all([api('/api/me'), api('/api/dirs')]);
+  if (me.vaultError) {
+    // Encrypted settings are locked (wrong or missing vault key). Nothing was
+    // overwritten server-side; show the operator message instead of booting.
+    $('auth-title').textContent = 'Settings vault locked';
+    $('auth-message').textContent = me.vaultError;
+    if ($('password-form')) $('password-form').hidden = true;
+    $('invite-form').hidden = true;
+    $('auth-gate').hidden = false;
+    return;
+  }
   appState.user = me.user;
   appState.botUsername = me.botUsername || '';
   appState.presets = me.presets || [];
