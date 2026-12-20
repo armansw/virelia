@@ -38,6 +38,9 @@ export async function bootServer(overrides = {}) {
     },
     updateAppDir: hubDir,
     updateAutoStart: false,
+    // No background Test-after-save or local health sweeps unless a test asks.
+    testOnSave: false,
+    localHealthMs: 0,
     ...overrides,
   });
   if (!handle.server.listening) await once(handle.server, 'listening');
