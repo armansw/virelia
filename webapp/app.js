@@ -1207,7 +1207,7 @@ function renderConnectionsView() {
             `<div class="conn-card-actions">` +
               (c.sharedLogin ? `<span>Managed by installed CLI</span>` : `<button class="btn btn-primary btn-sm" type="button" data-cli-login="${esc(c.id)}">${c.connected ? 'Reconnect OAuth' : 'Connect subscription'}</button>`) +
               `<button class="btn btn-secondary btn-sm" type="button" data-test-conn="${esc(c.id)}">Test</button>` +
-              (c.connected && !c.sharedLogin && appState.user?.cliHome !== '/root'
+              (c.connected && !c.sharedLogin && !appState.user?.ownerCliHome
                 ? `<button class="btn btn-secondary btn-sm" type="button" data-cli-logout="${esc(c.id)}">Disconnect</button>`
                 : '') +
             `</div>` +

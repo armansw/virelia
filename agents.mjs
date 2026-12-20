@@ -1390,15 +1390,18 @@ export function parsePlan(raw) {
  */
 export async function checkStatus(cliHome = homedir()) {
   const status = {};
-  for (const [name, runner] of Object.entries(RUNNERS)) {
-    let version = null;
-    try {
-      const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, env: AGENT_ENV });
-      version = stdout.trim().split('\n')[0];
-    } catch {}
-    const st = version ? cliConnectionStatus(name, cliHome, { fresh: true }) : { state: 'not_installed', signedIn: false, detail: `${CLI_NAMES[name]} isn't installed on this server.` };
-    status[name] = { available: Boolean(version), version, signedIn: st.signedIn, state: st.state, detail: st.detail };
-  }
+  await Promise.all(
+    Object.entries(RUNNERS).map(async ([name, runner]) => {
+      let version = null;
+      try {
+        const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, env: AGENT_ENV });
+        version = stdout.trim().split('\n')[0];
+      } catch {}
+      if (version) await refreshCliAuthStatus(name, cliHome, { force: true }).catch(() => {});
+      const st = version ? cliConnectionStatus(name, cliHome, { fresh: true }) : { state: 'not_installed', signedIn: false, detail: `${CLI_NAMES[name]} isn't installed on this server.` };
+      status[name] = { available: Boolean(version), version, signedIn: st.signedIn, state: st.state, detail: st.detail };
+    }),
+  );
   return status;
 }
 
@@ -1501,32 +1504,152 @@ export function autoEligible(c, { cliHome, remote = false } = {}) {
   return true;
 }
 
-export function checkCliAuthStatus(cliAgent, cliHome = '/root') {
-  const home = cliHome || '/root';
-  if (cliAgent === 'grok') {
-    const ok = existsSync(join(home, '.grok', 'auth.json'));
-    return { connected: ok, detail: ok ? 'Grok subscription sign-in found' : 'Not signed in' };
-  }
-  if (cliAgent === 'codex') {
-    const ok = existsSync(join(home, '.codex', 'auth.json'));
-    return { connected: ok, detail: ok ? 'ChatGPT / Codex sign-in found' : 'Not signed in' };
-  }
+// ---------------------------------------------------------------- sign-in
+// Where a CLI keeps its sign-in depends on whose process it is: the owner's
+// CLIs run with the hub user's real HOME (AGENT_ENV, plus CLAUDE_CONFIG_DIR /
+// CODEX_HOME when set), a member's with their own cliHome (memberEnv). The
+// owner's stored cliHome is a sentinel (the workspace, /root or HOME), never
+// the place to look for credentials.
+
+/** The HOME a CLI run for `cliHome` actually uses. */
+export function cliUserHome(cliHome) {
+  return isOwnerHome(cliHome) ? AGENT_ENV.HOME || homedir() : String(cliHome);
+}
+
+/** Files that hold (or prove) a CLI's sign-in, for the file fallback. */
+export function cliAuthFiles(cliAgent, cliHome) {
+  const owner = isOwnerHome(cliHome);
+  const home = cliUserHome(cliHome);
   if (cliAgent === 'claude') {
-    const ok = existsSync(join(home, '.claude', '.credentials.json'));
-    return { connected: ok, detail: ok ? 'Claude subscription sign-in found' : 'Not signed in' };
+    const dir = (owner && AGENT_ENV.CLAUDE_CONFIG_DIR) || join(home, '.claude');
+    // .credentials.json on Linux; on macOS the token is in the Keychain and
+    // only the account record in .claude.json is on disk.
+    return { credentials: [join(dir, '.credentials.json')], accountJson: [join(dir, '.claude.json'), join(home, '.claude.json')] };
   }
-  return { connected: false, detail: 'Unknown CLI agent' };
+  if (cliAgent === 'codex') return { credentials: [join((owner && AGENT_ENV.CODEX_HOME) || join(home, '.codex'), 'auth.json')], accountJson: [] };
+  if (cliAgent === 'grok') return { credentials: [join(home, '.grok', 'auth.json')], accountJson: [] };
+  return { credentials: [], accountJson: [] };
+}
+
+function fileSignIn(cliAgent, cliHome) {
+  const f = cliAuthFiles(cliAgent, cliHome);
+  if (f.credentials.some((x) => existsSync(x))) return true;
+  for (const j of f.accountJson) {
+    try {
+      if (JSON.parse(readFileSync(j, 'utf8'))?.oauthAccount?.accountUuid) return true;
+    } catch {}
+  }
+  return false;
+}
+
+// Each CLI's own status command. `parse(code, out)` returns true / false, or
+// null when the answer is not recognisable (old CLI, unknown command, a fake
+// in tests): then the file check decides.
+const AUTH_STATUS = {
+  claude: {
+    args: ['auth', 'status', '--json'],
+    parse(code, out) {
+      const m = out.match(/\{[\s\S]*\}/);
+      if (m) {
+        try {
+          const j = JSON.parse(m[0]);
+          if (typeof j.loggedIn === 'boolean') return j.loggedIn;
+        } catch {}
+      }
+      if (/not logged in|not signed in/i.test(out)) return false;
+      return null;
+    },
+  },
+  codex: {
+    args: ['login', 'status'],
+    parse(code, out) {
+      if (/not logged in|not signed in/i.test(out)) return false;
+      if (/logged in (using|as|with)/i.test(out)) return true;
+      return null;
+    },
+  },
+  grok: {
+    args: ['whoami'],
+    parse(code, out) {
+      if (/not (logged|signed) in|please (log|sign) in|run [`'"]?grok login/i.test(out)) return false;
+      if (code === 0 && /(logged|signed) in as|email:|account:/i.test(out)) return true;
+      return null;
+    },
+  },
+};
+const authCache = new Map(); // `${agent}|${home}` -> { at, signedIn, via }
+const AUTH_TTL_MS = envMs('VIRELIA_CLI_AUTH_TTL_MS', 60_000);
+const authInflight = new Map();
+
+/**
+ * Ask the CLI itself whether it is signed in (short timeout, cached). Runs as
+ * the user the CLI would run as (owner: real HOME; member: their home and,
+ * with isolation, their account). Falls back to the credential files when
+ * the CLI gives no recognisable answer. Returns {connected, detail, via}.
+ */
+export async function refreshCliAuthStatus(cliAgent, cliHome, { force = false, timeoutMs = 6_000 } = {}) {
+  const spec = AUTH_STATUS[cliAgent];
+  if (!spec) return checkCliAuthStatus(cliAgent, cliHome);
+  const key = `${cliAgent}|${cliUserHome(cliHome)}`;
+  const hit = authCache.get(key);
+  if (!force && hit && Date.now() - hit.at < AUTH_TTL_MS) return checkCliAuthStatus(cliAgent, cliHome);
+  if (!cliInstalled(cliAgent).installed) return checkCliAuthStatus(cliAgent, cliHome);
+  if (!authInflight.has(key)) {
+    const job = (async () => {
+      let code = 0;
+      let out = '';
+      try {
+        const run = spawnOptionsForCliHome(cliHome);
+        const r = await runProcess(RUNNERS[cliAgent].bin, spec.args, { cwd: homeCwd(cliHome), env: run.env, uid: run.uid, gid: run.gid, timeoutMs, maxBuffer: 64 * 1024, graceMs: 500 });
+        out = `${r.stdout}\n${r.stderr}`;
+      } catch (err) {
+        if (err.killed || typeof err.code !== 'number') {
+          authCache.set(key, { at: Date.now(), signedIn: null, via: 'file' });
+          return;
+        }
+        code = err.code;
+        out = `${err.stdout || ''}\n${err.stderr || ''}`;
+      }
+      const v = spec.parse(code, stripAnsi(out).slice(0, 8000));
+      authCache.set(key, { at: Date.now(), signedIn: v, via: v === null ? 'file' : 'cli' });
+    })().finally(() => authInflight.delete(key));
+    authInflight.set(key, job);
+  }
+  await authInflight.get(key);
+  return checkCliAuthStatus(cliAgent, cliHome);
+}
+
+/** Forget cached sign-in answers (after a login or logout). */
+export function forgetCliAuth(cliAgent, cliHome) {
+  authCache.delete(`${cliAgent}|${cliUserHome(cliHome)}`);
+}
+
+/**
+ * Signed in or not, without spawning anything: the CLI's own last answer
+ * (refreshCliAuthStatus) while it is fresh, otherwise the credential files
+ * in the HOME the CLI really uses.
+ */
+export function checkCliAuthStatus(cliAgent, cliHome = '/root') {
+  const names = { grok: 'Grok', codex: 'ChatGPT / Codex', claude: 'Claude' };
+  if (!names[cliAgent]) return { connected: false, detail: 'Unknown CLI agent' };
+  const hit = authCache.get(`${cliAgent}|${cliUserHome(cliHome)}`);
+  if (hit && hit.signedIn !== null && Date.now() - hit.at < AUTH_TTL_MS * 10) {
+    return {
+      connected: hit.signedIn,
+      via: 'cli',
+      detail: hit.signedIn ? `${names[cliAgent]} subscription signed in (reported by the CLI)` : 'Not signed in (reported by the CLI)',
+    };
+  }
+  const ok = fileSignIn(cliAgent, cliHome);
+  return { connected: ok, via: 'file', detail: ok ? `${names[cliAgent]} subscription sign-in found` : 'Not signed in' };
 }
 
 export function disconnectCliAuth(cliAgent, cliHome) {
   if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME) {
     return { ok: false, error: 'Refusing to clear root server credentials from UI; disable the connection toggle instead.' };
   }
-  const file =
-    cliAgent === 'grok' ? join(cliHome, '.grok', 'auth.json')
-    : cliAgent === 'codex' ? join(cliHome, '.codex', 'auth.json')
-    : cliAgent === 'claude' ? join(cliHome, '.claude', '.credentials.json')
-    : null;
+  forgetCliAuth(cliAgent, cliHome);
+  const file = cliAuthFiles(cliAgent, cliHome).credentials[0] || null;
   if (!file) return { ok: true };
   const run = spawnOptionsForCliHome(cliHome);
   // An isolated member's files are removed by the member account, so a link
@@ -1603,6 +1726,7 @@ export function startCliDeviceLogin(userId, cliAgent, cliHome) {
 
   child.on('close', (exitCode) => {
     clearTimeout(timer);
+    forgetCliAuth(cliAgent, cliHome);
     if (state.status === 'pending') {
       const authNow = checkCliAuthStatus(cliAgent, cliHome);
       state.status = exitCode === 0 || authNow.connected ? 'connected' : 'error';
@@ -2442,7 +2566,7 @@ async function runConnectionOnce(conn, prompt, cwd, opts) {
 }
 
 async function discoverSubscriptionModels(cliKey, cliHome = null) {
-  const home = cliHome || process.env.HOME || homedir();
+  const home = cliUserHome(cliHome);
   const safeReadJson = (p) => {
     try {
       return JSON.parse(readFileSync(p, 'utf8'));
@@ -2741,6 +2865,7 @@ export async function testConnection(conn, cliHome = '/root') {
     return {ok, latencyMs:Date.now()-t0, ...(ok ? {detail:'Local profile available'} : {error:result.error || 'Profile unavailable'})};
   }
   if (conn.kind === 'cli') {
+    if (cliInstalled(conn.cliAgent, { fresh: true }).installed) await refreshCliAuthStatus(conn.cliAgent, cliHome, { force: true }).catch(() => {});
     const st = cliConnectionStatus(conn.cliAgent, cliHome, { fresh: true });
     if (st.state === 'not_installed') return { ok: false, latencyMs: Date.now() - t0, errorKind: 'unavailable', state: st.state, error: st.detail };
     if (st.state !== 'signed_in') {

@@ -26,6 +26,10 @@ import {
   checkCliAuthStatus,
   checkStatus,
   cliConnectionStatus,
+  cliInstalled,
+  cliUserHome,
+  isOwnerHome,
+  refreshCliAuthStatus,
   classifyTaskComplexity,
   DEFAULT_CWD,
   disconnectCliAuth,
@@ -1291,6 +1295,16 @@ export function startWebAppServer(deps) {
     return { ok: false };
   }
 
+  // Ask the installed CLIs themselves whether they are signed in (cached for
+  // a minute); never holds a request for more than ~2.5 s.
+  async function warmCliAuth(user) {
+    const jobs = ['claude', 'codex', 'grok']
+      .filter((a) => cliInstalled(a).installed)
+      .map((a) => refreshCliAuthStatus(a, user.cliHome).catch(() => {}));
+    if (!jobs.length) return;
+    await Promise.race([Promise.all(jobs), new Promise((r) => setTimeout(r, 2500).unref?.())]);
+  }
+
   function enrichedConnections(user) {
     const profile = runtimeProfile(user);
     return profile.connections.map((c) => {
@@ -1746,7 +1760,7 @@ export function startWebAppServer(deps) {
     const progress = makeTurnProgress(owner.id, session, msg, abortCtrl.signal, startedAt);
     const lc = makeConnContext({
       user: owner, session, assistantMsg: msg, modeConn, targetServer, profile, progress, startedAt,
-      jobId: item.jobId, grokHome: join(owner.cliHome || '/root', '.grok'), signal: abortCtrl.signal,
+      jobId: item.jobId, grokHome: join(cliUserHome(owner.cliHome), '.grok'), signal: abortCtrl.signal,
       webSearch: item.webSearch, thinking: item.thinking, effectiveTier: item.effectiveTier,
       budgetProfile: item.budgetProfile, sessKey: item.sessKey, fullPrompt: item.fullPrompt,
       state: { ...item.loop, res: null },
@@ -1939,7 +1953,7 @@ export function startWebAppServer(deps) {
           `Do not try to repeat that action yourself. Continue the original task from here.`;
         const lc = makeConnContext({
           user: owner, session, assistantMsg: msg, modeConn: conn, targetServer, profile, progress, startedAt,
-          jobId: item.jobId, grokHome: join(owner.cliHome || '/root', '.grok'), signal: abortCtrl.signal,
+          jobId: item.jobId, grokHome: join(cliUserHome(owner.cliHome), '.grok'), signal: abortCtrl.signal,
           webSearch: 'off', thinking: item.thinking || 'auto', effectiveTier: item.effectiveTier, budgetProfile: profile.orchestrator?.budgetProfile || 'eco',
           sessKey: item.sessKey, fullPrompt: prompt, priorBlocks: (msg.blocks || []).map((b) => ({ ...b })),
           state: { history: [], prompt, sys: '', blocks: [], step: 0, sawFileContent: false, res: null },
@@ -2195,7 +2209,7 @@ export function startWebAppServer(deps) {
       const progress = makeTurnProgress(user.id, session, assistantMsg, abortCtrl.signal, startedAt);
       const { saveCheckpoint, pushDelta } = progress;
 
-      const grokHome = join(user.cliHome || '/root', '.grok');
+      const grokHome = join(cliUserHome(user.cliHome), '.grok');
 
       try {
         if (isShell) {
@@ -2239,6 +2253,7 @@ export function startWebAppServer(deps) {
         const cacheKey = `virelia-${createHmac('sha256', 'virelia-cache').update(`${user.id}:${session.id}`).digest('hex').slice(0, 24)}`;
 
         if (session.mode === 'auto' || (personal(user) && session.mode === 'team')) {
+          await warmCliAuth(user);
           const orchCfg = { ...(profile.orchestrator || {}) };
           const ctx = await prepareHistory(user, session, profile, chatTargets(profile, { mode: 'auto' }), fullPrompt, abortCtrl.signal);
           const historyForApi = ctx.history;
@@ -2707,7 +2722,8 @@ export function startWebAppServer(deps) {
       if (req.method === 'GET' && pathname === '/api/me') {
         const vaultStatus = vault.profileStatus(user.id);
         return sendJson(res, 200, {
-          user,
+          // ownerCliHome: the CLIs run with the server's own sign-ins (no Disconnect from the UI).
+          user: { ...user, ownerCliHome: isOwnerHome(user.cliHome) },
           vaultError: vaultStatus.ok ? null : vaultStatus.error,
           elevation: elevationMethod(user),
           botUsername,
@@ -2800,6 +2816,7 @@ export function startWebAppServer(deps) {
 
       // Connections CRUD, Test, & Subscription Device OAuth
       if (req.method === 'GET' && pathname === '/api/connections') {
+        await warmCliAuth(user);
         const prof = vault.getUserProfile(user.id);
         return sendJson(res, 200, {
           connections: enrichedConnections(user),

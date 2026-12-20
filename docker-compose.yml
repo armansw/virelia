@@ -21,5 +21,11 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/data
+      # The CLIs' sign-ins (Claude Code, Codex, Grok) live in HOME: keep it on
+      # a volume so they survive image updates and container re-creation.
+      - virelia-home:/home/virelia
     security_opt:
       - no-new-privileges:true
+
+volumes:
+  virelia-home:
