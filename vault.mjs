@@ -423,6 +423,21 @@ export function defaultConnectionsForRole(isAdmin) {
   ];
 }
 
+// Price overrides from Settings: at most 200 models, numbers only.
+export function sanitizePrices(input) {
+  const out = {};
+  const num = (v) => (v === null || v === undefined || v === '' ? null : Number.isFinite(Number(v)) && Number(v) >= 0 && Number(v) < 100_000 ? Number(v) : undefined);
+  for (const [rawKey, v] of Object.entries(input || {}).slice(0, 200)) {
+    const key = String(rawKey).trim().slice(0, 120);
+    if (!key || !v || typeof v !== 'object') continue;
+    const entry = { in: num(v.in), out: num(v.out), cached: num(v.cached), cacheWrite: num(v.cacheWrite) };
+    if (entry.in === null || entry.in === undefined || entry.out === null || entry.out === undefined) continue;
+    if (entry.cached === undefined || entry.cacheWrite === undefined) continue;
+    out[key] = Object.fromEntries(Object.entries(entry).filter(([, x]) => x !== null));
+  }
+  return out;
+}
+
 export function defaultOrchestratorConfig(connections) {
   const enabledIds = connections.filter((c) => c.enabled).map((c) => c.id);
   return {
@@ -431,6 +446,15 @@ export function defaultOrchestratorConfig(connections) {
     budgetProfile: 'eco',
     skipPlannerOnSimple: true,
     maxSessionTokens: 0,
+    // Tokens per day across all chats (UTC day); 0 = no daily cap.
+    maxDailyTokens: 0,
+    // History tokens per request; 0 = automatic from the model's context window.
+    historyTokenBudget: 0,
+    // Connection used to summarise older turns: '' = the chat's own API
+    // connection (its fast model if set), 'off' = extractive summaries only.
+    summaryConnId: '',
+    // Price overrides, USD per 1M tokens: { "<model id or prefix*>": {in, out, cached?, cacheWrite?} }
+    prices: {},
     notifyTelegramLongJobs: true,
     workerIds: enabledIds,
     pipelineIds: enabledIds.slice(0, 3),
@@ -1039,6 +1063,16 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     if (typeof patch.maxSessionTokens === 'number' && Number.isFinite(patch.maxSessionTokens)) {
       o.maxSessionTokens = Math.max(0, Math.min(10_000_000, Math.floor(patch.maxSessionTokens)));
     }
+    if (typeof patch.maxDailyTokens === 'number' && Number.isFinite(patch.maxDailyTokens)) {
+      o.maxDailyTokens = Math.max(0, Math.min(1_000_000_000, Math.floor(patch.maxDailyTokens)));
+    }
+    if (typeof patch.historyTokenBudget === 'number' && Number.isFinite(patch.historyTokenBudget)) {
+      o.historyTokenBudget = Math.max(0, Math.min(2_000_000, Math.floor(patch.historyTokenBudget)));
+    }
+    if (typeof patch.summaryConnId === 'string' && (patch.summaryConnId === '' || patch.summaryConnId === 'off' || validIds.has(patch.summaryConnId))) {
+      o.summaryConnId = patch.summaryConnId;
+    }
+    if (patch.prices && typeof patch.prices === 'object' && !Array.isArray(patch.prices)) o.prices = sanitizePrices(patch.prices);
     if (typeof patch.notifyTelegramLongJobs === 'boolean') o.notifyTelegramLongJobs = patch.notifyTelegramLongJobs;
     if (Array.isArray(patch.workerIds)) o.workerIds = [...new Set(patch.workerIds.filter((id) => validIds.has(id)))];
     if (Array.isArray(patch.pipelineIds)) o.pipelineIds = patch.pipelineIds.filter((id) => validIds.has(id)).slice(0, 6);

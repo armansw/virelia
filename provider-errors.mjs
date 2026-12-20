@@ -25,6 +25,7 @@
 //   unavailable     the local model service is not ready
 //   loop            the loop guard stopped a repeating model
 //   cancelled       the user stopped the turn
+//   budget          Virelia's own session or daily token cap refused the call
 //   unknown         anything else
 
 export const KINDS = {
@@ -44,6 +45,7 @@ export const KINDS = {
   unavailable: { retry: false, fallback: true, message: (p) => `${p} is not ready right now.` },
   loop: { retry: false, fallback: false, message: () => 'The loop guard stopped this turn because the model began repeating itself.' },
   cancelled: { retry: false, fallback: false, message: () => 'Stopped.' },
+  budget: { retry: false, fallback: false, message: () => 'The token cap in Settings was reached, so no more model calls were made.' },
   unknown: { retry: false, fallback: true, message: (p) => `${p} failed.` },
 };
 
