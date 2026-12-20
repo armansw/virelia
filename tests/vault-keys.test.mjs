@@ -139,15 +139,25 @@ test('profiles are decrypted once and served from a cache that follows file chan
     vault.saveUserProfile('1', p);
     assert.equal(vault.getUserProfile('1').connections[0].label, 'Changed in memory');
 
-    // A locked legacy file is reported repeatedly without re-deriving keys each time.
+    // A locked legacy file is reported repeatedly without re-deriving keys each
+    // time. Checked by identity, not by timing: a cache hit rethrows the very
+    // error object the first (expensive, scrypt-per-candidate) attempt built,
+    // while a miss would build a new one. Timing comparisons flaked under a CPU cap.
     const file = writeProfile(hub, '300', encryptJson(legacyProfile(), 'unknown-secret'));
-    const t0 = process.hrtime.bigint();
-    assert.throws(() => vault.getUserProfile('300'), /could not be opened/);
-    const first = Number(process.hrtime.bigint() - t0);
-    const t1 = process.hrtime.bigint();
-    for (let i = 0; i < 5; i++) assert.throws(() => vault.getUserProfile('300'), /could not be opened/);
-    const five = Number(process.hrtime.bigint() - t1);
-    assert.ok(five < first, `cached failures should be cheap (${five} vs ${first})`);
+    let first;
+    try {
+      vault.getUserProfile('300');
+    } catch (err) {
+      first = err;
+    }
+    assert.match(String(first?.message), /could not be opened/);
+    for (let i = 0; i < 5; i++) {
+      assert.throws(() => vault.getUserProfile('300'), (err) => err === first, 'cached failure must be served from the cache');
+    }
+    // The cache follows the file: rewriting it is a miss (a new error object).
+    // (Longer content, so the size differs even if the mtime does not.)
+    writeFileSync(file, encryptJson({ ...legacyProfile(), note: 'x'.repeat(64) }, 'another-unknown-secret'));
+    assert.throws(() => vault.getUserProfile('300'), (err) => err !== first && /could not be opened/.test(err.message));
     assert.ok(readFileSync(file, 'utf8').includes('"v":1'));
   } finally {
     rmSync(hub, { recursive: true, force: true });
