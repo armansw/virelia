@@ -210,3 +210,28 @@ test('a call refused by the token caps never reaches the provider and is not cou
   assert.equal(r.output, 'The daily token cap is used up.');
   assert.equal(counted, 0);
 });
+
+test('model catalog: published limits for known models, metadata first, safe defaults otherwise', async () => {
+  const { catalogLimits, maxOutputFor, contextWindowFor, DEFAULT_MAX_OUTPUT } = await import('../context.mjs');
+  assert.deepEqual(catalogLimits('claude-haiku-4-5-20251001'), { context: 200_000, maxOutput: 64_000 });
+  assert.deepEqual(catalogLimits('claude-opus-5-5'), { context: 1_000_000, maxOutput: 128_000 });
+  assert.deepEqual(catalogLimits('openrouter/openai/gpt-4.1-mini'.replace(/^openrouter\//, '')), { context: 1_047_576, maxOutput: 32_768 });
+  assert.deepEqual(catalogLimits('gemini-2.5-pro'), { context: 1_048_576, maxOutput: 65_536 });
+  assert.equal(catalogLimits('some-new-model'), null);
+  // max_tokens: never above the model's cap, never above what we ask for.
+  assert.equal(maxOutputFor({ provider: 'anthropic' }, 'claude-3-5-haiku-20241022'), 8192);
+  assert.equal(maxOutputFor({ provider: 'openai' }, 'gpt-4-turbo'), 4096);
+  assert.equal(maxOutputFor({ provider: 'anthropic' }, 'claude-sonnet-5-5'), DEFAULT_MAX_OUTPUT);
+  // Provider metadata beats the catalog; unknown models get the defaults.
+  assert.equal(maxOutputFor({ modelMeta: { 'claude-sonnet-5-5': { maxOutput: 2000 } } }, 'claude-sonnet-5-5'), 2000);
+  assert.equal(contextWindowFor({ provider: 'openai', model: 'gpt-4o', modelMeta: { 'gpt-4o': { contextWindow: 64_000 } } }), 64_000);
+  assert.equal(contextWindowFor({ provider: 'custom', model: 'some-new-model' }), 32_768);
+  assert.equal(maxOutputFor({ provider: 'custom' }, 'some-new-model'), DEFAULT_MAX_OUTPUT);
+});
+
+test('Anthropic thinking budgets stay inside the model output cap', async () => {
+  const { thinkingParams } = await import('../agents.mjs');
+  const p = thinkingParams({ kind: 'anthropic', provider: 'anthropic' }, 'claude-haiku-4-5', 'max');
+  assert.ok(p.max_tokens <= 64_000);
+  assert.ok(p.thinking.budget_tokens < p.max_tokens);
+});

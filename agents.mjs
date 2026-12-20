@@ -1836,8 +1836,12 @@ export function thinkingParams(conn, model, thinking) {
       return { thinking: { type: 'adaptive' }, output_config: { effort } };
     }
     if (info.version >= 3.7) {
-      const budget = BUDGETS[t];
-      return { thinking: { type: 'enabled', budget_tokens: budget }, max_tokens: Math.max(16384, budget + 8192) };
+      // Stay inside the model's published output cap (catalog / metadata):
+      // budget_tokens must be below max_tokens, and max_tokens within the cap.
+      const cap = maxOutputFor(conn, model, Number.MAX_SAFE_INTEGER);
+      const maxTokens = Math.min(cap, Math.max(16384, BUDGETS[t] + 8192));
+      const budget = Math.max(1024, Math.min(BUDGETS[t], maxTokens - 4096));
+      return { thinking: { type: 'enabled', budget_tokens: budget }, max_tokens: maxTokens };
     }
     return {};
   }
