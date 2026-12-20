@@ -1785,7 +1785,7 @@ async function connectSSE() {
   try {
     ({ ticket } = await api('/api/tickets', { method: 'POST', json: { purpose: 'events' } }));
   } catch (err) {
-    if (err.status === 401) return handleSessionEnded();
+    if (err.status === 401) return; // api() already returned to the sign-in screen
     return retry();
   }
   const es = new EventSource(`/api/events?ticket=${encodeURIComponent(ticket)}`);
@@ -2316,6 +2316,7 @@ async function signOut(everywhere = false) {
 
 async function authenticateAndBoot(inviteCode = '', password = '', notice = '') {
   $('auth-gate').hidden = true;
+  $('auth-title').textContent = 'Welcome to Virelia';
   // One-time sign-in links carry #login=<ticket>; it is exchanged for a
   // session once and removed from the address bar immediately.
   const hashLogin = window.location.hash.match(/login=([^&]+)/);
