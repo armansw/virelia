@@ -972,7 +972,7 @@ async function handleMessage(msg) {
   if (raw === '/start' || raw === '/help') {
     await sendHtml(
       chatId,
-      `<b>✨ Virelia</b>\n\nSend any <b>text</b>, <b>voice note</b>, <b>photo/video</b>, or <b>file</b> — I'll plan across Grok/Codex/Claude, resume native sessions per topic, and stream live progress.\n\n<b>Mode:</b> <code>${esc(ctx.mode)}</code> | <b>Safety:</b> ${ctx.readOnly ? '🔒 Read-Only' : '✏️ Write'}\n<b>Dir:</b> <code>${esc(ctx.cwd)}</code>`,
+      `<b>✨ Virelia</b>\n\nSend any <b>text</b>, <b>voice note</b>, <b>photo/video</b>, or <b>file</b> — I'll plan across every connection set up in the app (subscriptions, API keys, local models), keep one chat per topic, and stream live progress.\n\n<b>Mode:</b> <code>${esc(ctx.mode)}</code> | <b>Safety:</b> ${ctx.readOnly ? '🔒 Read-Only' : '✏️ Write'}\n<b>Dir:</b> <code>${esc(ctx.cwd)}</code>`,
       mainMenu(ctx),
       threadId,
     );
