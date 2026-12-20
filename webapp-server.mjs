@@ -337,6 +337,29 @@ export function clientError(err, fallbackStatus = 500) {
   return { status: status >= 500 ? status : 500, body: { error: `Internal error (ref ${ref})` } };
 }
 
+/**
+ * Parse a single-range `Range: bytes=…` header (RFC 9110) against a file size.
+ * Returns {start, end} (inclusive), {unsatisfiable: true}, or null when the
+ * header is malformed or multi-range (the caller then sends the whole file).
+ */
+export function parseRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
+  if (!m || (m[1] === '' && m[2] === '')) return null;
+  if (m[1] === '') {
+    // Suffix range: the last N bytes.
+    const n = Number(m[2]);
+    if (!Number.isSafeInteger(n)) return null;
+    if (n === 0 || size === 0) return { unsatisfiable: true };
+    return { start: Math.max(0, size - n), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  const end = m[2] === '' ? size - 1 : Number(m[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return null;
+  if (m[2] !== '' && end < start) return null;
+  if (start >= size) return { unsatisfiable: true };
+  return { start, end: Math.min(end, size - 1) };
+}
+
 /** Escape text for Telegram's parse_mode: HTML (unescaped '<' makes Telegram reject the whole message). */
 export function tgEsc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -830,9 +853,24 @@ export function startWebAppServer(deps) {
     const resolved = resolve(String(rawPath));
     if (!MEDIA_EXT_RE.test(resolved)) return null;
     if (!existsSync(resolved)) return null;
-    const roots = allowedRootsForUser(user).map((r) => resolve(r));
-    if (!roots.some((r) => resolved === r || resolved.startsWith(`${r}/`))) return null;
-    return resolved;
+    // Compare real paths so a symlink inside an allowed folder can't serve a
+    // file from elsewhere, and only serve regular files.
+    let real;
+    try {
+      real = realpathSync(resolved);
+      if (!MEDIA_EXT_RE.test(real) || !statSync(real).isFile()) return null;
+    } catch {
+      return null;
+    }
+    const roots = allowedRootsForUser(user).map((r) => {
+      try {
+        return realpathSync(resolve(r));
+      } catch {
+        return resolve(r);
+      }
+    });
+    if (!roots.some((r) => real === r || real.startsWith(`${r}/`))) return null;
+    return real;
   }
 
   function listDirsForUser(user) {
@@ -2316,11 +2354,13 @@ export function startWebAppServer(deps) {
         if (!filePath) return sendJson(res, 404, { error: 'Media not found' });
         const st = statSync(filePath);
         const contentType = mimeForFile(filePath);
-        const range = req.headers.range;
+        const range = req.headers.range ? parseRange(req.headers.range, st.size) : null;
+        if (range && range.unsatisfiable) {
+          res.writeHead(416, { 'Content-Range': `bytes */${st.size}`, 'Accept-Ranges': 'bytes' });
+          return res.end();
+        }
         if (range) {
-          const m = range.match(/bytes=(\d*)-(\d*)/);
-          const start = m && m[1] ? Number(m[1]) : 0;
-          const end = m && m[2] ? Math.min(Number(m[2]), st.size - 1) : st.size - 1;
+          const { start, end } = range;
           res.writeHead(206, {
             'Content-Range': `bytes ${start}-${end}/${st.size}`,
             'Accept-Ranges': 'bytes',
@@ -2328,7 +2368,7 @@ export function startWebAppServer(deps) {
             'Content-Type': contentType,
             'Cache-Control': 'private, max-age=3600',
           });
-          createReadStream(filePath, { start, end }).pipe(res);
+          createReadStream(filePath, { start, end }).on('error', () => res.destroy()).pipe(res);
         } else {
           res.writeHead(200, {
             'Content-Length': st.size,
@@ -2336,7 +2376,7 @@ export function startWebAppServer(deps) {
             'Accept-Ranges': 'bytes',
             'Cache-Control': 'private, max-age=3600',
           });
-          createReadStream(filePath).pipe(res);
+          createReadStream(filePath).on('error', () => res.destroy()).pipe(res);
         }
         return;
       }
