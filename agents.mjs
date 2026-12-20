@@ -11,10 +11,157 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_CWD = process.env.AGENT_HUB_CWD || '/root';
-// 0 = unlimited runtime (agents work as long as needed with live checkpoints).
-// Set AGENT_TIMEOUT_MS to a positive integer if you ever want a hard cap.
-const TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || 0);
+// Hard cap on one agent run (default 2 hours) and on silence (default 30 min
+// with no output at all). Long jobs keep checkpointing while they print; a
+// hung CLI no longer holds memory and processes forever on a small box.
+// Set either to 0 to disable that limit explicitly.
+function envMs(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+const TIMEOUT_MS = envMs('AGENT_TIMEOUT_MS', 2 * 60 * 60_000);
+const IDLE_TIMEOUT_MS = envMs('AGENT_IDLE_TIMEOUT_MS', 30 * 60_000);
 const MAX_BUFFER = 10 * 1024 * 1024;
+// Per-stream cap for raw stdout/stderr kept in memory (the tail is kept).
+const STREAM_CAP = 4 * 1024 * 1024;
+const KILL_GRACE_MS = 5_000;
+
+/** Append to a buffer and keep only its last `cap` characters. */
+export function appendCapped(buf, chunk, cap = STREAM_CAP) {
+  const next = buf + chunk;
+  return next.length > cap ? next.slice(-cap) : next;
+}
+
+const liveGroups = new Set();
+process.once('exit', () => {
+  for (const pid of liveGroups) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {}
+  }
+});
+
+/**
+ * Kill a child spawned with `detached: true` together with everything it
+ * started (its process group): SIGTERM first, SIGKILL after a grace period.
+ */
+export function killTree(child, graceMs = KILL_GRACE_MS) {
+  if (!child || !child.pid) return;
+  const send = (sig) => {
+    try {
+      process.kill(-child.pid, sig);
+      return true;
+    } catch {
+      try {
+        child.kill(sig);
+      } catch {}
+      return false;
+    }
+  };
+  send('SIGTERM');
+  const t = setTimeout(() => {
+    send('SIGKILL');
+    liveGroups.delete(child.pid);
+  }, graceMs);
+  t.unref?.();
+}
+
+function trackGroup(child) {
+  if (!child?.pid) return;
+  liveGroups.add(child.pid);
+  child.once('close', () => {
+    // The leader exited; make sure nothing it left behind keeps running.
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {}
+    liveGroups.delete(child.pid);
+  });
+}
+
+/**
+ * execFile replacement: runs `bin args` in its own process group with a
+ * timeout, output caps and abort support, and kills the whole group (not just
+ * the direct child) on timeout or cancel. Resolves {stdout, stderr}; rejects
+ * with an Error carrying stdout, stderr, code and killed like execFile does.
+ */
+export function runProcess(bin, args, { cwd, env, timeoutMs = 120_000, maxBuffer = 4 * 1024 * 1024, signal, graceMs = KILL_GRACE_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      return reject(err);
+    }
+    let child;
+    try {
+      child = spawn(bin, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    } catch (err) {
+      return reject(err);
+    }
+    trackGroup(child);
+    let stdout = '';
+    let stderr = '';
+    let killedFor = null;
+    let done = false;
+    const stop = (why) => {
+      if (killedFor) return;
+      killedFor = why;
+      killTree(child, graceMs);
+    };
+    child.stdout.on('data', (c) => {
+      stdout += c.toString('utf8');
+      if (stdout.length > maxBuffer) {
+        stdout = stdout.slice(0, maxBuffer);
+        stop('maxBuffer');
+      }
+    });
+    child.stderr.on('data', (c) => {
+      stderr += c.toString('utf8');
+      if (stderr.length > maxBuffer) {
+        stderr = stderr.slice(0, maxBuffer);
+        stop('maxBuffer');
+      }
+    });
+    const timer = timeoutMs > 0 ? setTimeout(() => stop('timeout'), timeoutMs) : null;
+    const onAbort = () => stop('abort');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const settle = (err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      if (err) {
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      } else resolve({ stdout, stderr });
+    };
+    child.on('error', (err) => settle(err));
+    child.on('close', (code, sig) => {
+      if (killedFor) {
+        const msg =
+          killedFor === 'timeout'
+            ? `Command timed out after ${Math.round(timeoutMs / 1000)}s`
+            : killedFor === 'maxBuffer'
+              ? `Command output exceeded ${maxBuffer} bytes`
+              : 'The operation was aborted';
+        const err = new Error(msg);
+        err.killed = true;
+        err.signal = sig;
+        err.code = killedFor === 'abort' ? 'ABORT_ERR' : killedFor === 'maxBuffer' ? 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' : 'ETIMEDOUT';
+        if (killedFor === 'abort') err.name = 'AbortError';
+        return settle(err);
+      }
+      if (code === 0) return settle(null);
+      const err = new Error(`Command failed with exit code ${code}${sig ? ` (${sig})` : ''}`);
+      err.code = code;
+      err.signal = sig;
+      settle(err);
+    });
+  });
+}
 
 const NATIVE_FETCH = globalThis.fetch;
 
@@ -685,10 +832,10 @@ export function buildSshArgs(server, keyPath) {
 export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeoutMs = 120_000, signal } = {}) {
   const isRemote = server && server.type === 'ssh' && server.host;
   if (!isRemote) {
-    return execFileAsync('bash', ['-lc', bashCmd], {
+    return runProcess('bash', ['-lc', bashCmd], {
       cwd: existsSync(cwd) ? cwd : DEFAULT_CWD,
       env: AGENT_ENV,
-      timeout: timeoutMs,
+      timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       signal,
     });
@@ -697,8 +844,8 @@ export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeout
   const keyPath = createTempSshKey(server.privateKey);
   try {
     const remoteScript = `${REMOTE_PATH_EXPORT}; cd ${shellQuote(cwd || server.defaultCwd || '/root')} 2>/dev/null || cd ~; ${bashCmd}`;
-    return await execFileAsync('ssh', [...buildSshArgs(server, keyPath), remoteScript], {
-      timeout: timeoutMs,
+    return await runProcess('ssh', [...buildSshArgs(server, keyPath), remoteScript], {
+      timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       signal,
     });
@@ -862,13 +1009,16 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
             `${REMOTE_PATH_EXPORT}; mkdir -p ${shellQuote(cwd)} && cd ${shellQuote(cwd)} && ${runner.bin} ${cliArgs.map(shellQuote).join(' ')}`,
           ],
           // Only the local ssh client runs here; it forwards no environment.
-          { stdio: ['ignore', 'pipe', 'pipe'] },
+          { stdio: ['ignore', 'pipe', 'pipe'], detached: true },
         )
       : spawn(runner.bin, cliArgs, {
           cwd,
           env: envForCliHome(cliHome),
           stdio: ['ignore', 'pipe', 'pipe'],
+          // Own process group so cancel/timeout also stops whatever the CLI started.
+          detached: true,
         });
+    trackGroup(child);
 
     let stdout = '';
     let stderr = '';
@@ -901,6 +1051,7 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(idleTimer);
       cleanupKey();
       if (signal) signal.removeEventListener('abort', onAbort);
       const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
@@ -956,13 +1107,17 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
 
     const append = (chunk, isErr) => {
       const s = chunk.toString('utf8');
-      if (isErr) stderr += s;
-      else stdout += s;
+      armIdle();
+      if (isErr) stderr = appendCapped(stderr, s);
+      else stdout = appendCapped(stdout, s);
 
       if (lineParser && !isErr) {
         lineBuf += s;
         const lines = lineBuf.split('\n');
         lineBuf = lines.pop() ?? '';
+        // A single unterminated line can't grow without bound either.
+        if (lineBuf.length > MAX_BUFFER) lineBuf = '';
+        if (streamAcc.trace.length > MAX_BUFFER) streamAcc.trace = streamAcc.trace.slice(-MAX_BUFFER);
         for (const line of lines) {
           if (line.trim()) lineParser(line.trim(), streamAcc);
         }
@@ -980,13 +1135,23 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
 
     const timer = TIMEOUT_MS > 0
       ? setTimeout(() => {
-          child.kill('SIGTERM');
-          finish(false, 'Timed out');
+          killTree(child);
+          finish(false, `Timed out after ${Math.round(TIMEOUT_MS / 60_000)} min (AGENT_TIMEOUT_MS).`);
         }, TIMEOUT_MS)
       : null;
+    let idleTimer = null;
+    function armIdle() {
+      if (!(IDLE_TIMEOUT_MS > 0) || settled) return;
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        killTree(child);
+        finish(false, `Stopped: no output for ${Math.round(IDLE_TIMEOUT_MS / 60_000)} min (AGENT_IDLE_TIMEOUT_MS).`);
+      }, IDLE_TIMEOUT_MS);
+    }
+    armIdle();
 
     const onAbort = () => {
-      child.kill('SIGTERM');
+      killTree(child);
       finish(false, '', true);
     };
     if (signal) {

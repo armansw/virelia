@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { AGENT_ENV, checkStatus, DEFAULT_CWD, orchestrate, runAgent, runTeam } from './agents.mjs';
+import { AGENT_ENV, checkStatus, DEFAULT_CWD, orchestrate, runAgent, runProcess, runTeam } from './agents.mjs';
 import { startWebAppServer } from './webapp-server.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -717,9 +717,9 @@ function enqueueJob(chatId, threadId, mode, rawText) {
 
 async function runShell(cmd, cwd) {
   try {
-    const { stdout, stderr } = await execFileAsync('/bin/bash', ['-lc', cmd], {
+    const { stdout, stderr } = await runProcess('/bin/bash', ['-lc', cmd], {
       cwd,
-      timeout: 60_000,
+      timeoutMs: 60_000,
       maxBuffer: 4 * 1024 * 1024,
       env: AGENT_ENV,
     });
