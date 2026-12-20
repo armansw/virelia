@@ -575,9 +575,15 @@ export function startWebAppServer(deps) {
     };
   }
 
+  // Members' SSH servers must authenticate with their own key, never with the
+  // service user's ~/.ssh identities or ssh-agent (enforced in agents.mjs).
+  function withSshPolicy(user, srv) {
+    return srv && srv.type === 'ssh' && user.role !== 'admin' ? { ...srv, requireKey: true } : srv;
+  }
+
   function resolveServerForUser(user, serverId) {
     const profile = vault.getUserProfile(user.id);
-    return profile.servers.find((s) => s.id === (serverId || 'local')) || profile.servers[0];
+    return withSshPolicy(user, profile.servers.find((s) => s.id === (serverId || 'local')) || profile.servers[0]);
   }
 
   function createSessionForUser(user, opts = {}) {
@@ -864,7 +870,7 @@ export function startWebAppServer(deps) {
   // Approvals always run against the requesting user's own profile; there is
   // no fallback to the hub's local server.
   function serverForUser(user, serverId) {
-    return vault.getUserProfile(user.id).servers.find((s) => s.id === (serverId || 'local')) || null;
+    return withSshPolicy(user, vault.getUserProfile(user.id).servers.find((s) => s.id === (serverId || 'local')) || null);
   }
 
   function makeTurnProgress(uid, session, msg, signal, startedAt) {
@@ -1906,8 +1912,7 @@ export function startWebAppServer(deps) {
       const srvActionMatch = pathname.match(/^\/api\/servers\/([a-zA-Z0-9_-]+)\/(probe|bootstrap)$/);
       if (req.method === 'POST' && srvActionMatch) {
         const [, srvId, action] = srvActionMatch;
-        const prof = vault.getUserProfile(user.id);
-        const srv = prof.servers.find((s) => s.id === srvId);
+        const srv = serverForUser(user, srvId);
         if (!srv) return sendJson(res, 404, { error: 'Server not found' });
         if (action === 'probe') {
           const probe = await probeServer(srv);

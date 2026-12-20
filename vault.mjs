@@ -1,3 +1,4 @@
+import { isValidSshName } from './agents.mjs';
 import { violetConnections, VIOLET_URL } from './violet.mjs';
 import { execFileSync } from 'node:child_process';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
@@ -810,6 +811,13 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
       lastProbe: existing?.lastProbe || null,
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
+
+    const badRequest = (msg) => Object.assign(new Error(msg), { status: 400 });
+    if (!isValidSshName(next.username)) throw badRequest('SSH username may only contain letters, digits, ".", "_" and "-", and may not start with "-".');
+    if (!isValidSshName(next.host, { host: true })) throw badRequest('Server host must be a hostname or IP address (letters, digits, ".", "_", "-").');
+    if (getUser(userId)?.role !== 'admin' && !privateKey) {
+      throw badRequest('Servers added by members need their own SSH key: choose "Generate key" or paste a private key.');
+    }
 
     if (existingIdx >= 0) profile.servers[existingIdx] = next;
     else profile.servers.push(next);

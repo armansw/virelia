@@ -137,3 +137,24 @@ test('fetched web text goes into the user turn, never the system prompt', async 
     await srv.close();
   }
 });
+
+test("approvals resolve against the requesting member's profile with no fallback to the hub", async () => {
+  const srv = await bootServer();
+  try {
+    const { vault } = srv.handle;
+    const inv = vault.createInvite({});
+    vault.registerOrUpdateUser({ id: 4242, first_name: 'Member' }, { inviteCode: inv.code });
+    const token = await srv.login();
+    const marker = join(srv.ws, 'ran-on-hub');
+    srv.pendingApprovals.set('aa01', { id: 'aa01', uid: '4242', cmd: `touch ${marker}`, cwd: srv.ws, serverId: 'srv-gone', createdAt: Date.now() });
+    srv.pendingApprovals.set('aa02', { id: 'aa02', uid: '4242', cmd: `touch ${marker}`, cwd: srv.ws, serverId: 'local', createdAt: Date.now() });
+    const r1 = await srv.call('/api/approvals/aa01/approve', { method: 'POST', token });
+    assert.equal(r1.data.ok, false);
+    assert.match(r1.data.error, /no longer exists/);
+    const r2 = await srv.call('/api/approvals/aa02/approve', { method: 'POST', token });
+    assert.equal(r2.status, 403);
+    assert.equal(existsSync(marker), false);
+  } finally {
+    await srv.close();
+  }
+});

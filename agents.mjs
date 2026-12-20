@@ -101,10 +101,38 @@ const EXTRA_PATHS = [
   `${process.env.HOME || ''}/.local/bin`,
   `${process.env.HOME || ''}/.grok/bin`,
 ].filter(Boolean);
-export const AGENT_ENV = {
-  ...process.env,
-  PATH: [...EXTRA_PATHS, process.env.PATH || ''].filter(Boolean).join(':'),
-};
+// Agents and model-driven commands get an explicit environment allowlist, never
+// the hub's own process.env (bot token, vault secrets, bridge tokens, ...).
+const BASE_ENV_KEYS = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TERM', 'COLORTERM', 'TZ', 'TMPDIR',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+];
+// Only for the owner's own CLI runs (the owner's provider credentials and
+// desktop session), never for members.
+const OWNER_ENV_KEYS = [
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'XAI_API_KEY',
+  'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS',
+  'DISPLAY', 'WAYLAND_DISPLAY',
+];
+const OWNER_ENV_PREFIXES = ['CLAUDE_CODE_', 'CODEX_', 'GROK_'];
+
+export function buildAgentEnv(source = process.env, { owner = true } = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (v === undefined) continue;
+    const allowed =
+      BASE_ENV_KEYS.includes(k) ||
+      k.startsWith('LC_') ||
+      (owner && (OWNER_ENV_KEYS.includes(k) || OWNER_ENV_PREFIXES.some((p) => k.startsWith(p))));
+    if (allowed) env[k] = v;
+  }
+  env.PATH = [...EXTRA_PATHS, source.PATH || ''].filter(Boolean).join(':');
+  return env;
+}
+
+export const AGENT_ENV = buildAgentEnv(process.env, { owner: true });
 
 export const MODEL_TIERS = {
   grok: {
@@ -596,7 +624,35 @@ function createTempSshKey(privateKey) {
   return keyPath;
 }
 
-function buildSshArgs(server, keyPath) {
+const SSH_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const SSH_IPV6_RE = /^[0-9A-Fa-f:]+$/;
+
+export function isValidSshName(value, { host = false } = {}) {
+  const v = String(value || '');
+  if (!v || v.startsWith('-') || v.length > 253) return false;
+  return SSH_NAME_RE.test(v) || (host && v.includes(':') && SSH_IPV6_RE.test(v));
+}
+
+// `server.requireKey` is set for servers owned by members: they must bring
+// their own key and may never fall back to the service user's ~/.ssh
+// identities or ssh-agent.
+export function assertSshTarget(server, hasKey) {
+  const username = String(server.username || 'root');
+  const host = String(server.host || '');
+  const port = Number(server.port || 22);
+  if (!isValidSshName(username)) throw new Error(`Invalid SSH username: ${JSON.stringify(username)}`);
+  if (!isValidSshName(host, { host: true })) throw new Error(`Invalid SSH host: ${JSON.stringify(host)}`);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid SSH port: ${server.port}`);
+  if (!hasKey && server.requireKey) {
+    throw new Error('This server has no SSH key. Generate or paste a key for it in Connections → Servers.');
+  }
+  return { username, host, port };
+}
+
+const hasPrivateKey = (server) => Boolean(server?.privateKey && String(server.privateKey).trim());
+
+export function buildSshArgs(server, keyPath) {
+  const { username, host, port } = assertSshTarget(server, Boolean(keyPath));
   return [
     '-o',
     'BatchMode=yes',
@@ -607,9 +663,10 @@ function buildSshArgs(server, keyPath) {
     '-o',
     'ServerAliveInterval=20',
     '-p',
-    String(server.port || 22),
-    ...(keyPath ? ['-i', keyPath] : []),
-    `${server.username || 'root'}@${server.host}`,
+    String(port),
+    ...(keyPath ? ['-i', keyPath, '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none'] : []),
+    '--',
+    `${username}@${host}`,
   ];
 }
 
@@ -624,6 +681,7 @@ export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeout
       signal,
     });
   }
+  assertSshTarget(server, hasPrivateKey(server)); // before a key file is written
   const keyPath = createTempSshKey(server.privateKey);
   try {
     const remoteScript = `${REMOTE_PATH_EXPORT}; cd ${shellQuote(cwd || server.defaultCwd || '/root')} 2>/dev/null || cd ~; ${bashCmd}`;
@@ -696,11 +754,11 @@ export async function bootstrapServer(server) {
   }
 }
 
-function envForCliHome(cliHome) {
-  if (!cliHome || cliHome === '/root') return AGENT_ENV;
+export function envForCliHome(cliHome) {
+  if (!cliHome || cliHome === '/root' || cliHome === process.env.HOME) return AGENT_ENV;
   mkdirSync(cliHome, { recursive: true });
   return {
-    ...AGENT_ENV,
+    ...buildAgentEnv(process.env, { owner: false }),
     HOME: cliHome,
     CODEX_HOME: join(cliHome, '.codex'),
     XDG_CONFIG_HOME: join(cliHome, '.config'),
@@ -753,6 +811,13 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
   if (resolved.model === 'CLI default') resolved.model = undefined;
   const cliArgs = runner.args(prompt.startsWith('-') ? ' ' + prompt : prompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort, dangerFullAccess });
 
+  if (isRemote) {
+    try {
+      assertSshTarget(server, hasPrivateKey(server));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const keyPath = isRemote ? createTempSshKey(server.privateKey) : null;
@@ -767,7 +832,8 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
             ...buildSshArgs(server, keyPath),
             `${REMOTE_PATH_EXPORT}; mkdir -p ${shellQuote(cwd)} && cd ${shellQuote(cwd)} && ${runner.bin} ${cliArgs.map(shellQuote).join(' ')}`,
           ],
-          { env: AGENT_ENV, stdio: ['ignore', 'pipe', 'pipe'] },
+          // Only the local ssh client runs here; it forwards no environment.
+          { stdio: ['ignore', 'pipe', 'pipe'] },
         )
       : spawn(runner.bin, cliArgs, {
           cwd,
