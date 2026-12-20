@@ -89,12 +89,18 @@ function createWindow() {
     },
   });
 
-  // Stay on the chosen server: links elsewhere open in the browser.
-  mainWin.webContents.on('will-navigate', (event, url) => {
+  // Stay on the chosen server: links elsewhere open in the browser, and a
+  // redirect to another origin is stopped too. Since Electron 25 the URL is on
+  // the event object; the positional argument is deprecated.
+  const keepOnServer = (event, legacyUrl) => {
+    if (event?.isMainFrame === false) return;
+    const url = String(event?.url || legacyUrl || '');
     if (url.split('#')[0] === CONNECT_URL || isAllowedInApp(url, serverOrigin)) return;
     event.preventDefault();
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
-  });
+  };
+  mainWin.webContents.on('will-navigate', keepOnServer);
+  mainWin.webContents.on('will-redirect', keepOnServer);
   // Only the server itself gets the few permissions the app uses (microphone
   // for voice input, clipboard for copy buttons); everything else is denied.
   const APP_PERMISSIONS = new Set(['media', 'clipboard-sanitized-write', 'fullscreen']);

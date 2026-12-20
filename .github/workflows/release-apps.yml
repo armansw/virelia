@@ -153,9 +153,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # Electron 45 and its tooling need Node >= 22.12.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 20
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
 
       - name: Check Apple signing secrets
         id: apple
@@ -223,13 +226,7 @@ jobs:
 
       - name: Install desktop dependencies
         working-directory: desktop
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            echo "::warning::desktop/package-lock.json is missing; installing the exact versions pinned in package.json. Commit a lockfile (see RELEASING.md)."
-            npm install --no-audit --no-fund
-          fi
+        run: npm ci --no-audit --no-fund
 
       - name: Build app bundles (signed and notarized when Apple secrets are set)
         working-directory: desktop

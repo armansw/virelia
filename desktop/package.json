@@ -9,8 +9,8 @@
     "dist:mac": "electron-builder --mac dmg"
   },
   "devDependencies": {
-    "electron": "33.3.1",
-    "electron-builder": "25.1.8"
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
   },
   "build": {
     "appId": "com.armansw.virelia",
