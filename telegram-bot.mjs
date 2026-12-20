@@ -824,7 +824,7 @@ async function handleCallback(cb) {
   } else if (data.startsWith('approve:')) {
     const aid = data.slice('approve:'.length);
     const pending = pendingApprovals.get(aid);
-    if (!pending) {
+    if (!pending || pending.source !== 'telegram') {
       await sendHtml(chatId, 'Approval expired or already handled.', undefined, threadId);
       return;
     }
@@ -833,7 +833,7 @@ async function handleCallback(cb) {
     await sendHtml(chatId, `<b>✅ Approved &amp; Ran:</b> <code>${esc(pending.cmd)}</code>\n<pre>${esc(out.slice(0, 3400))}</pre>`, mainMenu(ctx), threadId);
   } else if (data.startsWith('reject:')) {
     const aid = data.slice('reject:'.length);
-    pendingApprovals.delete(aid);
+    if (pendingApprovals.get(aid)?.source === 'telegram') pendingApprovals.delete(aid);
     await sendHtml(chatId, '❌ Shell command rejected.', mainMenu(ctx), threadId);
   } else if (data.startsWith('delsched:')) {
     const sid = data.slice('delsched:'.length);
@@ -1035,7 +1035,7 @@ async function handleMessage(msg) {
     const cmd = raw.slice(4).trim();
     if (isDangerousCommand(cmd)) {
       const aid = Math.random().toString(36).slice(2, 8);
-      pendingApprovals.set(aid, { cmd, cwd: ctx.cwd, at: Date.now(), createdAt: Date.now() });
+      pendingApprovals.set(aid, { source: 'telegram', cmd, cwd: ctx.cwd, at: Date.now(), createdAt: Date.now() });
       await sendHtml(
         chatId,
         `⚠️ <b>Confirm Destructive Command</b>\n<code>${esc(cmd)}</code>\nDir: <code>${esc(ctx.cwd)}</code>`,

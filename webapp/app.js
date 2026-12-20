@@ -1616,6 +1616,17 @@ async function selectSession(id, { openView = true } = {}) {
   closeDrawer();
 }
 
+async function resolveApproval(id, approve) {
+  try {
+    await api(`/api/approvals/${encodeURIComponent(id)}/${approve ? 'approve' : 'reject'}`, { method: 'POST' });
+    showToast(approve ? 'Approved' : 'Declined');
+    return true;
+  } catch (err) {
+    showToast(err.message);
+    return false;
+  }
+}
+
 async function refreshSchedulesAndApprovals() {
   const [sData, aData] = await Promise.all([api('/api/schedules'), api('/api/approvals')]);
   appState.schedules = sData.schedules || [];
@@ -2701,15 +2712,11 @@ function bindEvents() {
     }
     const approveBtn = e.target.closest('[data-approve]');
     if (approveBtn) {
-      await api(`/api/approvals/${encodeURIComponent(approveBtn.dataset.approve)}/approve`, { method: 'POST' });
-      showToast('Command approved');
+      await resolveApproval(approveBtn.dataset.approve, true);
       return;
     }
     const rejectBtn = e.target.closest('[data-reject]');
-    if (rejectBtn) {
-      await api(`/api/approvals/${encodeURIComponent(rejectBtn.dataset.reject)}/reject`, { method: 'POST' });
-      showToast('Command rejected');
-    }
+    if (rejectBtn) await resolveApproval(rejectBtn.dataset.reject, false);
   });
 
   $('lightbox-close').addEventListener('click', () => $('lightbox-dialog').close());
@@ -3990,18 +3997,10 @@ function bindEvents() {
   });
   $('approvals-list').addEventListener('click', async (e) => {
     const approveBtn = e.target.closest('[data-approve]');
-    if (approveBtn) {
-      await api(`/api/approvals/${encodeURIComponent(approveBtn.dataset.approve)}/approve`, { method: 'POST' });
-      await refreshSchedulesAndApprovals();
-      showToast('Command approved');
-      return;
-    }
     const rejectBtn = e.target.closest('[data-reject]');
-    if (rejectBtn) {
-      await api(`/api/approvals/${encodeURIComponent(rejectBtn.dataset.reject)}/reject`, { method: 'POST' });
-      await refreshSchedulesAndApprovals();
-      showToast('Command rejected');
-    }
+    if (!approveBtn && !rejectBtn) return;
+    await resolveApproval(approveBtn ? approveBtn.dataset.approve : rejectBtn.dataset.reject, Boolean(approveBtn));
+    await refreshSchedulesAndApprovals().catch(() => {});
   });
 }
 
