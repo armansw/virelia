@@ -40,12 +40,28 @@ test('Telegram notifications escape user and model text', async () => {
   assert.equal(tgEsc('if a < b && c > d'), 'if a &lt; b &amp;&amp; c &gt; d');
   // Every interpolation in a notification template goes through tgEsc.
   const src = readFileSync(new URL('../webapp-server.mjs', import.meta.url), 'utf8');
-  const calls = [...src.matchAll(/onNotifyTelegram\(\s*Number\(user\.id\),\s*(`[^`]*`)/g)].map((m) => m[1]);
-  assert.ok(calls.length >= 3);
+  // Telegram texts are built where the notification is raised (notify.mjs sends them).
+  const calls = [...src.matchAll(/(?:telegramText:\s*|notifyApproval\(\s*user,\s*session,\s*)(`[^`]*`)/g)].map((m) => m[1]);
+  assert.ok(calls.length >= 4);
   for (const tpl of calls) {
     for (const [, expr] of tpl.matchAll(/\$\{([^}]*)\}/g)) {
-      if (expr.trim() === 'icon') continue;
+      if (expr.trim() === "failed ? '❌' : '✅'") continue;
       assert.match(expr, /^tgEsc\(/, `unescaped interpolation: ${expr}`);
     }
+  }
+});
+
+test('the chat has an error card for every provider error kind', async () => {
+  const { KINDS } = await import('../provider-errors.mjs');
+  const src = readFileSync(new URL('../webapp/app.js', import.meta.url), 'utf8');
+  const block = src.match(/const ERROR_KIND_UI = \{([\s\S]*?)\n\};/)[1];
+  const covered = new Set([...block.matchAll(/^\s+(\w+): \{ title:/gm)].map((m) => m[1]));
+  for (const kind of Object.keys(KINDS)) {
+    if (kind === 'cancelled') continue; // a stop is not an error
+    assert.ok(covered.has(kind), `no error card for ${kind}`);
+  }
+  // Actions are the four the UI knows (plus New chat).
+  for (const [, actions] of block.matchAll(/actions: \[([^\]]*)\]/g)) {
+    for (const a of actions.match(/'(\w+)'/g)) assert.ok(["'retry'", "'other'", "'connections'", "'cap'", "'newchat'"].includes(a), a);
   }
 });

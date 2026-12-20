@@ -9,8 +9,8 @@
 - **Native Frameless Desktop App (`virelia-desktop.py`)**
   - Edge-to-edge Claude-Desktop layout in deep purple with integrated window controls (`—`, `□`, `×`), native Wayland/X11 window drag & resize, official Virelia dock icon, and zero browser titlebar chrome.
   - Built-in **Artifacts & Live HTML/SVG Preview** side panel, **Extended Thinking** (`Auto / Off / Low / Medium / High`), **Web Search** (`Auto / Always on / Off`), and **Stop preserves partial output & thinking traces** (never deletes what the model already wrote).
-- **Autonomous Local Model Tools (Full Freedom)**
-  - Local models automatically get a 6-step autonomous agent loop with `[WEB_SEARCH]`, `[READ_FILE]`, `[WRITE_FILE]`, and `[BASH]` rendered as Claude-style collapsible tool & source cards (`Write` mode on by default).
+- **Local Model Tools (opt-in)**
+  - VIOLET models, and any local model whose connection has **Let this model use tools** turned on, get a tool loop (up to 24 steps) with `[WEB_SEARCH]`, `[READ_FILE]`, `[WRITE_FILE]` and `[BASH]`, shown as collapsible tool & source cards. Writes and commands wait for your approval; other local models get plain chat (see [Local models](#local-models)).
 - **Separate `Chat` & `Code` Workspaces**
   - **Chat**: centered welcome screen, starter prompts, Newsreader editorial typography, voice notes, and image/video generation.
   - **Code**: direct Code composer, target **Server** + **Repository** pills, 1-tap quick recipes, live tool & thinking timelines, `$_ Shell`, `Git diff` + **Stage & Commit**, and resumable native CLI session IDs.
@@ -61,7 +61,7 @@ cp .env.example .env
 mkdir -p data && sudo chown -R 10001:10001 data   # the container runs as UID 10001, not root
 docker compose up -d
 ```
-Open `http://localhost:8788` and sign in with `VIRELIA_ADMIN_PASSWORD`. Model runtimes on the host (Ollama, LM Studio, vLLM, …) are found through `host.docker.internal` and the container's default gateway; make them listen on more than 127.0.0.1 (for Ollama `OLLAMA_HOST=0.0.0.0`). The container's home (`/home/virelia`, where Claude Code, Codex and Grok keep their sign-ins) is on the `virelia-home` volume, so sign-ins survive updates.
+Open `http://localhost:8788` and sign in with `VIRELIA_ADMIN_PASSWORD`. Model runtimes on the host (Ollama, LM Studio, vLLM, …) are found through `host.docker.internal` and the container's default gateway; make them listen on more than 127.0.0.1, because both Ollama and LM Studio listen only on the host's loopback by default and the container cannot reach that: for Ollama set `OLLAMA_HOST=0.0.0.0` in its service environment and restart it; in LM Studio turn on **Serve on Local Network** in the Developer tab. Then use **Scan local runtimes**. The container's home (`/home/virelia`, where Claude Code, Codex and Grok keep their sign-ins) is on the `virelia-home` volume, so sign-ins survive updates.
 
 The port is published on `127.0.0.1` only. To reach it from other machines, put a TLS reverse proxy (Caddy, nginx) in front; set `WEBAPP_BIND=0.0.0.0` only on a trusted private network. Upgrading from an image that ran as root: run the `chown` above once on your existing `data` folder. The agent working folder inside the container is `/data/workspace`.
 
@@ -98,6 +98,23 @@ One-click updates are deliberately strict. The checkout's `origin` must be `gith
 
 Versions older than the update checker can't update themselves: update once by hand (`git pull`, then restart). To get one-click updates on a VPS, run Virelia from a git clone (for example `git clone https://github.com/armansw/virelia.git /opt/virelia`, with `WorkingDirectory` and `ExecStart` pointing there and `AGENT_HUB_DIR=/opt/agent-hub` kept for the data) instead of files copied by `deploy.sh`.
 
+## Errors, retries and notifications
+
+- **Failed replies** show as a red (or amber, for waits and caps) card with a plain sentence, a **Details** disclosure holding the provider's own message, and the actions that fit: **Retry** (same model and tier), **Try another model**, **Open connection settings** (rejected key, unknown model, wrong URL) or **Raise cap** (token cap). Every finished reply has **Retry** next to **Regenerate (deep)**, which re-runs at the Deep tier.
+- **Restarts.** A streaming reply is saved every 2.5 s (`VIRELIA_CHECKPOINT_MS`), so a crash or restart loses at most a few seconds; the interrupted turn keeps its text and offers **Retry**. Pending approvals are saved with the chats and survive restarts; they are listed in **Settings → Schedules**, and expire after 24 hours (`VIRELIA_APPROVAL_TTL_MIN`) with a note in the chat and a notification.
+- **Notifications** for a finished reply, a failed reply and an approval that waits for you (**Settings → Notifications**: which events, and how long a reply must take before it notifies, default 15 s; approvals always notify):
+  - in the browser while Virelia is open in a background tab, and as native notifications in the desktop app;
+  - as **Web Push** on devices where you turned it on (Chrome, Edge, Firefox, Safari 16 on macOS, and on iPhone/iPad 16.4+ when Virelia is added to the home screen; push needs `https://` or `localhost`). The server signs and encrypts each message itself (VAPID keys are generated into `.virelia-keys.json`) and sends it to the browser's own push service; no other service is involved. Each device can be revoked there;
+  - in Telegram, as before, for Telegram accounts (**Telegram alerts** in Settings).
+  Browser permission is asked only when you turn notifications on (a prompt appears after a long reply or an approval, or use the Settings tab), never on load. Push messages contain only what happened and the chat's title, never your prompt or the answer.
+- **First run.** With nothing connected, a guided picker offers a subscription CLI (with its real sign-in state), an API key (saved and tested in one step) or a discovered local model, then sends a test message. **Connections → Guided setup** opens it again.
+
+## Health and logs
+
+- `GET /healthz` (no sign-in) answers `{"ok":true,"version":"…"}` for load balancers and the updater; nothing else is exposed there.
+- **Connections → Provider health** (signed in, your own connections) shows each connection's status, Auto's circuit breaker, the last error kind, median latency and today's calls, errors, tokens and cost (`GET /api/providers/health`).
+- **Logs.** `VIRELIA_LOG_FORMAT=json` writes one JSON object per line (`ts`, `level`, `event`, fields) instead of plain text, e.g. a `provider_call` line per model call with the account, chat and turn ids, connection, model, role, error kind, tokens and milliseconds. Logs never contain prompts, answers, commands or keys: such fields are dropped and key-like strings masked.
+
 ## How provider calls behave
 
 - **Timeouts.** Every API call has a connect, first-byte and idle (stall) limit; local runtimes get more patience than cloud APIs. A hung or stalled provider fails with a clear message instead of keeping the session busy. Limits are set in `.env` (see [`.env.example`](.env.example)); CLI subscriptions keep `AGENT_TIMEOUT_MS` / `AGENT_IDLE_TIMEOUT_MS`.
@@ -105,6 +122,7 @@ Versions older than the update checker can't update themselves: update once by h
 - **Validation.** An HTML page, garbage, an empty stream or an in-stream error event is a failure, not an answer. Text that arrived before a failure is kept and marked `[stopped: …]`.
 - **Usage.** Usage is requested from every OpenAI-compatible provider (`stream_options.include_usage`, dropped automatically for a server that refuses it), and Anthropic cache reads and writes are recorded. When a provider reports nothing, tokens are estimated at about 4 characters per token and flagged as estimated.
 - **Thinking.** The Thinking selector is sent where the model supports it: Anthropic extended thinking (budget on Claude 3.7–4.5, adaptive + effort on 4.6 and later), `reasoning_effort` for OpenAI o-series / GPT-5+, xAI grok-3-mini and Gemini 2.5+, and `reasoning.effort` on OpenRouter. Other models get no extra fields.
+- **Model limits.** Context windows and output caps come from the provider's own metadata when discovery has it, then from a small maintained catalog of current Anthropic, OpenAI and Google models (published limits only, `context.mjs`), then family defaults and safe fallbacks (32k context, 16k output); `max_tokens` never exceeds the model's cap.
 - **Test connection** makes a real 1-token streamed call and reports the kind of failure (key rejected, model not found, not a model response, timed out…).
 
 ## Local models
@@ -130,7 +148,7 @@ When to search is per account (**Settings → Web search**): **Ask** (default) o
 
 ## Connections and sign-in
 
-- **Subscriptions** (Claude Code, Codex, Grok Build) are checked where their CLI really runs: the owner's CLIs use the server account's own home (`HOME`, plus `CLAUDE_CONFIG_DIR` / `CODEX_HOME`), not the workspace; members use their own home. Virelia asks the CLI itself (`claude auth status`, `codex login status`, `grok whoami`, cached for a minute) and falls back to the credential files, so Keychain sign-ins on macOS and expired tokens are reported correctly. **Antigravity** has no sign-in status command: it counts as connected when the agy bridge token is configured; agy's own sign-in shows up when the bridge runs a prompt.
+- **Subscriptions** (Claude Code, Codex, Grok Build) are checked where their CLI really runs: the owner's CLIs use the server account's own home (`HOME`, plus `CLAUDE_CONFIG_DIR` / `CODEX_HOME`), not the workspace; members use their own home. Virelia asks the CLI itself (`claude auth status`, `codex login status`, `grok whoami`, cached for a minute) and falls back to the credential files, so Keychain sign-ins on macOS and expired tokens are reported correctly. **Antigravity** runs through the agy bridge, which you start next to Virelia: install and sign in to `agy` (it is looked up in `~/.local/bin/agy`, or set `AGY_BIN`), then run `npm run agy-bridge` (listens on `127.0.0.1:11435`; `AGY_BRIDGE_PORT` / `AGY_BRIDGE_HOST` change it). On first start it generates a token in `~/.config/virelia/agy-bridge.env`; the desktop app reads it from there, otherwise paste it into **Connections → Antigravity → Configure**. Keep the bridge running with your service manager (a second systemd unit, or `pm2`). Antigravity has no sign-in status command: it counts as connected when the bridge token is configured; agy's own sign-in shows up when the bridge runs a prompt.
 - **API and local connections** show what is known, not just whether they are filled in: Connected, Not tested yet, Error (with the reason from the last Test or call), Offline or Loading model. Saving a connection runs Test in the background.
 
 ## How Auto orchestrates
@@ -165,6 +183,8 @@ When to search is per account (**Settings → Web search**): **Ask** (default) o
 - [`context.mjs`](context.mjs) — Conversation history for API models: context windows, per-model token budgets, which turns count as history, the running summary (model or extractive) and fitting history into one request.
 - [`usage.mjs`](usage.mjs) — Per-call usage records, the price table, cost and the `/api/usage` aggregation.
 - [`health.mjs`](health.mjs) — Auto's per-connection circuit breaker (closed / open / half-open).
+- [`notify.mjs`](notify.mjs) / [`webpush.mjs`](webpush.mjs) / [`webapp/sw.js`](webapp/sw.js) — Notifications (in-app, Web Push with VAPID + aes128gcm on `node:crypto`, Telegram) and the push-only service worker.
+- [`log.mjs`](log.mjs) — Text or JSON logs (`VIRELIA_LOG_FORMAT=json`) that drop content and secrets.
 - [`agents.mjs`](agents.mjs) — CLI runners (`claude`, `codex`, `grok`), OpenAI/Anthropic/Local streaming, model discovery (`discoverModels`, `scanLocalRuntimes`), complexity router, and SSH wrapper.
 - [`vault.mjs`](vault.mjs) — AES-256-GCM per-user encrypted vault, invite registry, and `ed25519` SSH keypair generator.
 - [`setup.mjs`](setup.mjs) — Interactive CLI setup wizard (`npm run setup`).

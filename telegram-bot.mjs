@@ -5,6 +5,10 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { AGENT_ENV, checkStatus, DEFAULT_CWD, runAgent, runProcess, runTeam } from './agents.mjs';
 import { startWebAppServer } from './webapp-server.mjs';
+import { useJsonConsole } from './log.mjs';
+
+// VIRELIA_LOG_FORMAT=json: every line on stdout/stderr is a JSON object.
+useJsonConsole();
 
 const execFileAsync = promisify(execFile);
 
@@ -1192,7 +1196,11 @@ function runCleanup() {
   pruneOldFiles(FILES_DIR, { maxFiles: 30, maxAgeMs: 7 * 86400_000 });
   pruneOldFiles(VOICE_DIR, { maxFiles: 10, maxAgeMs: 86400_000 });
   const now = Date.now();
+  // Telegram /sh confirmations expire after 10 minutes. Web app approvals
+  // (they carry a uid) are saved and expired by the web app server, which
+  // tells the user when one lapses.
   for (const [k, v] of pendingApprovals.entries()) {
+    if (v.uid !== undefined && v.source !== 'telegram') continue;
     if (now - (v.createdAt || v.at || 0) > 600_000) pendingApprovals.delete(k);
   }
 }

@@ -103,8 +103,10 @@ function createWindow() {
   mainWin.webContents.on('will-navigate', keepOnServer);
   mainWin.webContents.on('will-redirect', keepOnServer);
   // Only the server itself gets the few permissions the app uses (microphone
-  // for voice input, clipboard for copy buttons); everything else is denied.
-  const APP_PERMISSIONS = new Set(['media', 'clipboard-sanitized-write', 'fullscreen']);
+  // for voice input, clipboard for copy buttons, notifications for finished,
+  // failed and approval-needed turns, shown as native desktop notifications);
+  // everything else is denied.
+  const APP_PERMISSIONS = new Set(['media', 'clipboard-sanitized-write', 'fullscreen', 'notifications']);
   mainWin.webContents.session.setPermissionRequestHandler((wc, permission, callback, details) => {
     const origin = (() => {
       try {
@@ -126,6 +128,12 @@ function createWindow() {
         .topbar button, .topbar input, .topbar a, .topbar-capsule { -webkit-app-region: no-drag; }
       `).catch(() => {});
     }
+  });
+
+  // A notification click calls window.focus() in the page; bring the
+  // (possibly minimised) window back for it.
+  mainWin.webContents.on('focus', () => {
+    if (mainWin.isMinimized()) mainWin.restore();
   });
 
   mainWin.webContents.setWindowOpenHandler(({ url }) => {

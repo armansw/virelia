@@ -36,9 +36,47 @@ const LOCAL_PROVIDERS = new Set(Object.keys(LOCAL_CONTEXT_DEFAULTS));
 // per-turn cost low; raise it for long-document work.
 export const DEFAULT_HISTORY_CAP = 24_000;
 
-// Context windows (input + output tokens) of common models, by id pattern.
-// First match wins; ids are matched case-insensitively after any "vendor/"
-// prefix (OpenRouter style) is removed.
+// Model catalog: published limits of current common models, by id.
+//
+// Only models whose limits are published and well known are listed, with
+// both numbers. Everything else falls back to, in order: the provider's own
+// metadata (discovery / Fetch models stores it as modelMeta), the family
+// patterns below, then safe defaults (32k window, 16k output). Never guess a
+// number here: a wrong window over-fills requests, a wrong output cap is a
+// 400 from the provider. Maintained by hand; when a provider ships a model,
+// add a row with its published limits.
+//
+//   context    total context window in tokens (input + output)
+//   maxOutput  most output tokens one reply may ask for
+//
+// Ids are matched case-insensitively after any "vendor/" prefix (OpenRouter
+// style) and dated snapshot suffix ("-20250929") are removed; first match wins.
+export const MODEL_CATALOG = [
+  // Anthropic (Models API: max_input_tokens / max_tokens)
+  { re: /^claude-(fable|mythos)-5(-[12])?$/, provider: 'anthropic', context: 1_000_000, maxOutput: 128_000 },
+  { re: /^claude-opus-5(-5)?$/, provider: 'anthropic', context: 1_000_000, maxOutput: 128_000 },
+  { re: /^claude-sonnet-5(-5)?$/, provider: 'anthropic', context: 1_000_000, maxOutput: 128_000 },
+  { re: /^claude-haiku-5-5$/, provider: 'anthropic', context: 1_000_000, maxOutput: 128_000 },
+  { re: /^claude-opus-4-[678]$/, provider: 'anthropic', context: 1_000_000, maxOutput: 128_000 },
+  { re: /^claude-sonnet-4-6$/, provider: 'anthropic', context: 1_000_000, maxOutput: 128_000 },
+  { re: /^claude-(opus|sonnet|haiku)-4-5$/, provider: 'anthropic', context: 200_000, maxOutput: 64_000 },
+  { re: /^claude-3-5-(sonnet|haiku)/, provider: 'anthropic', context: 200_000, maxOutput: 8192 },
+  { re: /^claude-3-(opus|sonnet|haiku)/, provider: 'anthropic', context: 200_000, maxOutput: 4096 },
+  // OpenAI
+  { re: /^gpt-5(-mini|-nano)?$/, provider: 'openai', context: 400_000, maxOutput: 128_000 },
+  { re: /^gpt-4\.1(-mini|-nano)?$/, provider: 'openai', context: 1_047_576, maxOutput: 32_768 },
+  { re: /^(gpt-4o|gpt-4o-mini|chatgpt-4o-latest)$/, provider: 'openai', context: 128_000, maxOutput: 16_384 },
+  { re: /^(o1|o3|o3-mini|o4-mini)$/, provider: 'openai', context: 200_000, maxOutput: 100_000 },
+  { re: /^gpt-4-turbo$/, provider: 'openai', context: 128_000, maxOutput: 4096 },
+  { re: /^gpt-4$/, provider: 'openai', context: 8192, maxOutput: 8192 },
+  { re: /^gpt-3\.5-turbo$/, provider: 'openai', context: 16_385, maxOutput: 4096 },
+  // Google
+  { re: /^gemini-2\.5-(pro|flash|flash-lite)$/, provider: 'gemini', context: 1_048_576, maxOutput: 65_536 },
+  { re: /^gemini-2\.0-flash(-lite)?$/, provider: 'gemini', context: 1_048_576, maxOutput: 8192 },
+];
+
+// Family fallbacks when a model is not in the catalog: context window only
+// (the output cap stays at the request default). First match wins.
 const WINDOWS = [
   [/^claude-(fable|mythos)/, 1_000_000],
   [/^claude-(opus|sonnet|haiku)-5/, 1_000_000],
@@ -61,9 +99,8 @@ const WINDOWS = [
   [/^(mistral|mixtral)/, 32_768],
   [/^qwen/, 32_768],
 ];
-
-// Most output tokens one reply may ask for, where a model's cap is below the
-// 16k Virelia asks for by default (asking for more is a 400 from Anthropic).
+// Output caps for families whose cap is below the default request size
+// (asking for more is a 400 from Anthropic).
 const OUTPUT_CAPS = [
   [/^claude-3-(opus|sonnet|haiku)(-|$)/, 4096],
   [/^claude-3-5-/, 8192],
@@ -72,18 +109,34 @@ const OUTPUT_CAPS = [
 ];
 export const DEFAULT_MAX_OUTPUT = 16_384;
 
+const bareId = (model) =>
+  String(model || '')
+    .toLowerCase()
+    .replace(/^.*\//, '')
+    .replace(/-(\d{8}|\d{4}-\d{2}-\d{2})$/, '');
+
+/** Published limits for a model id: {context, maxOutput} or null when not in the catalog. */
+export function catalogLimits(model) {
+  const id = bareId(model);
+  if (!id) return null;
+  const hit = MODEL_CATALOG.find((e) => e.re.test(id));
+  return hit ? { context: hit.context, maxOutput: hit.maxOutput } : null;
+}
+
 /** Output tokens to ask for: discovery metadata, else the catalog, never above `want`. */
 export function maxOutputFor(conn = {}, model = conn?.model, want = DEFAULT_MAX_OUTPUT) {
-  const id = String(model || '').toLowerCase().replace(/^.*\//, '');
+  const id = bareId(model);
   const meta = Number(conn?.modelMeta?.[model]?.maxOutput || 0);
   if (meta > 0) return Math.min(want, meta);
+  const cat = catalogLimits(model);
+  if (cat) return Math.min(want, cat.maxOutput);
   for (const [re, n] of OUTPUT_CAPS) if (re.test(id)) return Math.min(want, n);
   return want;
 }
 
 /** Context window in tokens for a connection + model, or the safe default. */
 export function contextWindowFor(conn = {}, model = conn?.model) {
-  const id = String(model || '').toLowerCase().replace(/^.*\//, '');
+  const id = bareId(model);
   // Known metadata first: discovery results or a value the user set.
   const meta = Number(
     conn?.contextWindow ||
@@ -93,6 +146,8 @@ export function contextWindowFor(conn = {}, model = conn?.model) {
   );
   if (meta > 0) return meta;
   if (LOCAL_PROVIDERS.has(conn?.provider)) return LOCAL_CONTEXT_DEFAULTS[conn.provider];
+  const cat = catalogLimits(model);
+  if (cat) return cat.context;
   for (const [re, n] of WINDOWS) if (re.test(id)) return n;
   return DEFAULT_CONTEXT_WINDOW;
 }

@@ -536,6 +536,78 @@ function renderBlockHtml(msgId, idx, b) {
   return '';
 }
 
+// ---------- Failed turns: one card per errorKind (provider-errors.mjs) ----------
+// title: short headline; actions: what fits the kind, in order.
+//   retry        same prompt, same tier, same model/mode
+//   other        pick another model or Auto, then the prompt is re-sent
+//   connections  open Connections (keys, models, base URLs)
+//   cap          open Settings where the token caps are
+//   newchat      start a new chat (context too long)
+const ERROR_KIND_UI = {
+  auth: { title: 'API key rejected', actions: ['connections', 'other'] },
+  quota: { title: 'Out of credit', actions: ['connections', 'other'] },
+  rate_limit: { title: 'Rate-limited', actions: ['retry', 'other'] },
+  not_found: { title: 'Model not found', actions: ['connections', 'other'] },
+  context_length: { title: 'Conversation too long for this model', actions: ['other', 'newchat'] },
+  bad_request: { title: 'Request rejected', actions: ['other', 'retry'] },
+  server: { title: 'Provider error', actions: ['retry', 'other'] },
+  timeout: { title: 'No answer in time', actions: ['retry', 'other'] },
+  network: { title: 'Could not reach the provider', actions: ['retry', 'other', 'connections'] },
+  malformed: { title: 'Not a model response', actions: ['connections', 'other'] },
+  empty: { title: 'Empty reply', actions: ['retry', 'other'] },
+  blocked: { title: 'Blocked by the network policy', actions: ['connections', 'other'] },
+  busy: { title: 'Local model busy', actions: ['retry', 'other'] },
+  unavailable: { title: 'Not ready', actions: ['retry', 'other', 'connections'] },
+  loop: { title: 'Stopped a repeating reply', actions: ['retry', 'other'] },
+  budget: { title: 'Token cap reached', actions: ['cap'] },
+  interrupted: { title: 'Interrupted by a restart', actions: ['retry'] },
+  not_installed: { title: 'CLI not installed', actions: ['connections', 'other'] },
+  signed_out: { title: 'Not signed in', actions: ['connections', 'other'] },
+  unknown: { title: 'Something went wrong', actions: ['retry', 'other'] },
+};
+const ERROR_ACTION_LABEL = {
+  retry: 'Retry',
+  other: 'Try another model',
+  connections: 'Open connection settings',
+  cap: 'Raise cap',
+  newchat: 'New chat',
+};
+
+function errorInfo(msg) {
+  if (msg.role !== 'assistant' || msg.status === 'running') return null;
+  if (msg.status !== 'error' && !msg.errorKind) return null;
+  if (msg.errorKind === 'cancelled') return null;
+  const kind = ERROR_KIND_UI[msg.errorKind] ? msg.errorKind : 'unknown';
+  const text = String(msg.text || '');
+  // The plain sentence: the typed message, else the first line of the text.
+  const plain = msg.error || text.split('\n').find((l) => l.trim()) || 'The reply failed.';
+  // Partial output kept before the failure is shown as the answer; the
+  // "[stopped: …]" note and a text that is only the error are not.
+  let partial = text;
+  if (msg.error && partial.endsWith(`[stopped: ${msg.error}]`)) partial = partial.slice(0, -`[stopped: ${msg.error}]`.length).trim();
+  if (partial.trim() === String(plain).trim() || (!msg.errorKind && partial.trim().startsWith(String(plain).trim()) && partial.trim().split('\n').length < 2)) partial = '';
+  return { kind, ui: ERROR_KIND_UI[kind], plain, partial, details: msg.providerMessage || (!msg.errorKind ? text : '') };
+}
+
+function errorCardHtml(msg, info) {
+  const actions = info.ui.actions
+    .map((a) => `<button class="err-action${a === info.ui.actions[0] ? ' is-primary' : ''}" type="button" data-err-action="${a}" data-msg-id="${esc(msg.id)}">${esc(ERROR_ACTION_LABEL[a])}</button>`)
+    .join('');
+  const details = info.details && info.details.trim() !== info.plain.trim()
+    ? `<details class="err-details"><summary>Details</summary><pre class="mono">${esc(String(info.details).slice(0, 2000))}</pre></details>`
+    : '';
+  return (
+    `<div class="err-card" role="alert" data-error-kind="${esc(info.kind)}">` +
+      `<div class="err-head"><span class="err-dot" aria-hidden="true"></span><span class="err-title">${esc(info.ui.title)}</span>` +
+        (msg.incomplete ? `<span class="err-tag">reply cut off</span>` : '') +
+      `</div>` +
+      `<p class="err-msg">${esc(info.plain)}</p>` +
+      details +
+      `<div class="err-actions">${actions}</div>` +
+    `</div>`
+  );
+}
+
 function renderMessageHtml(msg) {
   if (msg.role === 'user') {
     const attachHtml = (msg.attachments || []).length
@@ -585,8 +657,9 @@ function renderMessageHtml(msg) {
     ? `<div class="blocks-stack">${nonTextBlocks.map((b, idx) => renderBlockHtml(msg.id, idx, b)).join('')}${waitNote}</div>`
     : '';
 
-  const displayText = msg.text || (msg.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n\n');
-  const proseHtml = displayText ? `<div class="prose">${renderMarkdown(displayText)}</div>` : '';
+  const errInfo = errorInfo(msg);
+  const displayText = errInfo ? errInfo.partial : msg.text || (msg.blocks || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n\n');
+  const proseHtml = (displayText ? `<div class="prose">${renderMarkdown(displayText)}</div>` : '') + (errInfo ? errorCardHtml(msg, errInfo) : '');
 
   const mediaHtml = (msg.media || []).length
     ? `<div class="media-grid">${msg.media
@@ -616,10 +689,12 @@ function renderMessageHtml(msg) {
   if (isStopped) footerParts.push(`<span class="stopped-badge">Stopped</span>`);
   if (!isRunning && msg.elapsedSec && Number(msg.elapsedSec) > 0) footerParts.push(`<span>${esc(msg.elapsedSec)}s</span>`);
   if (!isRunning && tokStr) footerParts.push(`<span class="mono">${esc(tokStr)}</span>`);
-  if (!isRunning && displayText) {
-    footerParts.push(`<button class="meta-btn" type="button" data-copy-msg="${esc(msg.id)}">Copy</button>`);
-    if (msg.tier !== 'deep' && msg.agent !== 'shell') {
-      footerParts.push(`<button class="meta-btn" type="button" data-retry-deep="${esc(msg.id)}" title="Re-run this prompt using the Deep model tier">Regenerate</button>`);
+  if (!isRunning && displayText) footerParts.push(`<button class="meta-btn" type="button" data-copy-msg="${esc(msg.id)}">Copy</button>`);
+  if (!isRunning && msg.agent !== 'shell' && msg.status !== 'waiting_approval' && !msg.compaction) {
+    // Retry: the same prompt at the same tier. Regenerate: at the Deep tier.
+    footerParts.push(`<button class="meta-btn" type="button" data-retry-same="${esc(msg.id)}" title="Re-run this prompt with the same model and tier">Retry</button>`);
+    if (msg.tier !== 'deep') {
+      footerParts.push(`<button class="meta-btn" type="button" data-retry-deep="${esc(msg.id)}" title="Re-run this prompt using the Deep model tier">Regenerate (deep)</button>`);
     }
   }
   if (!isRunning && msg.jobId) footerParts.push(`<button class="meta-btn" type="button" data-open-job="${esc(msg.jobId)}" title="Inspect raw execution log">Log</button>`);
@@ -628,7 +703,7 @@ function renderMessageHtml(msg) {
   }
 
   return (
-    `<article class="turn turn-assistant" data-msg-id="${esc(msg.id)}" data-provider-theme="${themeKey}">` +
+    `<article class="turn turn-assistant${errInfo ? ' is-error' : ''}" data-msg-id="${esc(msg.id)}" data-provider-theme="${themeKey}">` +
       `<div class="turn-head">` +
         `<span class="agent-tag provider-tag"><span class="agent-badge-dot ${meta.dot} provider-dot"></span>${esc(msg.agent || meta.label)}</span>` +
         (msg.model && msg.model !== msg.agent ? `<span class="model-sub">${esc(msg.model)}</span>` : '') +
@@ -1656,7 +1731,9 @@ function renderSchedulesAndApprovals() {
         .map(
           (a) =>
             `<div class="list-card">` +
-              `<div><div class="mono" style="font-size:0.84rem;white-space:pre-wrap">${esc(a.cmd)}</div><div class="picker-option-sub">${esc(a.cwd)}</div></div>` +
+              `<div><div class="mono" style="font-size:0.84rem;white-space:pre-wrap">${esc(a.cmd)}</div>` +
+                `<div class="picker-option-sub">${a.sessionTitle ? `${esc(a.sessionTitle)} · ` : ''}${esc(a.cwd)} · asked ${esc(relTime(new Date(a.createdAt).toISOString()))}` +
+                `${a.expiresAt ? ` · expires ${esc(new Date(a.expiresAt).toLocaleString())}` : ''}${a.restored ? ' · kept across a restart' : ''}</div></div>` +
               `<div class="approval-actions">${a.elevated ? elevationFieldHtml(a.id) : ''}<button class="btn btn-danger btn-sm" type="button" data-approve="${esc(a.id)}">${a.elevated ? 'Allow once' : 'Approve'}</button><button class="btn btn-secondary btn-sm" type="button" data-reject="${esc(a.id)}">Reject</button></div>` +
             `</div>`,
         )
@@ -1680,11 +1757,12 @@ function renderSchedulesAndApprovals() {
 function switchSettingsTab(tab) {
   appState.settingsTab = tab;
   document.querySelectorAll('.seg-tab').forEach((btn) => btn.classList.toggle('is-active', btn.dataset.stab === tab));
-  for (const t of ['orchestrator', 'schedules', 'admin', 'account', 'about']) {
+  for (const t of ['orchestrator', 'schedules', 'notifications', 'admin', 'account', 'about']) {
     const el = $(`spanel-${t}`);
     if (el) el.hidden = t !== tab;
   }
   if (tab === 'account') refreshAccountSessions();
+  if (tab === 'notifications') refreshNotificationsPanel();
   if (tab === 'about') refreshUpdateStatus();
   if (tab === 'orchestrator') Promise.all([refreshConnections(), refreshUsage()]).then(renderOrchestratorView);
   if (tab === 'schedules') refreshSchedulesAndApprovals();
@@ -1719,7 +1797,10 @@ async function switchView(view, opts = {}) {
     appState.sideFilter = 'session';
     renderCodeView();
   }
-  if (view === 'connections') refreshConnections();
+  if (view === 'connections') {
+    refreshConnections();
+    refreshProviderHealth();
+  }
   if (view === 'settings') switchSettingsTab(appState.settingsTab || 'orchestrator');
   syncNavAndKind();
   renderSidebar();
@@ -1974,6 +2055,16 @@ async function connectSSE() {
     if (appState.view === 'code') renderCodeView();
     if (appState.activeSessionId === id && appState.sessions.length) selectSession(appState.sessions[0].id);
   });
+  es.addEventListener('notify', (ev) => {
+    let p = {};
+    try {
+      p = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    showLocalNotification(p);
+    if (!appHidden()) maybeNudgeNotifications(p);
+  });
   es.addEventListener('message_delta', (ev) => {
     const { sessionId, message } = JSON.parse(ev.data);
     if (!appState.activeSession || appState.activeSession.id !== sessionId) return;
@@ -2021,6 +2112,52 @@ function handleCommand(input, target) {
   input.value = '';
   Promise.resolve().then(action).catch(err => showToast(err.message));
   return true;
+}
+
+// The user prompt a reply answered (the closest user message before it).
+function promptFor(msgId) {
+  const msgs = appState.activeSession?.messages || [];
+  const idx = msgs.findIndex((m) => m.id === msgId);
+  for (let k = idx - 1; k >= 0; k--) {
+    if (msgs[k].role === 'user' && !msgs[k].isShell) return msgs[k];
+  }
+  return null;
+}
+
+// Re-run the prompt behind a reply: same tier (Retry) or Deep (Regenerate).
+async function retryMessage(msgId, { deep = false } = {}) {
+  const session = appState.activeSession;
+  if (!session || session.running) return;
+  const msg = (session.messages || []).find((m) => m.id === msgId);
+  const user = promptFor(msgId);
+  if (!user) return showToast('No prompt to re-run for this reply.');
+  haptic('medium');
+  showToast(deep ? 'Re-running at the Deep tier…' : 'Retrying…');
+  const forceTier = deep ? 'deep' : ['fast', 'balanced', 'deep'].includes(msg?.tier) ? msg.tier : null;
+  const thinking = localStorage.getItem('virelia_thinking') || 'auto';
+  const webSearch = localStorage.getItem('virelia_web_search') || 'auto';
+  await api(`/api/sessions/${session.id}/messages`, {
+    method: 'POST',
+    json: { text: user.text, forceTier, thinking, webSearch, attachments: user.attachments || [] },
+  }).catch((err) => showToast(err.message));
+}
+
+async function runErrorAction(action, msgId) {
+  if (action === 'retry') return retryMessage(msgId);
+  if (action === 'other') {
+    appState.retryAfterPick = msgId;
+    openModePicker('active');
+    showToast('Pick a model; the prompt is sent again with it.');
+    return;
+  }
+  if (action === 'connections') return switchView('connections');
+  if (action === 'cap') {
+    await switchView('settings');
+    switchSettingsTab('orchestrator');
+    setTimeout(() => $('orch-token-cap')?.focus?.(), 300);
+    return;
+  }
+  if (action === 'newchat') return createNewSession('chat');
 }
 
 async function sendPrompt() {
@@ -2797,12 +2934,22 @@ async function bootAuthorizedSession() {
   connectSSE();
   startUpdatePolling();
 
+  resumePushRegistration();
   const hasActive = appState.connections.some((c) => c.enabled && c.connected);
   if (!hasActive) {
+    // First run: the guided picker. Once skipped, later visits land on
+    // Connections with a hint instead (the picker stays one click away).
     switchView('connections');
-    showToast('Welcome! Connect a subscription or add an API key to begin.');
+    if (lsGet(FIRST_RUN_SKIP_KEY) === '1') showToast('Connect a subscription, an API key or a local model to begin.');
+    else openFirstRun();
   } else {
     await switchView('chat',{keepActiveThread:true});
+  }
+  // Opened from a push notification with the app closed.
+  const openHash = window.location.hash.match(/open=([^&]*)(?:&kind=([^&]*))?/);
+  if (openHash) {
+    history.replaceState(null, '', window.location.pathname);
+    openFromNotification(decodeURIComponent(openHash[1] || ''), decodeURIComponent(openHash[2] || ''));
   }
 }
 
@@ -2882,7 +3029,587 @@ async function authenticateAndBoot(inviteCode = '', password = '', notice = '') 
 }
 
 // ---------- Event Listeners ----------
+// ---------- Notifications (browser, Web Push, desktop) ----------
+// The server sends a `notify` SSE event for finished, failed and
+// approval-needed turns (per Settings > Notifications). This page shows it as
+// a system notification when its tab is hidden (desktop app: when the window
+// is not focused). Devices that turned on push also get Web Push through the
+// service worker (sw.js), which reaches them with the app closed.
+const IS_DESKTOP = /VireliaDesktop\//.test(navigator.userAgent);
+const notifState = { loaded: false, settings: null, devices: [], vapidPublicKey: '', telegram: false };
+const NOTIFY_NUDGE_KEY = 'virelia_notify_nudge';
+const PUSH_DEVICE_KEY = 'virelia_push_device';
+
+function lsGet(k) {
+  try {
+    return localStorage.getItem(k);
+  } catch {
+    return null;
+  }
+}
+function lsSet(k, v) {
+  try {
+    if (v === null) localStorage.removeItem(k);
+    else localStorage.setItem(k, v);
+  } catch {}
+}
+function notificationsSupported() {
+  return typeof window.Notification === 'function';
+}
+function pushSupported() {
+  return !IS_DESKTOP && window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window;
+}
+function appHidden() {
+  return document.visibilityState === 'hidden' || (IS_DESKTOP && !document.hasFocus());
+}
+
+async function openFromNotification(sessionId, kind) {
+  window.focus();
+  if (kind === 'approval' || kind === 'approval_expired') {
+    await switchView('settings');
+    switchSettingsTab('schedules');
+    return;
+  }
+  if (!sessionId) return;
+  const s = appState.sessions.find((x) => x.id === sessionId);
+  if (s && threadKind(s) !== 'chat') {
+    await switchView('code');
+  } else {
+    await switchView('chat', { keepActiveThread: true });
+  }
+  await selectSession(sessionId).catch(() => {});
+}
+
+function showLocalNotification(p) {
+  if (!notificationsSupported() || Notification.permission !== 'granted') return;
+  if (p.type !== 'test' && !appHidden()) return;
+  try {
+    const n = new Notification(p.title || 'Virelia', { body: p.body || '', tag: p.tag || 'virelia', icon: '/icon-192.png' });
+    n.onclick = () => {
+      n.close();
+      openFromNotification(p.sessionId, p.type);
+    };
+  } catch {
+    // Some mobile browsers allow notifications only from the service worker.
+  }
+}
+
+// Asked at a sensible moment: when something worth a notification just
+// happened (an approval, or a reply that took a while), never on load.
+function maybeNudgeNotifications(p) {
+  if (!notificationsSupported() || Notification.permission !== 'default') return;
+  if (lsGet(NOTIFY_NUDGE_KEY) === 'dismissed' || document.getElementById('notify-nudge')) return;
+  if (!(p.type === 'approval' || Number(p.elapsedSec || 0) >= 10)) return;
+  const el = document.createElement('div');
+  el.id = 'notify-nudge';
+  el.className = 'notify-nudge';
+  el.setAttribute('role', 'dialog');
+  el.setAttribute('aria-label', 'Notifications');
+  el.innerHTML =
+    `<span>${p.type === 'approval' ? 'An action is waiting for your approval.' : 'That reply took a while.'} Get a notification next time?</span>` +
+    `<button class="btn btn-primary btn-sm" type="button" data-nudge="on">Turn on</button>` +
+    `<button class="btn btn-secondary btn-sm" type="button" data-nudge="later">Not now</button>`;
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-nudge]');
+    if (!b) return;
+    el.remove();
+    if (b.dataset.nudge === 'on') await enableNotificationsOnThisDevice();
+    else lsSet(NOTIFY_NUDGE_KEY, 'dismissed');
+  });
+  document.body.appendChild(el);
+}
+
+function b64uToBytes(s) {
+  const pad = '='.repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+function deviceLabel() {
+  const ua = navigator.userAgent;
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser';
+  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Mac OS X/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : '';
+  return `${browser}${os ? ` on ${os}` : ''}`;
+}
+
+async function loadNotificationState() {
+  const data = await api('/api/notifications');
+  Object.assign(notifState, data, { loaded: true });
+  return notifState;
+}
+
+async function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return null;
+  return navigator.serviceWorker.register('/sw.js', { scope: '/' });
+}
+
+/** Permission (user gesture), then Web Push where the browser has it. */
+async function enableNotificationsOnThisDevice() {
+  if (!notificationsSupported()) return showToast('This browser does not support notifications.');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') {
+    showToast(perm === 'denied' ? 'Notifications are blocked for this site in the browser settings.' : 'Notifications stay off.');
+    renderNotificationsPanel();
+    return;
+  }
+  lsSet(NOTIFY_NUDGE_KEY, 'dismissed');
+  if (!pushSupported()) {
+    showToast(IS_DESKTOP ? 'Desktop notifications are on.' : 'Notifications are on while Virelia is open.');
+    renderNotificationsPanel();
+    return;
+  }
+  try {
+    if (!notifState.loaded) await loadNotificationState();
+    if (!notifState.vapidPublicKey) throw new Error('The server has no push keys.');
+    const reg = await registerServiceWorker();
+    await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(notifState.vapidPublicKey) });
+    const out = await api('/api/notifications/subscribe', { method: 'POST', json: { subscription: sub.toJSON(), label: deviceLabel() } });
+    lsSet(PUSH_DEVICE_KEY, out.device.id);
+    notifState.devices = out.devices || [];
+    showToast('Notifications are on for this device.');
+  } catch (err) {
+    showToast(`Push could not be set up (${err.message}); notifications still work while Virelia is open.`);
+  }
+  renderNotificationsPanel();
+}
+
+async function disableNotificationsOnThisDevice() {
+  const id = lsGet(PUSH_DEVICE_KEY);
+  try {
+    const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration('/') : null;
+    const sub = reg ? await reg.pushManager?.getSubscription() : null;
+    const out = await api('/api/notifications/unsubscribe', { method: 'POST', json: { id: id || '', endpoint: sub?.endpoint || '' } });
+    notifState.devices = out.devices || [];
+    if (sub) await sub.unsubscribe().catch(() => {});
+  } catch (err) {
+    showToast(err.message);
+  }
+  lsSet(PUSH_DEVICE_KEY, null);
+  showToast('Push is off for this device.');
+  renderNotificationsPanel();
+}
+
+function renderNotificationsPanel() {
+  const box = $('notify-panel');
+  if (!box) return;
+  const s = notifState.settings || { done: true, failed: true, approval: true, minDoneSec: 15 };
+  const perm = notificationsSupported() ? Notification.permission : 'unsupported';
+  const thisId = lsGet(PUSH_DEVICE_KEY);
+  const thisOn = perm === 'granted' && (!pushSupported() || notifState.devices.some((d) => d.id === thisId));
+  const deviceState =
+    perm === 'unsupported'
+      ? 'This browser does not support notifications.'
+      : perm === 'denied'
+        ? 'Blocked in this browser’s site settings. Allow notifications for this site there, then come back.'
+        : thisOn
+          ? IS_DESKTOP
+            ? 'On: desktop notifications while the app runs.'
+            : pushSupported()
+              ? 'On: push notifications, even with Virelia closed.'
+              : 'On while Virelia is open in a tab (this browser has no Web Push).'
+          : 'Off on this device.';
+  const toggle = (key, title, sub) =>
+    `<label class="worker-check"><div class="worker-check-left"><div><div class="picker-option-title">${esc(title)}</div><div class="picker-option-sub">${esc(sub)}</div></div></div>` +
+    `<span class="switch"><input type="checkbox" data-notify-key="${key}"${s[key] ? ' checked' : ''} /><span class="switch-track"></span></span></label>`;
+  const minOpts = [0, 15, 30, 60, 300]
+    .map((v) => `<option value="${v}"${Number(s.minDoneSec) === v ? ' selected' : ''}>${v ? `${v >= 60 ? `${v / 60} min` : `${v} s`} or longer` : 'Every reply'}</option>`)
+    .join('');
+  const devices = notifState.devices.length
+    ? notifState.devices
+        .map(
+          (d) =>
+            `<div class="conn-card"><div class="conn-card-main"><div class="picker-option-title">${esc(d.label || 'Browser')}${d.id === thisId ? ' · this device' : ''}</div>` +
+            `<div class="picker-option-sub">${esc(d.service)} · added ${esc(relTime(d.createdAt))}${d.lastOkAt ? ` · last delivered ${esc(relTime(d.lastOkAt))}` : ''}</div></div>` +
+            `<div class="conn-card-actions"><button class="btn btn-secondary btn-sm" type="button" data-revoke-device="${esc(d.id)}">Revoke</button></div></div>`,
+        )
+        .join('')
+    : `<div class="empty-inline">No devices get push notifications yet.</div>`;
+  box.innerHTML =
+    `<div class="panel-section"><h3>When to notify</h3>` +
+      toggle('done', 'Reply finished', 'A reply is ready.') +
+      toggle('failed', 'Reply failed', 'A reply ended with an error.') +
+      toggle('approval', 'Approval needed', 'An action waits for you (always, however long the turn took). Also when one expires.') +
+      `<label class="field"><span>Finished and failed replies notify when they took</span><select id="notify-min-sec">${minOpts}</select></label>` +
+      `<p class="panel-sub">Push messages say only what happened and the chat’s title, never your prompt or the answer.${notifState.telegram ? ' Telegram alerts follow the same choices.' : ''}</p>` +
+    `</div>` +
+    `<div class="panel-section"><div class="section-head-row"><div><h3>This device</h3><p class="panel-sub" id="notify-device-state">${esc(deviceState)}</p></div>` +
+      `<div class="conn-card-actions">` +
+        (perm !== 'unsupported' && perm !== 'denied' && !thisOn ? `<button id="btn-notify-enable" class="btn btn-primary btn-sm" type="button">Turn on</button>` : '') +
+        (thisOn && pushSupported() ? `<button id="btn-notify-disable" class="btn btn-secondary btn-sm" type="button">Turn off</button>` : '') +
+        `<button id="btn-notify-test" class="btn btn-secondary btn-sm" type="button">Send a test</button>` +
+      `</div></div></div>` +
+    `<div class="panel-section"><h3>Devices with push</h3><div class="stack-list">${devices}</div></div>`;
+}
+
+async function refreshNotificationsPanel() {
+  try {
+    await loadNotificationState();
+  } catch (err) {
+    showToast(err.message);
+  }
+  renderNotificationsPanel();
+}
+
+async function saveNotifySettings(patch) {
+  const next = { ...(notifState.settings || {}), ...patch };
+  try {
+    const { orchestrator } = await api('/api/orchestrator', { method: 'PUT', json: { notify: next } });
+    notifState.settings = orchestrator.notify || next;
+    showToast('Notification settings saved');
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function bindNotificationEvents() {
+  const box = $('notify-panel');
+  if (box) {
+    box.addEventListener('change', (e) => {
+      const key = e.target.dataset?.notifyKey;
+      if (key) return saveNotifySettings({ [key]: e.target.checked });
+      if (e.target.id === 'notify-min-sec') return saveNotifySettings({ minDoneSec: Number(e.target.value) });
+    });
+    box.addEventListener('click', async (e) => {
+      if (e.target.closest('#btn-notify-enable')) return enableNotificationsOnThisDevice();
+      if (e.target.closest('#btn-notify-disable')) return disableNotificationsOnThisDevice();
+      if (e.target.closest('#btn-notify-test')) {
+        try {
+          const r = await api('/api/notifications/test', { method: 'POST' });
+          showToast(r.sent ? `Test sent to ${r.sent} device${r.sent === 1 ? '' : 's'}.` : 'Test shown here; no device has push turned on.');
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+      const revoke = e.target.closest('[data-revoke-device]');
+      if (revoke) {
+        const id = revoke.dataset.revokeDevice;
+        if (id === lsGet(PUSH_DEVICE_KEY)) return disableNotificationsOnThisDevice();
+        const out = await api('/api/notifications/unsubscribe', { method: 'POST', json: { id } }).catch((err) => showToast(err.message));
+        if (out) notifState.devices = out.devices || [];
+        renderNotificationsPanel();
+      }
+    });
+  }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      if (e.data?.type === 'virelia-open') openFromNotification(e.data.sessionId, e.data.kind);
+    });
+  }
+}
+
+// A device that turned push on keeps its service worker registered (the
+// browser may have updated sw.js since).
+function resumePushRegistration() {
+  if (pushSupported() && lsGet(PUSH_DEVICE_KEY) && notificationsSupported() && Notification.permission === 'granted') {
+    registerServiceWorker().catch(() => {});
+  }
+}
+
+// ---------- Provider health panel ----------
+const BREAKER_LABEL = { closed: 'healthy', open: 'cooling down', half_open: 'trying again' };
+function fmtMs(ms) {
+  const n = Number(ms || 0);
+  if (!n) return '–';
+  return n >= 1000 ? `${(n / 1000).toFixed(1)} s` : `${n} ms`;
+}
+function renderProviderHealth(data) {
+  const box = $('provider-health');
+  if (!box) return;
+  const rows = (data?.connections || []).filter((c) => c.enabled || c.today.calls);
+  if (!rows.length) {
+    box.innerHTML = `<div class="empty-inline">No enabled connections yet.</div>`;
+    return;
+  }
+  box.innerHTML =
+    `<div class="health-table" role="table" aria-label="Provider health">` +
+      `<div class="health-row health-head" role="row"><span role="columnheader">Connection</span><span role="columnheader">Status</span><span role="columnheader">Breaker</span><span role="columnheader">Last error</span><span role="columnheader">Latency (p50)</span><span role="columnheader">Today</span></div>` +
+      rows
+        .map((c) => {
+          const st = c.status === 'ok' ? 'ok' : ['error', 'offline'].includes(c.status) ? 'err' : 'idle';
+          const br = c.breaker?.state || 'closed';
+          const usd = c.today.usd ? ` · $${Number(c.today.usd).toFixed(4)}` : '';
+          return (
+            `<div class="health-row" role="row">` +
+              `<span role="cell"><span class="picker-option-title">${esc(c.label)}</span><span class="picker-option-sub mono">${esc(c.model || c.provider)}</span></span>` +
+              `<span role="cell"><span class="health-pill is-${st}">${esc(String(c.status).replace(/_/g, ' '))}</span></span>` +
+              `<span role="cell"><span class="health-pill is-${br === 'closed' ? 'ok' : br === 'open' ? 'err' : 'idle'}">${esc(BREAKER_LABEL[br] || br)}</span>${br === 'open' && c.breaker.until ? `<span class="picker-option-sub">until ${esc(new Date(c.breaker.until).toLocaleTimeString())}</span>` : ''}</span>` +
+              `<span role="cell" class="mono">${esc(c.lastErrorKind || '–')}</span>` +
+              `<span role="cell" class="mono">${esc(fmtMs(c.latencyMs.p50 || c.latencyMs.lastTest))}</span>` +
+              `<span role="cell" class="mono">${esc(`${c.today.calls} call${c.today.calls === 1 ? '' : 's'}${c.today.errors ? `, ${c.today.errors} failed` : ''} · ${fmtTokens({ input: c.today.tokensIn, output: c.today.tokensOut }) || '0 tok'}${usd}`)}</span>` +
+            `</div>`
+          );
+        })
+        .join('') +
+    `</div>`;
+}
+async function refreshProviderHealth() {
+  try {
+    renderProviderHealth(await api('/api/providers/health'));
+  } catch (err) {
+    const box = $('provider-health');
+    if (box) box.innerHTML = `<div class="empty-inline">${esc(err.message)}</div>`;
+  }
+}
+
+// ---------- First run: connect one model, then send a test message ----------
+const firstRun = { step: 'choose', connId: '', scan: null, error: '' };
+const FIRST_RUN_SKIP_KEY = 'virelia_first_run_skipped';
+function firstRunCard(id, title, sub) {
+  return `<button class="picker-option fr-choice" type="button" data-fr-choose="${id}"><div><div class="picker-option-title">${esc(title)}</div><div class="picker-option-sub">${esc(sub)}</div></div><span class="mono">›</span></button>`;
+}
+function renderFirstRun() {
+  const back = `<button class="btn btn-secondary btn-sm" type="button" data-fr-choose="choose">Back</button>`;
+  let html = '';
+  if (firstRun.step === 'choose') {
+    html =
+      `<p class="panel-sub fr-lead">Connect one model to start. You can add more later in Connections.</p>` +
+      firstRunCard('cli', 'A subscription you already pay for', 'Claude Code, Codex or Grok, signed in on this server') +
+      firstRunCard('api', 'An API key', 'OpenAI, Anthropic, Google, xAI, OpenRouter and more') +
+      firstRunCard('local', 'A model running on this machine or your network', 'Ollama, LM Studio, vLLM, llama.cpp and other local runtimes') +
+      `<div class="form-actions"><button class="btn btn-secondary btn-sm" type="button" data-fr-skip>Skip for now</button></div>`;
+  } else if (firstRun.step === 'cli') {
+    const clis = appState.connections.filter((c) => c.kind === 'cli');
+    html =
+      `<p class="panel-sub fr-lead">Sign-in state as reported by each CLI on this server.</p>` +
+      (clis.length
+        ? clis
+            .map((c) => {
+              const login = c.login || {};
+              const pending = login.status === 'pending' && (login.url || login.code);
+              const state = c.connected ? 'Signed in' : c.installed === false ? 'Not installed on this server' : 'Not signed in';
+              return (
+                `<div class="conn-card"><div class="conn-card-main"><div class="picker-option-title">${esc(c.label)}</div>` +
+                  `<div class="picker-option-sub"><span class="health-pill is-${c.connected ? 'ok' : c.installed === false ? 'idle' : 'err'}">${esc(state)}</span> ${esc(c.statusDetail || '')}</div>` +
+                  (pending
+                    ? `<div class="fr-login">${login.url ? `<a class="btn btn-primary btn-sm" href="${esc(login.url)}" target="_blank" rel="noopener noreferrer">Open sign-in page</a>` : ''}${login.code ? ` <span class="oauth-code">${esc(login.code)}</span>` : ''}</div>`
+                    : '') +
+                `</div><div class="conn-card-actions">` +
+                  (c.connected
+                    ? `<button class="btn btn-primary btn-sm" type="button" data-fr-use="${esc(c.id)}">Use this</button>`
+                    : c.installed === false
+                      ? ''
+                      : `<button class="btn btn-secondary btn-sm" type="button" data-fr-login="${esc(c.id)}">Sign in</button>`) +
+                `</div></div>`
+              );
+            })
+            .join('')
+        : `<div class="empty-inline">No subscription CLIs are set up for this account.</div>`) +
+      `<div class="form-actions">${back}<button class="btn btn-secondary btn-sm" type="button" data-fr-refresh>Refresh status</button></div>`;
+  } else if (firstRun.step === 'api') {
+    const presets = (appState.presets || []).filter((p) => p.kind !== 'cli');
+    html =
+      `<form id="fr-api-form" class="conn-form">` +
+        `<label class="field"><span>Provider</span><select id="fr-api-provider">${presets.map((p, i) => `<option value="${i}">${esc(p.label)}</option>`).join('')}</select></label>` +
+        `<label class="field"><span>API key</span><input id="fr-api-key" class="mono" type="password" autocomplete="new-password" required placeholder="${esc(presets[0]?.keyPlaceholder || '')}" /></label>` +
+        `<label class="field"><span>Model</span><input id="fr-api-model" class="mono" type="text" value="${esc(presets[0]?.defaultModel || '')}" /></label>` +
+        (firstRun.error ? `<p class="err-msg" role="alert">${esc(firstRun.error)}</p>` : '') +
+        `<div class="form-actions">${back}<button class="btn btn-primary" type="submit" id="fr-api-test">Save and test</button></div>` +
+      `</form>`;
+  } else if (firstRun.step === 'local') {
+    const rts = firstRun.scan?.runtimes || [];
+    html = firstRun.scan
+      ? rts.length
+        ? `<p class="panel-sub fr-lead">Pick a model to connect.</p>` +
+          rts
+            .map((rt, idx) =>
+              `<div class="fr-runtime"><div class="picker-option-title">${esc(rt.label)} <span class="picker-option-sub mono">${esc(rt.baseUrl || '')}</span></div><div class="preset-chips">` +
+              (rt.models || [])
+                .slice(0, 12)
+                .map((m) => (rt.addable ? `<button class="preset-chip" type="button" data-fr-local="${idx}|${esc(m.id)}">+ ${esc(m.id)}</button>` : `<span class="preset-chip">${esc(m.id)}</span>`))
+                .join('') +
+              `</div></div>`,
+            )
+            .join('')
+        : `<div class="empty-inline">No local runtimes found. Start Ollama (<code>ollama serve</code>), LM Studio’s server, vLLM or llama.cpp, then scan again.</div>`
+      : `<div class="empty-inline">Scanning this machine…</div>`;
+    html += (firstRun.error ? `<p class="err-msg" role="alert">${esc(firstRun.error)}</p>` : '') + `<div class="form-actions">${back}<button class="btn btn-secondary btn-sm" type="button" data-fr-rescan>Scan again</button></div>`;
+  } else if (firstRun.step === 'test') {
+    const c = appState.connections.find((x) => x.id === firstRun.connId);
+    html =
+      `<p class="fr-lead"><strong>${esc(c?.label || 'Your model')}</strong> is connected.</p>` +
+      `<p class="panel-sub">Send a short test message to see it answer.</p>` +
+      `<div class="form-actions"><button class="btn btn-secondary btn-sm" type="button" data-fr-skip>Done</button><button class="btn btn-primary" type="button" data-fr-send>Send a test message</button></div>`;
+  }
+  $('picker-title').textContent = firstRun.step === 'test' ? 'Ready' : 'Welcome to Virelia';
+  $('picker-body').innerHTML = `<div class="first-run" data-first-run="${esc(firstRun.step)}">${html}</div>`;
+}
+function openFirstRun() {
+  firstRun.step = 'choose';
+  firstRun.error = '';
+  openPicker('Welcome to Virelia', '');
+  renderFirstRun();
+}
+async function firstRunScan() {
+  firstRun.scan = null;
+  renderFirstRun();
+  try {
+    firstRun.scan = await api('/api/models/local-scan?force=1');
+  } catch (err) {
+    firstRun.scan = { runtimes: [] };
+    firstRun.error = err.message;
+  }
+  if ($('picker-dialog').open) renderFirstRun();
+}
+async function firstRunConnected(connId) {
+  firstRun.connId = connId;
+  firstRun.step = 'test';
+  firstRun.error = '';
+  await refreshConnections();
+  renderFirstRun();
+}
+async function handleFirstRunClick(e) {
+  const root = e.target.closest('.first-run');
+  if (!root) return false;
+  const choose = e.target.closest('[data-fr-choose]');
+  if (choose) {
+    firstRun.step = choose.dataset.frChoose;
+    firstRun.error = '';
+    if (firstRun.step === 'cli') await refreshConnections();
+    renderFirstRun();
+    if (firstRun.step === 'local') firstRunScan();
+    return true;
+  }
+  if (e.target.closest('[data-fr-skip]')) {
+    lsSet(FIRST_RUN_SKIP_KEY, '1');
+    $('picker-dialog').close();
+    if (!appState.connections.some((c) => c.enabled && c.connected)) switchView('connections');
+    return true;
+  }
+  if (e.target.closest('[data-fr-refresh]')) {
+    await refreshConnections();
+    renderFirstRun();
+    return true;
+  }
+  if (e.target.closest('[data-fr-rescan]')) {
+    firstRunScan();
+    return true;
+  }
+  const login = e.target.closest('[data-fr-login]');
+  if (login) {
+    const id = login.dataset.frLogin;
+    try {
+      const st = await api(`/api/connections/${encodeURIComponent(id)}/login`, { method: 'POST' });
+      const c = appState.connections.find((x) => x.id === id);
+      if (c) c.login = st;
+      renderFirstRun();
+      pollCliLogin(id);
+      const t = setInterval(() => {
+        if (!$('picker-dialog').open || firstRun.step !== 'cli') return clearInterval(t);
+        renderFirstRun();
+        if (appState.connections.find((x) => x.id === id)?.connected) clearInterval(t);
+      }, 2000);
+    } catch (err) {
+      showToast(err.message);
+    }
+    return true;
+  }
+  const use = e.target.closest('[data-fr-use]');
+  if (use) {
+    await api(`/api/connections/${encodeURIComponent(use.dataset.frUse)}`, { method: 'PATCH', json: { enabled: true } }).catch(() => {});
+    await firstRunConnected(use.dataset.frUse);
+    return true;
+  }
+  const local = e.target.closest('[data-fr-local]');
+  if (local) {
+    const [idx, ...rest] = local.dataset.frLocal.split('|');
+    const model = rest.join('|');
+    const rt = firstRun.scan?.runtimes?.[Number(idx)];
+    if (!rt) return true;
+    try {
+      const { connection } = await api('/api/connections', {
+        method: 'POST',
+        json: {
+          category: 'local',
+          kind: 'openai_compat',
+          provider: rt.provider,
+          label: `${String(rt.label).replace(/ \(likely\)$/, '')} · ${model}`.slice(0, 64),
+          baseUrl: rt.baseUrl,
+          model,
+          runtime: rt.runtime,
+          runtimeVersion: rt.version || '',
+          modelMeta: rt.modelMeta,
+          enabled: true,
+        },
+      });
+      await firstRunConnected(connection.id);
+    } catch (err) {
+      firstRun.error = err.message;
+      renderFirstRun();
+    }
+    return true;
+  }
+  if (e.target.closest('[data-fr-send]')) {
+    $('picker-dialog').close();
+    await switchView('chat');
+    await createNewSession('chat');
+    const conn = appState.connections.find((x) => x.id === firstRun.connId);
+    if (conn && appState.activeSession) {
+      const { session } = await api(`/api/sessions/${appState.activeSession.id}`, { method: 'PATCH', json: { mode: conn.id } }).catch(() => ({}));
+      if (session) appState.activeSession = session;
+      renderTopbar();
+    }
+    $('prompt-input').value = 'Hello! Please reply with one short sentence so I know you work.';
+    await sendPrompt();
+    return true;
+  }
+  return false;
+}
+function handleFirstRunChange(e) {
+  if (e.target.id !== 'fr-api-provider') return;
+  const presets = (appState.presets || []).filter((p) => p.kind !== 'cli');
+  const p = presets[Number(e.target.value)];
+  if (p) {
+    $('fr-api-model').value = p.defaultModel || '';
+    $('fr-api-key').placeholder = p.keyPlaceholder || '';
+  }
+}
+async function handleFirstRunSubmit(e) {
+  if (e.target.id !== 'fr-api-form') return false;
+  e.preventDefault();
+  const presets = (appState.presets || []).filter((p) => p.kind !== 'cli');
+  const p = presets[Number($('fr-api-provider').value)] || presets[0];
+  const btn = $('fr-api-test');
+  btn.disabled = true;
+  btn.textContent = 'Testing…';
+  firstRun.error = '';
+  let connId = '';
+  try {
+    const { connection } = await api('/api/connections', {
+      method: 'POST',
+      json: {
+        kind: p.kind,
+        provider: p.provider,
+        label: p.label,
+        baseUrl: p.baseUrl,
+        model: $('fr-api-model').value.trim() || p.defaultModel,
+        apiKey: $('fr-api-key').value.trim(),
+        role: p.role || 'general',
+        enabled: true,
+      },
+    });
+    connId = connection.id;
+    const r = await api(`/api/connections/${encodeURIComponent(connId)}/test`, { method: 'POST' });
+    if (!r.ok) throw new Error(r.error || 'The test call failed.');
+    await firstRunConnected(connId);
+  } catch (err) {
+    // Nothing half-working is left behind: the failed connection is removed.
+    if (connId) await api(`/api/connections/${encodeURIComponent(connId)}`, { method: 'DELETE' }).catch(() => {});
+    firstRun.error = `${err.message} Nothing was saved; check the key and model, then try again.`;
+    const draft = { provider: $('fr-api-provider').value, model: $('fr-api-model').value };
+    renderFirstRun();
+    if ($('fr-api-provider')) $('fr-api-provider').value = draft.provider;
+    if ($('fr-api-model')) $('fr-api-model').value = draft.model;
+  }
+  return true;
+}
+
 function bindEvents() {
+  bindNotificationEvents();
+  $('btn-refresh-health')?.addEventListener('click', refreshProviderHealth);
+  $('btn-first-run')?.addEventListener('click', openFirstRun);
   $('btn-sidebar').addEventListener('click', openDrawer);
   $('drawer-backdrop').addEventListener('click', closeDrawer);
   $('btn-new-session').addEventListener('click', () => createNewSession('chat'));
@@ -3121,7 +3848,9 @@ function bindEvents() {
     if (e.target === $('picker-dialog')) $('picker-dialog').close();
   });
 
+  $('picker-body').addEventListener('change', handleFirstRunChange);
   $('picker-body').addEventListener('click', async (e) => {
+    if (await handleFirstRunClick(e)) return;
     if (e.target.closest('#btn-picker-manage-conns') || e.target.closest('#btn-picker-manage-servers')) {
       $('picker-dialog').close();
       switchView('connections');
@@ -3189,6 +3918,10 @@ function bindEvents() {
         appState.activeSession = session;
         renderTopbar();
         $('picker-dialog').close();
+        // "Try another model" from an error card: send the prompt again now.
+        const retryId = appState.retryAfterPick;
+        appState.retryAfterPick = null;
+        if (retryId) await retryMessage(retryId);
       }
       return;
     }
@@ -3277,6 +4010,7 @@ function bindEvents() {
   });
 
   $('picker-body').addEventListener('submit', async (e) => {
+    if (await handleFirstRunSubmit(e)) return;
     if (e.target.id === 'agy-bridge-form') {
       e.preventDefault();
       const id = e.target.dataset.agyId || 'antigravity-local';
@@ -3379,24 +4113,18 @@ function bindEvents() {
       return;
     }
     const retryDeep = e.target.closest('[data-retry-deep]');
-    if (retryDeep && appState.activeSession && !appState.activeSession.running) {
-      const msgs = appState.activeSession.messages || [];
-      const idx = msgs.findIndex((m) => m.id === retryDeep.dataset.retryDeep);
-      let userPrompt = null;
-      for (let k = idx - 1; k >= 0; k--) {
-        if (msgs[k].role === 'user' && !msgs[k].isShell) {
-          userPrompt = msgs[k].text;
-          break;
-        }
-      }
-      if (userPrompt) {
-        haptic('medium');
-        showToast('Escalating prompt to Deep tier...');
-        await api(`/api/sessions/${appState.activeSession.id}/messages`, {
-          method: 'POST',
-          json: { text: userPrompt, forceTier: 'deep' },
-        }).catch((err) => showToast(err.message));
-      }
+    if (retryDeep) {
+      await retryMessage(retryDeep.dataset.retryDeep, { deep: true });
+      return;
+    }
+    const retrySame = e.target.closest('[data-retry-same]');
+    if (retrySame) {
+      await retryMessage(retrySame.dataset.retrySame);
+      return;
+    }
+    const errAction = e.target.closest('[data-err-action]');
+    if (errAction) {
+      await runErrorAction(errAction.dataset.errAction, errAction.dataset.msgId);
       return;
     }
     const copyMsg = e.target.closest('[data-copy-msg]');
