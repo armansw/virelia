@@ -116,6 +116,12 @@ export function createAuthStore({ file, signingKey }) {
     return { uid: String(claims.uid), sid: claims.sid };
   }
 
+  // For long-lived streams: is this session still valid (not revoked,
+  // expired or idle)? Doesn't extend it.
+  function isSessionLive(sid, uid) {
+    return Boolean(liveSession(sid, uid));
+  }
+
   function revoke(sid) {
     if (!state.sessions[sid]) return false;
     delete state.sessions[sid];
@@ -183,6 +189,7 @@ export function createAuthStore({ file, signingKey }) {
   return {
     issueSession,
     verifySession,
+    isSessionLive,
     revoke,
     revokeAll,
     listSessions,

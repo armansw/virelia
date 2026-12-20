@@ -637,6 +637,9 @@ export function startWebAppServer(deps) {
     } catch {}
   }
 
+  const SSE_MAX_PER_USER = Number(deps.sseMaxPerUser || 8);
+  const SSE_MAX_TOTAL = Number(deps.sseMaxTotal || 200);
+  const SSE_PING_MS = Number(deps.ssePingMs || 15_000);
   const userStores = new Map(); // uid -> { sessions: [] }
   const sseClients = new Map(); // res -> { uid }
   const activeRuns = new Map(); // `${uid}:${sessionId}` -> { abort, jobId, messageId }
@@ -2261,6 +2264,18 @@ export function startWebAppServer(deps) {
 
       // SSE Live Stream (per-user isolated)
       if (req.method === 'GET' && pathname === '/api/events') {
+        // Bounded streams: a few per account (the oldest is closed when a new
+        // one opens, e.g. after reloads) and a global ceiling.
+        const mine = [...sseClients.entries()].filter(([, m]) => m.uid === String(user.id));
+        if (sseClients.size >= SSE_MAX_TOTAL && !mine.length) {
+          return sendJson(res, 503, { error: 'Too many live connections' });
+        }
+        for (const [oldRes] of mine.slice(0, Math.max(0, mine.length - (SSE_MAX_PER_USER - 1)))) {
+          sseClients.delete(oldRes);
+          try {
+            oldRes.end();
+          } catch {}
+        }
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
@@ -2268,15 +2283,26 @@ export function startWebAppServer(deps) {
           'X-Accel-Buffering': 'no',
         });
         res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, uid: user.id, ts: Date.now() })}\n\n`);
-        sseClients.set(res, { uid: user.id, sid: authResult.sid || null });
+        sseClients.set(res, { uid: String(user.id), sid: authResult.sid || null, at: Date.now() });
+        const streamSid = authResult.sid || null;
         const keepalive = setInterval(() => {
+          // The stream ends with the session that opened it (sign-out, expiry, idle).
+          if (streamSid && !auth.isSessionLive(streamSid, user.id)) {
+            clearInterval(keepalive);
+            sseClients.delete(res);
+            try {
+              res.write('event: session_expired\ndata: {}\n\n');
+              res.end();
+            } catch {}
+            return;
+          }
           try {
             res.write(': ping\n\n');
           } catch {
             clearInterval(keepalive);
             sseClients.delete(res);
           }
-        }, 15_000);
+        }, SSE_PING_MS);
         req.on('close', () => {
           clearInterval(keepalive);
           sseClients.delete(res);
@@ -2957,6 +2983,7 @@ export function startWebAppServer(deps) {
   return {
     server,
     vault,
+    auth,
     // One-time sign-in link; the session it creates is revocable like any other.
     issueLoginLink: (baseUrl, uid = allowedUserId, ttlSec = 15 * 60) =>
       `${baseUrl.replace(/\/+$/, '')}/#login=${encodeURIComponent(auth.issueLoginTicket(uid, ttlSec))}`,
