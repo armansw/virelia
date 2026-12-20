@@ -98,12 +98,22 @@ One-click updates are deliberately strict. The checkout's `origin` must be `gith
 
 Versions older than the update checker can't update themselves: update once by hand (`git pull`, then restart). To get one-click updates on a VPS, run Virelia from a git clone (for example `git clone https://github.com/armansw/virelia.git /opt/virelia`, with `WorkingDirectory` and `ExecStart` pointing there and `AGENT_HUB_DIR=/opt/agent-hub` kept for the data) instead of files copied by `deploy.sh`.
 
+## How provider calls behave
+
+- **Timeouts.** Every API call has a connect, first-byte and idle (stall) limit; local runtimes get more patience than cloud APIs. A hung or stalled provider fails with a clear message instead of keeping the session busy. Limits are set in `.env` (see [`.env.example`](.env.example)); CLI subscriptions keep `AGENT_TIMEOUT_MS` / `AGENT_IDLE_TIMEOUT_MS`.
+- **Retries.** Rate limits (429), server errors (5xx, overloaded) and network errors are retried up to twice with exponential backoff and jitter, honouring `Retry-After` (a wait over 60 s fails at once so Auto can move on). Nothing is retried once text has started streaming, and Stop cancels a pending retry. Bad keys, unknown models, invalid requests and over-long prompts are never retried.
+- **Validation.** An HTML page, garbage, an empty stream or an in-stream error event is a failure, not an answer. Text that arrived before a failure is kept and marked `[stopped: …]`.
+- **Usage.** Usage is requested from every OpenAI-compatible provider (`stream_options.include_usage`, dropped automatically for a server that refuses it), and Anthropic cache reads and writes are recorded. When a provider reports nothing, tokens are estimated at about 4 characters per token and flagged as estimated.
+- **Thinking.** The Thinking selector is sent where the model supports it: Anthropic extended thinking (budget on Claude 3.7–4.5, adaptive + effort on 4.6 and later), `reasoning_effort` for OpenAI o-series / GPT-5+, xAI grok-3-mini and Gemini 2.5+, and `reasoning.effort` on OpenRouter. Other models get no extra fields.
+- **Test connection** makes a real 1-token streamed call and reports the kind of failure (key rejected, model not found, not a model response, timed out…).
+
 ---
 
 ## Architecture
 
 - [`telegram-bot.mjs`](telegram-bot.mjs) — Main entrypoint (runs Standalone Web/PWA mode automatically when `TELEGRAM_BOT_TOKEN` is unset, or full Telegram Bot + Mini App mode when configured).
 - [`webapp-server.mjs`](webapp-server.mjs) — Zero-dependency Node HTTP/SSE server, passphrase + Telegram HMAC auth, model discovery, Git diff/commit, and REST API.
+- [`provider-errors.mjs`](provider-errors.mjs) — The provider error model: one `errorKind` per failure (auth, quota, rate_limit, not_found, context_length, bad_request, server, timeout, network, malformed, empty, blocked, busy, unavailable, loop, cancelled), whether it is retried or worth a fallback, the plain message shown to users, backoff with `Retry-After`, and the token estimate used when a provider reports no usage.
 - [`agents.mjs`](agents.mjs) — CLI runners (`claude`, `codex`, `grok`), OpenAI/Anthropic/Local streaming, model discovery (`discoverModels`, `scanLocalRuntimes`), complexity router, and SSH wrapper.
 - [`vault.mjs`](vault.mjs) — AES-256-GCM per-user encrypted vault, invite registry, and `ed25519` SSH keypair generator.
 - [`setup.mjs`](setup.mjs) — Interactive CLI setup wizard (`npm run setup`).

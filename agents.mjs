@@ -1,5 +1,18 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
 import { assertOutboundAllowed, connAllowsPrivate, guardedLookup } from './netguard.mjs';
+import {
+  ProviderError,
+  RETRY_DEFAULTS,
+  backoffDelay,
+  classifyException,
+  classifyProviderError,
+  estimateTokens,
+  extractProviderMessage,
+  isRetryable,
+  parseRetryAfter,
+  sleepAbortable,
+  userMessage,
+} from './provider-errors.mjs';
 import { ensureMemberHome, isIsolatedHome, memberIsolation } from './isolation.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -168,8 +181,9 @@ export function runProcess(bin, args, { cwd, env, uid, gid, timeoutMs = 120_000,
 const NATIVE_FETCH = globalThis.fetch;
 
 /**
- * Streaming HTTP(S) POST with no undici 5-minute headersTimeout/bodyTimeout.
- * Aborts cleanly only when `signal` is aborted by the user.
+ * Streaming HTTP(S) POST with no undici 5-minute headersTimeout/bodyTimeout
+ * (long generations are bounded by openTimedStream's limits instead).
+ * Aborts when `signal` aborts (user stop or a timeout).
  * Falls back to `globalThis.fetch` when `fetch` is mocked (e.g. unit tests).
  */
 // Literal-address checks always; DNS-resolved checks when the real network
@@ -178,7 +192,7 @@ function guardUrl(rawUrl, allowPrivate) {
   return assertOutboundAllowed(rawUrl, { allowPrivate, resolve: globalThis.fetch === NATIVE_FETCH });
 }
 
-function longStreamPost(rawUrl, { headers = {}, body = '', signal, allowPrivate = false } = {}) {
+function longStreamPost(rawUrl, { headers = {}, body = '', signal, allowPrivate = false, connectTimeoutMs = 0, label = 'Provider' } = {}) {
   if (globalThis.fetch !== NATIVE_FETCH) {
     return globalThis.fetch(rawUrl, {
       redirect: 'error',
@@ -211,6 +225,7 @@ function longStreamPost(rawUrl, { headers = {}, body = '', signal, allowPrivate 
         resolve({
           ok,
           status,
+          headers: { get: (name) => res.headers[String(name).toLowerCase()] ?? null },
           async text() {
             const chunks = [];
             for await (const chunk of res) chunks.push(chunk);
@@ -230,6 +245,9 @@ function longStreamPost(rawUrl, { headers = {}, body = '', signal, allowPrivate 
                     throw err;
                   }
                 },
+                async cancel() {
+                  res.destroy();
+                },
               };
             },
           },
@@ -237,6 +255,18 @@ function longStreamPost(rawUrl, { headers = {}, body = '', signal, allowPrivate 
       },
     );
     req.setTimeout(0);
+    if (connectTimeoutMs) {
+      // Bounded TCP/TLS connect; the first-byte and idle limits are applied by
+      // the caller (openTimedStream) for both this and the fetch path.
+      req.once('socket', (sock) => {
+        if (!sock.connecting) return;
+        const t = setTimeout(() => {
+          req.destroy(new ProviderError('timeout', `${label}: could not connect within ${Math.round(connectTimeoutMs / 1000)} s`, { phase: 'connect' }));
+        }, connectTimeoutMs);
+        sock.once('connect', () => clearTimeout(t));
+        req.once('close', () => clearTimeout(t));
+      });
+    }
     const onAbort = () => {
       req.destroy(abortErr());
     };
@@ -1581,22 +1611,375 @@ export function getCliDeviceLoginState(userId, cliAgent, cliHome) {
   };
 }
 
-export async function runApiProvider(conn, prompt, options = {}) {
-  if (conn.provider !== 'violet') return streamProvider(conn, prompt, options);
-  return withViolet(conn, options.signal, () => streamProvider(conn, prompt, options));
+// ---------------------------------------------------------------------------
+// API provider transport: timeouts, retries, stream validation, usage.
+// Error kinds and the retry policy live in provider-errors.mjs.
+
+const DEEP_THINKING = new Set(['high', 'xhigh', 'max']);
+
+/**
+ * Time limits for one API call, by connection kind. `0` disables a limit.
+ *   connectMs    TCP/TLS connect (real network stack only)
+ *   firstByteMs  request sent -> first body byte (covers queueing, model load, thinking)
+ *   idleMs       longest silence between two chunks once the stream started
+ *   totalMs      the whole call (AGENT_TIMEOUT_MS)
+ * Local runtimes load models on the first request, so they get more patience.
+ * Env overrides: VIRELIA_{API,LOCAL}_{CONNECT,FIRST_BYTE,IDLE}_TIMEOUT_MS.
+ */
+export function providerTimeouts(conn, { thinking = '', probe = false } = {}) {
+  const local = connAllowsPrivate(conn);
+  const p = local ? 'VIRELIA_LOCAL' : 'VIRELIA_API';
+  const t = {
+    connectMs: envMs(`${p}_CONNECT_TIMEOUT_MS`, local ? 10_000 : 15_000),
+    firstByteMs: envMs(`${p}_FIRST_BYTE_TIMEOUT_MS`, local ? 300_000 : 90_000),
+    idleMs: envMs(`${p}_IDLE_TIMEOUT_MS`, local ? 300_000 : 120_000),
+    totalMs: envMs('AGENT_TIMEOUT_MS', 2 * 60 * 60_000),
+  };
+  if (DEEP_THINKING.has(String(thinking).toLowerCase()) && !local) {
+    // Reasoning models can think for minutes before the first visible chunk.
+    if (t.firstByteMs) t.firstByteMs *= 3;
+    if (t.idleMs) t.idleMs *= 2;
+  }
+  if (probe) {
+    const cap = (v, max) => (v ? Math.min(v, max) : max);
+    t.firstByteMs = cap(t.firstByteMs, local ? 60_000 : 20_000);
+    t.idleMs = cap(t.idleMs, local ? 60_000 : 20_000);
+    t.totalMs = cap(t.totalMs, local ? 120_000 : 45_000);
+  }
+  return t;
 }
 
-async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [] } = {}) {
+function anthropicModelInfo(model) {
+  const id = String(model || '').toLowerCase();
+  if (/claude-3-7/.test(id)) return { version: 3.7, family: 'sonnet' };
+  const m = id.match(/claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,2})(?!\d))?/);
+  if (!m) return null;
+  return { family: m[1], version: Number(m[2]) + (m[3] ? Number(m[3]) / 10 : 0) };
+}
+
+const BUDGETS = { low: 2048, medium: 6000, high: 12000, xhigh: 16000, max: 20000 };
+
+/**
+ * Request fields that carry the Thinking selector to an API provider. Only
+ * sent where the model is known to accept them; 'auto' and 'none' send
+ * nothing (the provider's default), so unknown models are never broken.
+ *   Anthropic 3.7 - 4.5:  thinking {type:'enabled', budget_tokens}
+ *   Anthropic 4.6+:       thinking {type:'adaptive'} + output_config.effort
+ *   OpenAI o-series / gpt-5+: reasoning_effort
+ *   xAI grok-3-mini:      reasoning_effort low|high
+ *   Gemini 2.5+ (OpenAI-compatible endpoint): reasoning_effort
+ *   OpenRouter:           reasoning {effort} (ignored by non-reasoning models)
+ * VIOLET and Antigravity keep their own mapping in streamProvider.
+ */
+export function thinkingParams(conn, model, thinking) {
+  const t = String(thinking || '').toLowerCase();
+  if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(t)) return {};
+  const id = String(model || '').toLowerCase();
+  const three = t === 'xhigh' || t === 'max' ? 'high' : t;
+  if (conn.kind === 'anthropic') {
+    const info = anthropicModelInfo(id);
+    if (!info) return {};
+    const adaptive = ['fable', 'mythos'].includes(info.family) || info.version >= 4.6;
+    if (adaptive) {
+      let effort = t;
+      if (effort === 'xhigh' && info.version < 4.7 && !['fable', 'mythos'].includes(info.family)) effort = 'high';
+      return { thinking: { type: 'adaptive' }, output_config: { effort } };
+    }
+    if (info.version >= 3.7) {
+      const budget = BUDGETS[t];
+      return { thinking: { type: 'enabled', budget_tokens: budget }, max_tokens: Math.max(16384, budget + 8192) };
+    }
+    return {};
+  }
+  const provider = String(conn.provider || '');
+  const bare = id.split('/').pop();
+  if (provider === 'openrouter') return { reasoning: { effort: three } };
+  if (provider === 'xai' || /api\.x\.ai/.test(conn.baseUrl || '')) {
+    return /^grok-3-mini/.test(bare) ? { reasoning_effort: t === 'low' ? 'low' : 'high' } : {};
+  }
+  if (provider === 'gemini' || /generativelanguage\.googleapis\.com/.test(conn.baseUrl || '')) {
+    return /^gemini-(2\.5|[3-9])/.test(bare) ? { reasoning_effort: three } : {};
+  }
+  if (['openai', 'custom'].includes(provider) && /^(o[1-9]|gpt-[5-9])/.test(bare)) return { reasoning_effort: three };
+  return {};
+}
+
+/** Race a promise against an AbortSignal (for transports that ignore it). */
+function raceAbort(promise, sig) {
+  return new Promise((resolve, reject) => {
+    // A timeout rejects at once. A user stop is normally delivered by the
+    // transport itself (it honours the signal, and a chunk that already
+    // arrived is still read); the race is only a backstop for one that doesn't.
+    const on = () => setTimeout(() => reject(sig.reason), sig.reason instanceof ProviderError ? 0 : 1000).unref?.();
+    if (sig.aborted) on();
+    else sig.addEventListener('abort', on, { once: true });
+    promise.then(
+      (v) => {
+        sig.removeEventListener('abort', on);
+        resolve(v);
+      },
+      (e) => {
+        sig.removeEventListener('abort', on);
+        reject(e);
+      },
+    );
+  });
+}
+
+const abortError = () => Object.assign(new Error('Aborted'), { name: 'AbortError' });
+
+/**
+ * One timed request: opens the stream and yields decoded text chunks. Every
+ * wait is bounded by the connection's time limits; a timeout aborts the
+ * socket and throws ProviderError('timeout').
+ */
+async function openTimedStream(url, { headers, body, signal, allowPrivate, timeouts, label }) {
+  const ctl = new AbortController();
+  const timers = new Set();
+  const arm = (ms, phase, what) => {
+    if (!ms) return null;
+    const h = setTimeout(() => {
+      ctl.abort(new ProviderError('timeout', `${label}: no ${what} within ${Math.round(ms / 1000)} s`, { phase }));
+    }, ms);
+    timers.add(h);
+    return h;
+  };
+  const disarm = (h) => {
+    if (h) {
+      clearTimeout(h);
+      timers.delete(h);
+    }
+  };
+  const onUser = () => ctl.abort(abortError());
+  if (signal?.aborted) onUser();
+  signal?.addEventListener('abort', onUser, { once: true });
+  const cleanup = () => {
+    for (const h of timers) clearTimeout(h);
+    timers.clear();
+    signal?.removeEventListener('abort', onUser);
+  };
+  arm(timeouts.totalMs, 'total', 'complete reply');
+  let firstByte = arm(timeouts.firstByteMs, 'first_byte', 'response');
+  let res;
+  try {
+    res = await raceAbort(
+      longStreamPost(url, { headers, body, signal: ctl.signal, allowPrivate, connectTimeoutMs: timeouts.connectMs, label }),
+      ctl.signal,
+    );
+  } catch (err) {
+    cleanup();
+    throw ctl.signal.aborted ? ctl.signal.reason : err;
+  }
+  const reader = res.body?.getReader ? res.body.getReader() : null;
+  let idle = null;
+  const dec = new TextDecoder();
+  return {
+    res,
+    contentType: String(res.headers?.get?.('content-type') || '').toLowerCase(),
+    retryAfterMs: parseRetryAfter(res.headers?.get?.('retry-after-ms') ? Number(res.headers.get('retry-after-ms')) / 1000 : res.headers?.get?.('retry-after')),
+    /** Next decoded chunk, or null at end of stream. */
+    async next() {
+      if (!reader) return null;
+      try {
+        const { done, value } = await raceAbort(reader.read(), ctl.signal);
+        if (done) return null;
+        if (firstByte) {
+          disarm(firstByte);
+          firstByte = null;
+        }
+        disarm(idle);
+        idle = arm(timeouts.idleMs, 'idle', 'data');
+        return typeof value === 'string' ? value : dec.decode(value, { stream: true });
+      } catch (err) {
+        throw ctl.signal.aborted ? ctl.signal.reason : err;
+      }
+    },
+    async text(limit = 64 * 1024) {
+      let out = '';
+      for (;;) {
+        const c = await this.next();
+        if (c === null) break;
+        out += c;
+        if (out.length > limit) break;
+      }
+      return out;
+    },
+    close() {
+      cleanup();
+      try {
+        reader?.cancel?.().catch?.(() => {});
+      } catch {}
+      if (!ctl.signal.aborted) ctl.abort(abortError());
+    },
+  };
+}
+
+export async function runApiProvider(conn, prompt, options = {}) {
+  if (conn.provider !== 'violet') return streamProvider(conn, prompt, options);
+  try {
+    return await withViolet(conn, options.signal, () => streamProvider(conn, prompt, options));
+  } catch (err) {
+    // The hub lock and model switch throw before streamProvider runs; turn
+    // that into a normal failed result so Auto falls back and a council keeps
+    // the other members' answers.
+    const aborted = err?.name === 'AbortError' || Boolean(options.signal?.aborted);
+    const msg = String(err?.message || err);
+    const kind = aborted ? 'cancelled' : /busy/i.test(msg) ? 'busy' : /listed model profile/i.test(msg) ? 'bad_request' : 'unavailable';
+    return failedResult(conn, conn.model, kind, msg, { startedAt: Date.now() });
+  }
+}
+
+function failedResult(conn, model, kind, providerMessage, { startedAt, status = 0, blocks = [], tokens = { input: 0, output: 0, cached: 0 }, partial = '', retries = 0 } = {}) {
+  const label = conn.label || conn.id || 'The provider';
+  const error = kind === 'cancelled' ? 'Stopped.' : userMessage(kind, label, model);
+  const detail = [status ? `HTTP ${status}` : '', providerMessage].filter(Boolean).join(': ');
+  let output;
+  if (kind === 'cancelled') {
+    const hasThinking = blocks.some((b) => b.type === 'thinking' && String(b.text || '').trim());
+    output = partial || (hasThinking ? '' : 'Stopped before output.');
+  } else {
+    output = partial ? `${partial}\n\n[stopped: ${error}]` : error;
+  }
+  return {
+    ok: false,
+    agent: conn.id,
+    label: conn.label,
+    model,
+    cwd: '',
+    output,
+    trace: `${partial ? `${partial}\n\n` : ''}[${kind}] ${error}${detail ? `\n${label} said: ${detail}` : ''}`,
+    blocks,
+    tokens,
+    elapsedSec: ((Date.now() - startedAt) / 1000).toFixed(1),
+    sessionId: null,
+    errorKind: kind,
+    error,
+    providerMessage: detail,
+    status,
+    incomplete: Boolean(partial),
+    retries,
+  };
+}
+
+async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [], probe = false, maxRetries } = {}) {
   const startedAt = Date.now();
   const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
   const model = conn.model || 'gpt-4.1';
+  const anthropic = conn.kind === 'anthropic';
+  const violet = conn.provider === 'violet';
+  const allowPrivate = connAllowsPrivate(conn);
+  const label = conn.label || conn.provider || 'Provider';
+  const timeouts = providerTimeouts(conn, { thinking, probe });
+  const retryLimit = probe ? 0 : maxRetries ?? envMs('VIRELIA_API_MAX_RETRIES', RETRY_DEFAULTS.maxRetries);
+
+  // ---- request
+  let url;
+  let messages;
+  const headers = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
+  let makeBody;
+  if (anthropic) {
+    url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
+    messages = probe ? [{ role: 'user', content: 'Reply OK' }] : [...compactApiHistory(history), { role: 'user', content: prompt }];
+    headers['anthropic-version'] = '2023-06-01';
+    if (conn.apiKey) headers['x-api-key'] = conn.apiKey;
+    const think = probe ? {} : thinkingParams(conn, model, thinking);
+    makeBody = () =>
+      JSON.stringify({
+        model,
+        max_tokens: probe ? 1 : 16384,
+        stream: true,
+        ...(systemPrompt && !probe ? { system: systemPrompt } : {}),
+        ...think,
+        messages,
+      });
+  } else {
+    // OpenAI-compatible streaming (OpenAI, xAI, Gemini OpenAI endpoint, OpenRouter, DeepSeek, Ollama, Custom)
+    url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+    messages = [];
+    if (probe) {
+      messages.push({ role: 'user', content: 'Reply OK' });
+    } else {
+      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+      messages.push(...(violet ? history.filter(m => ['user','assistant'].includes(m.role) && m.text)
+        .map(m => ({role:m.role, content:String(m.text)})) : compactApiHistory(history)));
+      messages.push({ role: 'user', content: prompt });
+    }
+    if (conn.apiKey) headers.Authorization = `Bearer ${conn.apiKey}`;
+    if (conn.provider === 'openrouter') {
+      headers['HTTP-Referer'] = process.env.WEBAPP_URL || 'https://virelia.local';
+      headers['X-Title'] = 'Virelia';
+    }
+    if (violet) headers['X-Violet-Model'] = model;
+    const violetEffort = (() => {
+      if (!violet) return undefined;
+      const t = String(thinking || 'auto').toLowerCase();
+      if (model.startsWith('deepseek')) {
+        const map = { auto: 35, '': 35, none: 0, off: 0, low: 20, medium: 60, high: 100 };
+        return t in map ? map[t] : 35;
+      }
+      if (t === 'auto' || t === '') return undefined;
+      return t === 'off' ? 'none' : ['none', 'low', 'medium', 'high'].includes(t) ? t : undefined;
+    })();
+    const isAgy = conn.provider === 'antigravity';
+    const agyEffort = isAgy && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking || '').toLowerCase())
+      ? String(thinking).toLowerCase()
+      : undefined;
+    const think = probe || violet || isAgy ? {} : thinkingParams(conn, model, thinking);
+    const probeLimit = probe
+      ? conn.provider === 'openai' ? { max_completion_tokens: 1 } : { max_tokens: 1 }
+      : {};
+    makeBody = (includeUsage) =>
+      JSON.stringify({
+        model,
+        stream: true,
+        // Most OpenAI-compatible servers only report usage in a stream when
+        // asked; a server that rejects the field is retried once without it.
+        ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
+        ...(violet
+          ? {
+              max_tokens: 32768,
+              violet_compact: true,
+              ...(violetEffort !== undefined ? { reasoning_effort: violetEffort } : {}),
+            }
+          : agyEffort
+            ? { reasoning_effort: agyEffort }
+            : {}),
+        ...think,
+        ...probeLimit,
+        messages,
+      });
+  }
+
+  // ---- state shared across attempts (reset while nothing was shown yet)
   const blocks = Array.isArray(initialBlocks) ? initialBlocks.map((b) => ({ ...b })) : [];
-  const tokens = { input: 0, output: 0, cached: 0 };
+  const baseBlockCount = blocks.length;
+  let tokens = { input: 0, output: 0, cached: 0 };
   let fullText = '';
   let thinkingIdx = -1;
   let textIdx = -1;
+  let emitted = false;
+  let finished = false;
+  let stopReason = '';
+  let sawEvent = false;
+  let garbage = 0;
+  let toolCalls = 0;
+  let loopStopped = false;
+  let lastLoopCheckLen = 0;
 
-  const pushSnap = () => {
+  const resetState = () => {
+    blocks.length = baseBlockCount;
+    tokens = { input: 0, output: 0, cached: 0 };
+    fullText = '';
+    thinkingIdx = -1;
+    textIdx = -1;
+    finished = false;
+    stopReason = '';
+    sawEvent = false;
+    garbage = 0;
+    toolCalls = 0;
+  };
+
+  const pushSnap = (extra = null) => {
     if (!onProgress) return;
     const snap = {
       agent: conn.id,
@@ -1605,276 +1988,327 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       text: fullText,
       blocks: blocks.map((b) => ({ ...b })),
       tokens: { ...tokens },
+      ...(extra || {}),
     };
     onProgress(fullText, snap);
   };
-
-  try {
-    if (conn.kind === 'anthropic') {
-      const url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
-      const messages = [
-        ...compactApiHistory(history),
-        { role: 'user', content: prompt },
-      ];
-      const headers = {
-        'Content-Type': 'application/json',
-        'anthropic-version': '2023-06-01',
-      };
-      if (conn.apiKey) headers['x-api-key'] = conn.apiKey;
-
-      await guardUrl(url, connAllowsPrivate(conn));
-      const res = await longStreamPost(url, {
-        headers,
-        signal,
-        allowPrivate: connAllowsPrivate(conn),
-        body: JSON.stringify({
-          model,
-          max_tokens: 16384,
-          stream: true,
-          ...(systemPrompt ? { system: systemPrompt } : {}),
-          messages,
-        }),
-      });
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        throw new Error(`Anthropic API HTTP ${res.status}: ${errText.slice(0, 300)}`);
-      }
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          let ev;
-          try {
-            ev = JSON.parse(payload);
-          } catch {
-            continue;
-          }
-          if (ev.type === 'message_start' && ev.message?.usage) {
-            tokens.input += Number(ev.message.usage.input_tokens || 0);
-          } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
-            thinkingIdx = blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 }) - 1;
-          } else if (ev.type === 'content_block_delta' && ev.delta) {
-            if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) {
-              if (thinkingIdx < 0) {
-                thinkingIdx = blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 }) - 1;
-              }
-              blocks[thinkingIdx].text += ev.delta.thinking;
-              pushSnap();
-            } else if (ev.delta.type === 'text_delta' && ev.delta.text) {
-              if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
-                blocks[thinkingIdx].status = 'done';
-                blocks[thinkingIdx].durationMs = Date.now() - blocks[thinkingIdx].startedAt;
-              }
-              if (textIdx < 0) textIdx = blocks.push({ type: 'text', text: '' }) - 1;
-              blocks[textIdx].text += ev.delta.text;
-              fullText += ev.delta.text;
-              pushSnap();
-            }
-          } else if (ev.type === 'message_delta' && ev.usage) {
-            tokens.output += Number(ev.usage.output_tokens || 0);
-          }
-        }
-      }
-    } else {
-      // OpenAI-compatible streaming (OpenAI, xAI, Gemini OpenAI endpoint, OpenRouter, DeepSeek, Ollama, Custom)
-      const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
-      const messages = [];
-      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      const violet = conn.provider === 'violet';
-      messages.push(...(violet ? history.filter(m => ['user','assistant'].includes(m.role) && m.text)
-        .map(m => ({role:m.role, content:String(m.text)})) : compactApiHistory(history)));
-      messages.push({ role: 'user', content: prompt });
-
-      const headers = { 'Content-Type': 'application/json' };
-      if (conn.apiKey) headers.Authorization = `Bearer ${conn.apiKey}`;
-      if (conn.provider === 'openrouter') {
-        headers['HTTP-Referer'] = process.env.WEBAPP_URL || 'https://virelia.local';
-        headers['X-Title'] = 'Virelia';
-      }
-
-      if (violet) headers['X-Violet-Model'] = model;
-      const violetEffort = (() => {
-        if (!violet) return undefined;
-        const t = String(thinking || 'auto').toLowerCase();
-        if (model.startsWith('deepseek')) {
-          const map = { auto: 35, '': 35, none: 0, off: 0, low: 20, medium: 60, high: 100 };
-          return t in map ? map[t] : 35;
-        }
-        if (t === 'auto' || t === '') return undefined;
-        return t === 'off' ? 'none' : ['none', 'low', 'medium', 'high'].includes(t) ? t : undefined;
-      })();
-      const isAgy = conn.provider === 'antigravity';
-      const agyEffort = isAgy && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking || '').toLowerCase())
-        ? String(thinking).toLowerCase()
-        : undefined;
-      await guardUrl(url, connAllowsPrivate(conn));
-      const res = await longStreamPost(url, {
-        headers,
-        signal,
-        allowPrivate: connAllowsPrivate(conn),
-        body: JSON.stringify({
-          model,
-          stream: true,
-          ...(violet
-            ? {
-                max_tokens: 32768,
-                violet_compact: true,
-                stream_options: { include_usage: true },
-                ...(violetEffort !== undefined ? { reasoning_effort: violetEffort } : {}),
-              }
-            : agyEffort
-              ? { reasoning_effort: agyEffort }
-              : {}),
-          messages,
-        }),
-      });
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '');
-        throw new Error(`${conn.label} HTTP ${res.status}: ${errText.slice(0, 300)}`);
-      }
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      let loopStopped = false;
-      let lastLoopCheckLen = 0;
-      while (!loopStopped) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          let ev;
-          try {
-            ev = JSON.parse(payload);
-          } catch {
-            continue;
-          }
-          if (ev.usage) {
-            tokens.cached = Number(ev.usage.prompt_tokens_details?.cached_tokens || 0);
-            if (ev.usage.compacted_turns) tokens.compactedTurns = ev.usage.compacted_turns;
-            tokens.input = Number(ev.usage.prompt_tokens || tokens.input);
-            tokens.output = Number(ev.usage.completion_tokens || tokens.output);
-          }
-          const delta = ev.choices?.[0]?.delta;
-          if (!delta) continue;
-          const reasoning = delta.reasoning_content || delta.reasoning;
-          if (reasoning) {
-            if (thinkingIdx < 0) {
-              thinkingIdx = blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 }) - 1;
-            }
-            blocks[thinkingIdx].text += reasoning;
-            pushSnap();
-          }
-          if (delta.content) {
-            if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
-              blocks[thinkingIdx].status = 'done';
-              blocks[thinkingIdx].durationMs = Date.now() - blocks[thinkingIdx].startedAt;
-            }
-            if (textIdx < 0) textIdx = blocks.push({ type: 'text', text: '' }) - 1;
-            blocks[textIdx].text += delta.content;
-            fullText += delta.content;
-            pushSnap();
-          }
-          const curLen = fullText.length + (thinkingIdx >= 0 ? blocks[thinkingIdx].text.length : 0);
-          if (violet && curLen - lastLoopCheckLen >= 80) {
-            lastLoopCheckLen = curLen;
-            const thinkLoop = thinkingIdx >= 0 && hasRepetitionLoop(blocks[thinkingIdx].text);
-            const textLoop = hasRepetitionLoop(fullText);
-            if (thinkLoop || textLoop) {
-              loopStopped = true;
-              const note = '\n\n[Loop guard stopped this turn because the model began repeating itself. Start a fresh chat or rephrase for a clean answer.]';
-              fullText = (fullText.trimEnd() + note).trimStart();
-              if (textIdx >= 0) blocks[textIdx].text = fullText;
-              else textIdx = blocks.push({ type: 'text', text: fullText }) - 1;
-              if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
-                blocks[thinkingIdx].status = 'done';
-                blocks[thinkingIdx].durationMs = Date.now() - blocks[thinkingIdx].startedAt;
-              }
-              try { reader.cancel?.(); } catch {}
-              pushSnap();
-              break;
-            }
-          }
-        }
-      }
-      if (loopStopped) {
-        return {
-          ok: false,
-          loopStopped: true,
-          agent: conn.label,
-          tier,
-          model,
-          output: fullText,
-          trace: fullText,
-          blocks,
-          tokens,
-          elapsedSec: ((Date.now() - startedAt) / 1000).toFixed(1),
-          sessionId: null,
-        };
-      }
-    }
-
-    if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
-      blocks[thinkingIdx].status = 'done';
-      blocks[thinkingIdx].durationMs = Date.now() - blocks[thinkingIdx].startedAt;
-    }
-
-    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-    const output = fullText.trim() || '(no output)';
-    return {
-      ok: true,
-      agent: conn.id,
-      label: conn.label,
-      model,
-      cwd: '',
-      output,
-      trace: output,
-      blocks,
-      tokens,
-      elapsedSec,
-      sessionId: null,
-    };
-  } catch (err) {
+  const closeThinking = () => {
     if (thinkingIdx >= 0 && blocks[thinkingIdx].status === 'running') {
       blocks[thinkingIdx].status = 'done';
       blocks[thinkingIdx].durationMs = Math.max(0, Date.now() - (blocks[thinkingIdx].startedAt || Date.now()));
     }
-    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
-    const aborted = err.name === 'AbortError' || Boolean(signal?.aborted);
-    const partial = fullText.trim();
-    const hasThinking = blocks.some((b) => b.type === 'thinking' && String(b.text || '').trim());
-    const output = aborted
-      ? (partial || (hasThinking ? '' : 'Stopped before output.'))
-      : (partial || err.message);
+  };
+  const addThinking = (t) => {
+    if (thinkingIdx < 0) thinkingIdx = blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 }) - 1;
+    blocks[thinkingIdx].text += t;
+    emitted = true;
+    pushSnap();
+  };
+  const addText = (t) => {
+    closeThinking();
+    if (textIdx < 0) textIdx = blocks.push({ type: 'text', text: '' }) - 1;
+    blocks[textIdx].text += t;
+    fullText += t;
+    emitted = true;
+    pushSnap();
+  };
+
+  const onAnthropicEvent = (ev) => {
+    if (ev.type === 'error' || ev.error) {
+      const e = ev.error || {};
+      throw new ProviderError(classifyProviderError({ error: e }), e.message || e.type || 'stream error', { phase: 'stream' });
+    }
+    if (ev.type === 'message_start' && ev.message?.usage) {
+      const u = ev.message.usage;
+      const read = Number(u.cache_read_input_tokens || 0);
+      const write = Number(u.cache_creation_input_tokens || 0);
+      // input = the whole prompt (fresh + cache reads + cache writes), like OpenAI's prompt_tokens.
+      tokens.input = Number(u.input_tokens || 0) + read + write;
+      tokens.cached = read;
+      if (write) tokens.cacheWrite = write;
+      if (u.output_tokens) tokens.output = Number(u.output_tokens);
+    } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
+      if (thinkingIdx < 0 || blocks[thinkingIdx].status !== 'running') {
+        thinkingIdx = blocks.push({ type: 'thinking', text: '', status: 'running', startedAt: Date.now(), durationMs: 0 }) - 1;
+      }
+    } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
+      toolCalls++;
+    } else if (ev.type === 'content_block_delta' && ev.delta) {
+      if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) addThinking(ev.delta.thinking);
+      else if (ev.delta.type === 'text_delta' && ev.delta.text) addText(ev.delta.text);
+    } else if (ev.type === 'message_delta') {
+      if (ev.usage?.output_tokens !== undefined) tokens.output = Number(ev.usage.output_tokens || 0);
+      if (ev.delta?.stop_reason) {
+        stopReason = ev.delta.stop_reason;
+        finished = true;
+      }
+    } else if (ev.type === 'message_stop') {
+      finished = true;
+    }
+  };
+
+  const onOpenAIEvent = (ev) => {
+    if (ev.error) {
+      const e = typeof ev.error === 'object' ? ev.error : { message: String(ev.error) };
+      throw new ProviderError(classifyProviderError({ error: e }), e.message || e.type || 'stream error', { phase: 'stream' });
+    }
+    const usage = ev.usage || ev.x_groq?.usage;
+    if (usage) {
+      tokens.cached = Number(usage.prompt_tokens_details?.cached_tokens || usage.prompt_cache_hit_tokens || 0);
+      if (usage.compacted_turns) tokens.compactedTurns = usage.compacted_turns;
+      tokens.input = Number(usage.prompt_tokens || tokens.input);
+      tokens.output = Number(usage.completion_tokens || tokens.output);
+      const reasoningTok = Number(usage.completion_tokens_details?.reasoning_tokens || 0);
+      if (reasoningTok) tokens.reasoning = reasoningTok;
+    }
+    const choice = ev.choices?.[0];
+    if (choice?.finish_reason) {
+      stopReason = choice.finish_reason;
+      finished = true;
+    }
+    const delta = choice?.delta;
+    if (!delta) return;
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) toolCalls++;
+    const reasoning = delta.reasoning_content || delta.reasoning;
+    if (reasoning && typeof reasoning === 'string') addThinking(reasoning);
+    if (delta.content) addText(delta.content);
+    const curLen = fullText.length + (thinkingIdx >= 0 ? blocks[thinkingIdx].text.length : 0);
+    if (violet && curLen - lastLoopCheckLen >= 80) {
+      lastLoopCheckLen = curLen;
+      const thinkLoop = thinkingIdx >= 0 && hasRepetitionLoop(blocks[thinkingIdx].text);
+      const textLoop = hasRepetitionLoop(fullText);
+      if (thinkLoop || textLoop) {
+        loopStopped = true;
+        const note = '\n\n[Loop guard stopped this turn because the model began repeating itself. Start a fresh chat or rephrase for a clean answer.]';
+        fullText = (fullText.trimEnd() + note).trimStart();
+        if (textIdx >= 0) blocks[textIdx].text = fullText;
+        else textIdx = blocks.push({ type: 'text', text: fullText }) - 1;
+        closeThinking();
+        pushSnap();
+      }
+    }
+  };
+
+  const onEvent = anthropic ? onAnthropicEvent : onOpenAIEvent;
+
+  // Parse a complete (non-streamed) JSON reply: some servers ignore stream:true.
+  const onJsonReply = (raw) => {
+    let j;
+    try {
+      j = JSON.parse(raw);
+    } catch {
+      throw new ProviderError('malformed', `Not JSON: ${raw.slice(0, 120)}`, { phase: 'body' });
+    }
+    if (j?.error || j?.type === 'error') {
+      const e = typeof j.error === 'object' ? j.error : { message: String(j.error || 'error') };
+      throw new ProviderError(classifyProviderError({ error: e }), e.message || 'error', { phase: 'body' });
+    }
+    sawEvent = true;
+    finished = true;
+    if (anthropic && Array.isArray(j?.content)) {
+      for (const c of j.content) {
+        if (c.type === 'thinking' && c.thinking) addThinking(c.thinking);
+        if (c.type === 'text' && c.text) addText(c.text);
+        if (c.type === 'tool_use') toolCalls++;
+      }
+      if (j.usage) onAnthropicEvent({ type: 'message_start', message: { usage: j.usage } });
+      stopReason = j.stop_reason || '';
+      return;
+    }
+    const msg = j?.choices?.[0]?.message;
+    if (!msg && !j?.choices) throw new ProviderError('malformed', `Unexpected JSON: ${raw.slice(0, 120)}`, { phase: 'body' });
+    if (msg?.reasoning_content) addThinking(String(msg.reasoning_content));
+    if (Array.isArray(msg?.tool_calls) && msg.tool_calls.length) toolCalls++;
+    if (msg?.content) addText(String(msg.content));
+    stopReason = j.choices?.[0]?.finish_reason || '';
+    if (j.usage) onOpenAIEvent({ usage: j.usage });
+  };
+
+  const attempt = async (includeUsage) => {
+    await guardUrl(url, allowPrivate);
+    const s = await openTimedStream(url, { headers, body: makeBody(includeUsage), signal, allowPrivate, timeouts, label });
+    try {
+      if (!s.res.ok) {
+        const text = await s.text(16 * 1024).catch(() => '');
+        const kind = classifyProviderError({ status: s.res.status, body: text });
+        throw new ProviderError(kind, extractProviderMessage(text) || `HTTP ${s.res.status}`, { status: s.res.status, retryAfterMs: s.retryAfterMs, phase: 'status' });
+      }
+      if (s.contentType.includes('text/html')) {
+        const text = await s.text(4096).catch(() => '');
+        throw new ProviderError('malformed', extractProviderMessage(text) || 'HTML page instead of a model stream', { status: s.res.status, phase: 'body' });
+      }
+      if (s.contentType.includes('application/json') && !s.contentType.includes('event-stream')) {
+        onJsonReply(await s.text(8 * 1024 * 1024));
+        return;
+      }
+      let buf = '';
+      let firstBytes = '';
+      const handleLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line || line.startsWith(':') || line.startsWith('event:') || line.startsWith('id:') || line.startsWith('retry:')) return;
+        if (!line.startsWith('data:')) {
+          garbage++;
+          return;
+        }
+        const payload = line.slice(5).trim();
+        if (!payload) return;
+        if (payload === '[DONE]') {
+          finished = true;
+          return;
+        }
+        let ev;
+        try {
+          ev = JSON.parse(payload);
+        } catch {
+          garbage++;
+          return;
+        }
+        if (!ev || typeof ev !== 'object') {
+          garbage++;
+          return;
+        }
+        sawEvent = true;
+        onEvent(ev);
+      };
+      while (!loopStopped) {
+        const chunk = await s.next();
+        if (chunk === null) break;
+        if (firstBytes.length < 200) firstBytes += chunk.slice(0, 200 - firstBytes.length);
+        buf += chunk;
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const l of lines) {
+          handleLine(l);
+          if (loopStopped) break;
+        }
+      }
+      if (!loopStopped && buf.trim()) handleLine(buf);
+      if (loopStopped) return;
+      if (!sawEvent) {
+        const head = firstBytes.trim();
+        if (garbage || (head && head !== 'data: [DONE]')) {
+          throw new ProviderError('malformed', `Not a model stream: ${extractProviderMessage(head).slice(0, 160) || '(unreadable)'}`, { phase: 'body' });
+        }
+        throw new ProviderError('empty', 'The stream had no events', { phase: 'body' });
+      }
+    } finally {
+      s.close();
+    }
+  };
+
+  // ---- attempts with retry
+  let includeUsage = !anthropic;
+  let retries = 0;
+  for (;;) {
+    try {
+      await attempt(includeUsage);
+      break;
+    } catch (err) {
+      const aborted = err?.name === 'AbortError' || Boolean(signal?.aborted);
+      const kind = classifyException(err, { aborted });
+      const providerMessage = err instanceof ProviderError ? err.providerMessage : String(err?.message || err);
+      // A server that refuses stream_options: retry once without it (free).
+      if (kind === 'bad_request' && includeUsage && !emitted && /stream_options|include_usage/i.test(providerMessage)) {
+        includeUsage = false;
+        resetState();
+        continue;
+      }
+      const canRetry = !aborted && !emitted && retries < retryLimit && isRetryable(kind);
+      const delay = canRetry ? backoffDelay(retries + 1, err?.retryAfterMs ?? null) : null;
+      if (delay === null) {
+        closeThinking();
+        if (kind !== 'cancelled' && fullText) {
+          const note = `\n\n[stopped: ${userMessage(kind, label, model)}]`;
+          if (textIdx >= 0) blocks[textIdx].text += note;
+        }
+        estimateUsage();
+        return failedResult(conn, model, kind, providerMessage, {
+          startedAt,
+          status: err instanceof ProviderError ? err.status : 0,
+          blocks,
+          tokens,
+          partial: fullText.trim(),
+          retries,
+        });
+      }
+      retries++;
+      resetState();
+      pushSnap({ retry: { attempt: retries, delayMs: delay, errorKind: kind } });
+      try {
+        await sleepAbortable(delay, signal);
+      } catch {
+        return failedResult(conn, model, 'cancelled', '', { startedAt, blocks, tokens, retries });
+      }
+    }
+  }
+
+  function estimateUsage() {
+    if (tokens.input && tokens.output) return;
+    const produced = fullText + blocks.slice(baseBlockCount).filter((b) => b.type === 'thinking').map((b) => b.text || '').join('');
+    if (!tokens.input && (fullText || tokens.output)) {
+      tokens.input = estimateTokens(JSON.stringify(messages)) + (anthropic && systemPrompt ? estimateTokens(systemPrompt) : 0);
+      tokens.estimated = true;
+    }
+    if (!tokens.output && produced) {
+      tokens.output = estimateTokens(produced);
+      tokens.estimated = true;
+    }
+  }
+
+  closeThinking();
+  if (loopStopped) {
+    estimateUsage();
     return {
       ok: false,
-      agent: conn.id,
-      label: conn.label,
+      loopStopped: true,
+      errorKind: 'loop',
+      error: userMessage('loop', label, model),
+      agent: conn.label,
       model,
-      cwd: '',
-      output,
-      trace: partial || err.message,
+      output: fullText,
+      trace: fullText,
       blocks,
       tokens,
-      elapsedSec,
+      elapsedSec: ((Date.now() - startedAt) / 1000).toFixed(1),
       sessionId: null,
     };
   }
+  const hasThinking = thinkingIdx >= 0 && String(blocks[thinkingIdx].text || '').trim();
+  if (!probe && !fullText.trim() && !toolCalls) {
+    estimateUsage();
+    return failedResult(conn, model, 'empty', hasThinking ? 'The model only produced thinking, no answer' : `No content (stop reason: ${stopReason || 'none'})`, {
+      startedAt,
+      blocks,
+      tokens,
+      retries,
+    });
+  }
+  if (!probe && !finished) {
+    // The connection closed without the provider's end-of-reply marker:
+    // keep what arrived, but say it is incomplete.
+    const note = `\n\n[stopped: ${userMessage('network', label, model)}]`;
+    if (textIdx >= 0) blocks[textIdx].text += note;
+    estimateUsage();
+    return failedResult(conn, model, 'network', 'The stream ended before the reply finished', { startedAt, blocks, tokens, partial: fullText.trim(), retries });
+  }
+  estimateUsage();
+  const output = fullText.trim() || '(no output)';
+  return {
+    ok: true,
+    agent: conn.id,
+    label: conn.label,
+    model,
+    cwd: '',
+    output,
+    trace: output,
+    blocks,
+    tokens,
+    elapsedSec: ((Date.now() - startedAt) / 1000).toFixed(1),
+    sessionId: null,
+    ...(stopReason ? { stopReason } : {}),
+    ...(['length', 'max_tokens'].includes(stopReason) ? { incomplete: true } : {}),
+    ...(retries ? { retries } : {}),
+  };
 }
 
 export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) {
@@ -2055,7 +2489,7 @@ async function discoverSubscriptionModels(cliKey, cliHome = null) {
   return null;
 }
 
-export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliAgent = '', cliHome = null, allowPrivate } = {}) {
+export async function discoverModels({ baseUrl, apiKey = '', provider = '', kind = '', cliAgent = '', cliHome = null, allowPrivate } = {}) {
   const t0 = Date.now();
   const cliKey = String(cliAgent || provider || '').toLowerCase();
   if ((!baseUrl && ['codex', 'claude', 'grok', 'antigravity'].includes(cliKey)) || cliKey === 'antigravity') {
@@ -2085,6 +2519,7 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliA
   } catch (err) {
     return { ok: false, models: [], error: err.message, latencyMs: Date.now() - t0 };
   }
+  if (kind === 'anthropic' || provider === 'anthropic') return discoverAnthropicModels(raw, apiKey, t0);
   // 1) Try standard OpenAI-compatible /models endpoint
   const modelsUrl = raw.endsWith('/models') ? raw : `${raw}/models`;
   try {
@@ -2136,6 +2571,41 @@ export async function discoverModels({ baseUrl, apiKey = '', provider = '', cliA
     latencyMs: Date.now() - t0,
     error: `Could not list models from ${modelsUrl}`,
   };
+}
+
+// Anthropic's catalog: GET /v1/models with x-api-key + anthropic-version (not
+// Bearer), paginated with after_id. The preset base URL has no /v1.
+async function discoverAnthropicModels(raw, apiKey, t0) {
+  const root = raw.replace(/\/models$/, '').replace(/\/v1$/, '');
+  const endpoint = `${root}/v1/models`;
+  const headers = { 'anthropic-version': '2023-06-01', ...(apiKey ? { 'x-api-key': apiKey } : {}) };
+  const models = [];
+  let after = '';
+  try {
+    for (let page = 0; page < 5; page++) {
+      const res = await fetch(`${endpoint}?limit=100${after ? `&after_id=${encodeURIComponent(after)}` : ''}`, {
+        redirect: 'error',
+        headers,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        const errorKind = classifyProviderError({ status: res.status, body });
+        return { ok: false, models: [], endpoint, errorKind, latencyMs: Date.now() - t0, error: `${userMessage(errorKind, 'Anthropic')} (HTTP ${res.status}: ${extractProviderMessage(body).slice(0, 200)})` };
+      }
+      const data = await res.json().catch(() => ({}));
+      for (const m of Array.isArray(data.data) ? data.data : []) {
+        if (m?.id) models.push({ id: String(m.id), label: String(m.display_name || m.id), ownedBy: 'anthropic' });
+      }
+      if (!data.has_more || !data.last_id) break;
+      after = data.last_id;
+    }
+  } catch (err) {
+    const errorKind = classifyException(err);
+    return { ok: false, models: [], endpoint, errorKind, latencyMs: Date.now() - t0, error: `${userMessage(errorKind, 'Anthropic')} (${err.message})` };
+  }
+  if (!models.length) return { ok: false, models: [], endpoint, errorKind: 'empty', latencyMs: Date.now() - t0, error: `No models listed at ${endpoint}` };
+  return { ok: true, models, endpoint, latencyMs: Date.now() - t0 };
 }
 
 export async function scanLocalRuntimes() {
@@ -2190,48 +2660,19 @@ export async function testConnection(conn, cliHome = '/root') {
     }
   }
 
-  try {
-    const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
-    const model = conn.model || 'gpt-4.1';
-    await guardUrl(baseUrl, connAllowsPrivate(conn));
-    if (conn.kind === 'anthropic') {
-      const url = baseUrl.endsWith('/v1') ? `${baseUrl}/messages` : `${baseUrl}/v1/messages`;
-      const res = await fetch(url, {
-        redirect: 'error',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'anthropic-version': '2023-06-01',
-          ...(conn.apiKey ? { 'x-api-key': conn.apiKey } : {}),
-        },
-        signal: AbortSignal.timeout(15_000),
-        body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: 'user', content: 'Reply OK' }] }),
-      });
-      if (!res.ok) {
-        const txt = await res.text().catch(() => '');
-        return { ok: false, latencyMs: Date.now() - t0, error: `HTTP ${res.status}: ${txt.slice(0, 180)}` };
-      }
-      return { ok: true, latencyMs: Date.now() - t0, detail: `Connected (${model})` };
-    }
-
-    const url = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
-    const headers = { 'Content-Type': 'application/json' };
-    if (conn.apiKey) headers.Authorization = `Bearer ${conn.apiKey}`;
-    const res = await fetch(url, {
-      redirect: 'error',
-      method: 'POST',
-      headers,
-      signal: AbortSignal.timeout(15_000),
-      body: JSON.stringify({ model, max_tokens: 8, messages: [{ role: 'user', content: 'Reply OK' }] }),
-    });
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      return { ok: false, latencyMs: Date.now() - t0, error: `HTTP ${res.status}: ${txt.slice(0, 180)}` };
-    }
-    return { ok: true, latencyMs: Date.now() - t0, detail: `Connected (${model})` };
-  } catch (err) {
-    return { ok: false, latencyMs: Date.now() - t0, error: err.message };
-  }
+  // A real 1-token streamed call through the same transport as chat, so Test
+  // fails exactly when chat would (bad key, unknown model, HTML from a proxy,
+  // a hung server) and says which kind of failure it was.
+  const r = await streamProvider(conn, '', { probe: true });
+  const latencyMs = Date.now() - t0;
+  if (r.ok) return { ok: true, latencyMs, detail: `Connected (${r.model})` };
+  return {
+    ok: false,
+    latencyMs,
+    errorKind: r.errorKind,
+    error: r.providerMessage ? `${r.error} (${r.providerMessage.slice(0, 200)})` : r.error,
+    providerMessage: r.providerMessage,
+  };
 }
 
 export function parseDynamicPlan(raw, validIds) {

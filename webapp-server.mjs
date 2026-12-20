@@ -1333,6 +1333,8 @@ export function startWebAppServer(deps) {
             assistantMsg.text = snap.text || assistantMsg.text;
             if (snap.tokens) assistantMsg.tokens = snap.tokens;
             if (snap.sessionId) assistantMsg.sessionId = snap.sessionId;
+            if (snap.retry) assistantMsg.retrying = snap.retry;
+            else delete assistantMsg.retrying;
           }
           lc.progress.pushDelta(false);
         },
@@ -1840,6 +1842,7 @@ export function startWebAppServer(deps) {
     }
     assistantMsg.tokens = res.tokens || { input: 0, output: 0, cached: 0 };
     assistantMsg.sessionId = res.sessionId || null;
+    setErrorFields(assistantMsg, res, signal.aborted);
     assistantMsg.status = waitingApproval
       ? 'waiting_approval'
       : signal.aborted ? 'cancelled' : res.ok ? 'done' : 'error';
@@ -1852,6 +1855,25 @@ export function startWebAppServer(deps) {
     });
     assistantMsg.media = mediaPaths.map(makeMediaEntry);
     recordJob({ id: jobId, uid: user.id, agent: modeConn.label, ok: res.ok, elapsedSec: res.elapsedSec, cwd: session.cwd, at: new Date().toISOString(), logFile });
+  }
+
+  // Typed failure info from provider-errors.mjs for the UI and later turns:
+  // errorKind, the plain message, the provider's own text, and whether the
+  // reply was cut off part-way (partial text kept).
+  function setErrorFields(msg, res, aborted) {
+    delete msg.retrying;
+    if (res?.ok || aborted || !res?.errorKind) {
+      delete msg.errorKind;
+      delete msg.error;
+      delete msg.providerMessage;
+      if (res?.incomplete) msg.incomplete = true;
+      else delete msg.incomplete;
+      return;
+    }
+    msg.errorKind = res.errorKind;
+    msg.error = res.error || '';
+    if (res.providerMessage) msg.providerMessage = String(res.providerMessage).slice(0, 2000);
+    if (res.incomplete) msg.incomplete = true;
   }
 
   // One run per session. Checked and claimed synchronously (no await between
@@ -2102,9 +2124,11 @@ export function startWebAppServer(deps) {
               input: acc.input + Number(r.tokens?.input || 0),
               output: acc.output + Number(r.tokens?.output || 0),
               cached: acc.cached + Number(r.tokens?.cached || 0),
+              ...(acc.estimated || r.tokens?.estimated ? { estimated: true } : {}),
             }),
             { input: 0, output: 0, cached: 0 },
           );
+          setErrorFields(assistantMsg, results.find((r) => !r.ok) || results[results.length - 1], abortCtrl.signal.aborted);
           assistantMsg.sessionId = results[results.length - 1]?.sessionId || null;
           assistantMsg.status = abortCtrl.signal.aborted
             ? 'cancelled'
@@ -2550,6 +2574,7 @@ export function startWebAppServer(deps) {
         let baseUrl = String(body.baseUrl || '').trim();
         let provider = String(body.provider || '').trim();
         let cliAgent = String(body.cliAgent || '').trim();
+        let kind = String(body.kind || '').trim();
         if (body.connectionId) {
           const prof = runtimeProfile(user);
           const existing = prof.connections.find((c) => c.id === body.connectionId);
@@ -2560,12 +2585,14 @@ export function startWebAppServer(deps) {
             if (!baseUrl && existing.baseUrl) baseUrl = existing.baseUrl;
             if (!provider && existing.provider) provider = existing.provider;
             if (!cliAgent && existing.cliAgent) cliAgent = existing.cliAgent;
+            if (!kind && existing.kind) kind = existing.kind;
           }
         }
         const resModels = await discoverModels({
           baseUrl,
           apiKey,
           provider,
+          kind,
           cliAgent,
           cliHome: user.cliHome,
           allowPrivate: allowPrivateFor(user, { provider }),
