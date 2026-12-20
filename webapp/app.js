@@ -3983,6 +3983,7 @@ function bindEvents() {
   let sessionArtifacts = [];
   let activeArtifactIdx = 0;
   let artifactViewMode = 'code';
+  let artifactPreviewHtml = '';
   const EXT_MAP = { html: 'html', htm: 'html', svg: 'svg', js: 'js', javascript: 'js', ts: 'ts', py: 'py', python: 'py', css: 'css', json: 'json', md: 'md', markdown: 'md', bash: 'sh', sh: 'sh', rs: 'rs', sql: 'sql' };
 
   function renderArtifactPane() {
@@ -4025,9 +4026,9 @@ function bindEvents() {
     if (artifactViewMode === 'preview' && canPreview) {
       codeWrap.hidden = true;
       frame.hidden = false;
-      frame.srcdoc = art.lang === 'svg'
+      showArtifactPreview(frame, art.lang === 'svg'
         ? `<!doctype html><html><body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#110d19">${art.code}</body></html>`
-        : art.code;
+        : art.code);
     } else {
       frame.hidden = true;
       codeWrap.hidden = false;
@@ -4035,6 +4036,22 @@ function bindEvents() {
       $('artifact-gutter').textContent = lines.map((_, i) => i + 1).join('\n');
       $('artifact-code').innerHTML = highlightCode(art.code, art.lang);
     }
+  }
+
+  // The preview runs in /artifact-frame.html inside a sandboxed iframe
+  // (allow-scripts only, so an opaque origin). It has its own CSP that lets
+  // artifact HTML run inline scripts, which the app's strict CSP would block
+  // in a srcdoc frame. The HTML is handed over by postMessage once the frame
+  // says it is ready.
+  window.addEventListener('message', (e) => {
+    const frame = $('artifact-frame');
+    if (!frame || e.source !== frame.contentWindow || e.data?.type !== 'virelia-artifact-ready') return;
+    frame.contentWindow.postMessage({ type: 'virelia-artifact', html: artifactPreviewHtml }, '*');
+  });
+  function showArtifactPreview(frame, html) {
+    artifactPreviewHtml = html;
+    frame.removeAttribute('srcdoc');
+    frame.src = `/artifact-frame.html?r=${Date.now()}`;
   }
 
   window.refreshArtifactsFromSession = function refreshArtifactsFromSession() {

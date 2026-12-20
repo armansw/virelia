@@ -267,6 +267,53 @@ function readRawBody(req, maxBytes = 32 * 1024 * 1024) {
   });
 }
 
+// Content-Security-Policy for the app shell. No inline scripts or handlers
+// exist in index.html/app.js; style attributes are used widely, so inline
+// styles stay allowed. Telegram's Mini App script and Google Fonts are the
+// only third-party origins. frame-ancestors allows Telegram's web client,
+// which embeds the Mini App; any other site framing the app is refused
+// (clickjacking of approval buttons). The local Violet hub (8080) is framed
+// only for the one-off chat import.
+export const APP_CSP = [
+  "default-src 'self'",
+  "script-src 'self' https://telegram.org",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com data:",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "connect-src 'self'",
+  "frame-src 'self' http://127.0.0.1:8080",
+  "worker-src 'self'",
+  "manifest-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
+].join('; ');
+
+// The artifact preview page runs model-written HTML in a sandboxed iframe
+// (opaque origin). It may run inline scripts and load public assets, but can
+// only be framed by the app itself.
+export const ARTIFACT_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval' https:",
+  "style-src 'unsafe-inline' https:",
+  "img-src data: blob: https:",
+  "font-src data: https:",
+  "media-src data: blob: https:",
+  "connect-src https:",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
+
+function htmlSecurityHeaders(rel) {
+  return {
+    'Content-Security-Policy': rel === 'artifact-frame.html' ? ARTIFACT_CSP : APP_CSP,
+    'Permissions-Policy': 'camera=(), geolocation=(), payment=(), usb=(), microphone=(self)',
+  };
+}
+
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -1986,6 +2033,9 @@ export function startWebAppServer(deps) {
 
   const server = createServer(async (req, res) => {
     try {
+      // Baseline headers on every response.
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
       const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
       const pathname = urlObj.pathname;
 
@@ -2005,6 +2055,7 @@ export function startWebAppServer(deps) {
           res.writeHead(200, {
             'Content-Type': mimeForFile(full),
             'Cache-Control': rel === 'index.html' ? 'no-cache' : 'public, max-age=300',
+            ...(rel.endsWith('.html') ? htmlSecurityHeaders(rel) : {}),
           });
           if (req.method === 'HEAD') return res.end();
           if (rel === 'index.html' && process.env.VIRELIA_VIOLET === '1') {
