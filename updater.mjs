@@ -443,6 +443,8 @@ export function createUpdater({
 
   let checking = null;
   function checkNow() {
+    // VIRELIA_UPDATE_CHECK=0 means no requests at all, not even on demand.
+    if (envDisabled) return Promise.reject(refusal('Update checks are turned off on the server (VIRELIA_UPDATE_CHECK=0).'));
     if (checking) return checking;
     checking = (async () => {
       const prev = state.lastCheck || {};

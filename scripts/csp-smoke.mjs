@@ -108,6 +108,23 @@ function seedChat(dataDir) {
   return session.id;
 }
 
+// A known newer release with hostile notes, so the update notice renders
+// (and must show the markup as text). Update checks stay off: no network.
+const HOSTILE_NOTES = '<img src=x onerror="window.__updXss=1"> **bold** <script>window.__updXss=1</script>';
+function seedUpdate(dataDir) {
+  const latest = {
+    tag: 'v9.9.9',
+    version: '9.9.9',
+    name: 'Virelia v9.9.9',
+    notes: HOSTILE_NOTES,
+    htmlUrl: 'https://github.com/armansw/virelia/releases/tag/v9.9.9',
+    publishedAt: '2026-12-01T10:00:00.000Z',
+    assets: [],
+  };
+  const state = { settings: { enabled: true, intervalHours: 6 }, dismissals: {}, cache: {}, lastCheck: { at: new Date().toISOString(), ok: true, error: null, latest, compare: null, commit: '' } };
+  writeFileSync(join(dataDir, 'update-state.json'), JSON.stringify(state), { mode: 0o600 });
+}
+
 async function main() {
   const playwright = loadPlaywright();
   if (!playwright) {
@@ -121,6 +138,7 @@ async function main() {
   mkdirSync(home, { recursive: true });
   mkdirSync(join(dataDir, 'workspace'), { recursive: true });
   const sessionId = seedChat(dataDir);
+  seedUpdate(dataDir);
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const env = {
@@ -131,6 +149,7 @@ async function main() {
     WEBAPP_PORT: String(port),
     WEBAPP_HOST: '127.0.0.1',
     WEBAPP_URL: base,
+    VIRELIA_UPDATE_CHECK: '0',
   };
   const server = spawn(process.execPath, [join(root, 'telegram-bot.mjs')], { cwd: tmp, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let serverLog = '';
@@ -200,11 +219,34 @@ async function main() {
       if (!caught.length || ran) problems.push('self-test: an injected inline script was not blocked and reported');
       console.log(`  ${caught.length && !ran ? 'ok  ' : 'FAIL'} violation detector (inline script blocked)`);
     }
+    await step('update notice shows release notes as text', async () => {
+      const card = page.locator('#update-banner .update-card').first();
+      await card.waitFor({ state: 'visible', timeout: 10_000 });
+      const title = await card.locator('.update-title').textContent();
+      if (title !== 'Virelia 9.9.9 is available') problems.push(`update notice title: ${title}`);
+      await card.locator('summary').click();
+      const notes = await card.locator('.update-pre').first().textContent();
+      if (notes !== HOSTILE_NOTES) problems.push('update notes were not shown verbatim as text');
+      if ((await page.locator('#update-banner img, #update-banner script').count()) || (await page.evaluate(() => window.__updXss))) {
+        problems.push('update notes were rendered as HTML');
+      }
+      await card.getByRole('button', { name: 'How to update' }).click();
+      await card.locator('.update-howto .update-pre').waitFor({ state: 'visible' });
+      await card.getByRole('button', { name: 'Later' }).click();
+      await page.locator('#update-banner').waitFor({ state: 'hidden', timeout: 5000 });
+    });
     for (const view of ['code', 'connections', 'settings', 'chat']) {
       await step(`open ${view}`, async () => {
         await page.locator(`.side-nav-item[data-view="${view}"]`).click();
       });
     }
+    await step('open Settings > About', async () => {
+      await page.locator('.side-nav-item[data-view="settings"]').click();
+      await page.locator('.seg-tab[data-stab="about"]').click();
+      await page.locator('#about-version').filter({ hasText: 'Version 1.' }).waitFor({ timeout: 5000 });
+      await page.locator('#about-update-settings').waitFor({ state: 'visible' });
+      await page.locator('.side-nav-item[data-view="chat"]').click();
+    });
     await step('open the seeded chat', async () => {
       await page.locator(`[data-session-id="${sessionId}"]`).first().click();
     });

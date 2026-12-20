@@ -231,6 +231,7 @@ test('updater: checks, availability, settings and snooze/skip persist', async ()
     u.setSettings({ enabled: true });
     assert.equal(u.status(admin).enabled, false);
     assert.equal(u.status(admin).envDisabled, true);
+    await assert.rejects(u.checkNow(), /VIRELIA_UPDATE_CHECK=0/);
 
     // An invalid "latest" (e.g. the rolling latest-apps release) falls back to the list.
     latestTag = 'latest-apps';

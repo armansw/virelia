@@ -167,6 +167,9 @@
 
       <div class="workspace-sheet">
 
+      <!-- Update notice (filled by app.js with text-only DOM) -->
+      <div id="update-banner" class="update-banner" role="region" aria-label="Update available" hidden></div>
+
       <!-- Auth / Invite Gate -->
       <div id="auth-gate" class="auth-gate" hidden>
         <div class="auth-box">
@@ -613,6 +616,7 @@
               <button class="seg-tab" data-stab="schedules" type="button" role="tab">Schedules</button>
               <button id="stab-admin" class="seg-tab" data-stab="admin" type="button" role="tab" hidden>Access</button>
               <button class="seg-tab" data-stab="account" type="button" role="tab">Account</button>
+              <button class="seg-tab" data-stab="about" type="button" role="tab">About</button>
             </div>
           </div>
 
@@ -764,6 +768,46 @@
                 <button id="btn-sign-out" class="btn btn-secondary" type="button">Sign out</button>
                 <button id="btn-sign-out-all" class="btn btn-danger" type="button">Sign out everywhere</button>
               </div>
+            </div>
+          </div>
+
+          <!-- Sub-tab: About & updates -->
+          <div id="spanel-about" class="settings-panel" hidden>
+            <div class="panel-section">
+              <div class="section-head-row">
+                <div>
+                  <h3>Virelia</h3>
+                  <p id="about-version" class="panel-sub">Version …</p>
+                </div>
+                <button id="btn-update-check" class="btn btn-secondary" type="button" hidden>Check for updates</button>
+              </div>
+              <div id="about-update-status" class="stack-list"></div>
+            </div>
+            <div id="about-update-settings" class="panel-section" hidden>
+              <h3>Updates</h3>
+              <label class="worker-check">
+                <div class="worker-check-left">
+                  <div>
+                    <div class="picker-option-title">Check for new versions</div>
+                    <div class="picker-option-sub">Asks GitHub for the latest Virelia release. Nothing about you or this server is sent.</div>
+                  </div>
+                </div>
+                <span class="switch">
+                  <input type="checkbox" id="upd-enabled" checked />
+                  <span class="switch-track"></span>
+                </span>
+              </label>
+              <label class="field">
+                <span>Check every</span>
+                <select id="upd-interval">
+                  <option value="1">Hour</option>
+                  <option value="6">6 hours</option>
+                  <option value="12">12 hours</option>
+                  <option value="24">Day</option>
+                  <option value="168">Week</option>
+                </select>
+              </label>
+              <p id="upd-env-note" class="panel-sub" hidden>Update checks are turned off on the server (VIRELIA_UPDATE_CHECK=0).</p>
             </div>
           </div>
 
