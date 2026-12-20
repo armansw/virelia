@@ -337,6 +337,11 @@ export function clientError(err, fallbackStatus = 500) {
   return { status: status >= 500 ? status : 500, body: { error: `Internal error (ref ${ref})` } };
 }
 
+/** Escape text for Telegram's parse_mode: HTML (unescaped '<' makes Telegram reject the whole message). */
+export function tgEsc(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
@@ -1318,7 +1323,7 @@ export function startWebAppServer(deps) {
     lc.progress.saveCheckpoint(`approval-${st.step + 1}`);
     broadcast(user.id, 'approvals_updated', listApprovalsForUser(user));
     if (onNotifyTelegram && lc.profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
-      onNotifyTelegram(Number(user.id), `⚠️ <b>Approval needed</b> in "${session.title}"\n<code>${summary.slice(0, 140)}</code>`).catch(() => {});
+      onNotifyTelegram(Number(user.id), `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n<code>${tgEsc(summary.slice(0, 140))}</code>`).catch(() => {});
     }
   }
 
@@ -1642,7 +1647,7 @@ export function startWebAppServer(deps) {
       if (onNotifyTelegram && profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
         onNotifyTelegram(
           Number(user.id),
-          `⚠️ <b>Approval needed</b> in "${session.title}"\n${modeConn.label} was blocked from one action. Open Virelia to review it; allowing it needs your confirmation.`,
+          `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n${tgEsc(modeConn.label)} was blocked from one action. Open Virelia to review it; allowing it needs your confirmation.`,
         ).catch(() => {});
       }
     } else if (signal.aborted) {
@@ -1752,7 +1757,7 @@ export function startWebAppServer(deps) {
       broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
       broadcast(user.id, 'approvals_updated', listApprovalsForUser(user));
       if (onNotifyTelegram && profile.orchestrator?.notifyTelegramLongJobs !== false && /^\d+$/.test(String(user.id))) {
-        onNotifyTelegram(Number(user.id), `⚠️ <b>Approval needed</b> in "${session.title}"\n<code>${promptText.slice(0, 140)}</code>`).catch(() => {});
+        onNotifyTelegram(Number(user.id), `⚠️ <b>Approval needed</b> in "${tgEsc(session.title)}"\n<code>${tgEsc(promptText.slice(0, 140))}</code>`).catch(() => {});
       }
       return { userMsg, assistantMsg };
     }
@@ -2045,7 +2050,7 @@ export function startWebAppServer(deps) {
           const snippet = String(assistantMsg.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
           onNotifyTelegram(
             Number(user.id),
-            `${icon} <b>${assistantMsg.agent || 'Orchestrator'}</b> finished in "${session.title}" (${assistantMsg.elapsedSec}s)\n${snippet}`,
+            `${icon} <b>${tgEsc(assistantMsg.agent || 'Orchestrator')}</b> finished in "${tgEsc(session.title)}" (${tgEsc(assistantMsg.elapsedSec)}s)\n${tgEsc(snippet)}`,
           ).catch(() => {});
         }
       }

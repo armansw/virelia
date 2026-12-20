@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { clientError } from '../webapp-server.mjs';
 import { bootServer } from './_server.mjs';
@@ -31,5 +32,20 @@ test('malformed JSON gets a clean 400', async () => {
     assert.equal(r.data.error, 'Invalid JSON body');
   } finally {
     await srv.close();
+  }
+});
+
+test('Telegram notifications escape user and model text', async () => {
+  const { tgEsc } = await import('../webapp-server.mjs');
+  assert.equal(tgEsc('if a < b && c > d'), 'if a &lt; b &amp;&amp; c &gt; d');
+  // Every interpolation in a notification template goes through tgEsc.
+  const src = readFileSync(new URL('../webapp-server.mjs', import.meta.url), 'utf8');
+  const calls = [...src.matchAll(/onNotifyTelegram\(\s*Number\(user\.id\),\s*(`[^`]*`)/g)].map((m) => m[1]);
+  assert.ok(calls.length >= 3);
+  for (const tpl of calls) {
+    for (const [, expr] of tpl.matchAll(/\$\{([^}]*)\}/g)) {
+      if (expr.trim() === 'icon') continue;
+      assert.match(expr, /^tgEsc\(/, `unescaped interpolation: ${expr}`);
+    }
   }
 });
