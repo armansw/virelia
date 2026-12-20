@@ -34,11 +34,18 @@ test('VIOLET lists profiles, switches once and keeps long history intact', async
 });
 test('busy provider cannot be unloaded for another model', async t => {
   const mock=t.mock.method(globalThis,'fetch',async ()=>Response.json({active:models[0].id,models,busy:true}));
-  await assert.rejects(runApiProvider(profiles[2],'Test'),/busy/);
+  // A busy hub is a normal failed result (errorKind busy), not a throw, so
+  // Auto can fall back and a council keeps the other members' answers.
+  const r = await runApiProvider(profiles[2],'Test');
+  assert.equal(r.ok,false);
+  assert.equal(r.errorKind,'busy');
+  assert.match(r.providerMessage,/busy/);
   assert.equal(mock.mock.callCount(),1);
 });
 test('VIOLET requests stay on loopback', async () => {
-  await assert.rejects(runApiProvider({...profiles[0],baseUrl:'https://example.org'},'Test'),/local hub/);
+  const r = await runApiProvider({...profiles[0],baseUrl:'https://example.org'},'Test');
+  assert.equal(r.ok,false);
+  assert.match(r.providerMessage,/local hub/);
 });
 test('aborting a streaming VIOLET reply preserves partial text and thinking trace', async t => {
   const conn = profiles[0];

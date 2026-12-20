@@ -3390,6 +3390,7 @@ function bindEvents() {
         json: {
           baseUrl,
           apiKey: $('conn-apikey').value.trim(),
+          kind: $('conn-kind')?.value || undefined,
           connectionId: $('conn-edit-id').value.trim() || undefined,
         },
       });
