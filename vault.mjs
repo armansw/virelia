@@ -445,6 +445,11 @@ export function defaultOrchestratorConfig(connections) {
     strategy: 'auto',
     budgetProfile: 'eco',
     skipPlannerOnSimple: true,
+    // Most steps (workers) one Auto plan may use, 1-6; cheaper budget
+    // profiles lower it further (eco 3, always fast 2).
+    maxSteps: 4,
+    // Optional tier per custom pipeline step ('fast' | 'balanced' | 'deep' | '' = the task's tier).
+    pipelineTiers: [],
     maxSessionTokens: 0,
     // Tokens per day across all chats (UTC day); 0 = no daily cap.
     maxDailyTokens: 0,
@@ -1060,6 +1065,10 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     if (['auto', 'parallel', 'pipeline'].includes(patch.strategy)) o.strategy = patch.strategy;
     if (['eco', 'always_fast', 'balanced', 'deep'].includes(patch.budgetProfile)) o.budgetProfile = patch.budgetProfile;
     if (typeof patch.skipPlannerOnSimple === 'boolean') o.skipPlannerOnSimple = patch.skipPlannerOnSimple;
+    if (typeof patch.maxSteps === 'number' && Number.isFinite(patch.maxSteps)) o.maxSteps = Math.max(1, Math.min(6, Math.round(patch.maxSteps)));
+    if (Array.isArray(patch.pipelineTiers)) {
+      o.pipelineTiers = patch.pipelineTiers.slice(0, 6).map((t) => (['fast', 'balanced', 'deep'].includes(t) ? t : ''));
+    }
     if (typeof patch.maxSessionTokens === 'number' && Number.isFinite(patch.maxSessionTokens)) {
       o.maxSessionTokens = Math.max(0, Math.min(10_000_000, Math.floor(patch.maxSessionTokens)));
     }

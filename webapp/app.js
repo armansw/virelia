@@ -432,7 +432,14 @@ function renderBlockHtml(msgId, idx, b) {
     return `<div class="step-divider" title="Models get a summary of these turns instead of the full messages."><span>${range} summarised ${how} · ${b.verbatimTurns || 0} recent turn${b.verbatimTurns === 1 ? '' : 's'} sent in full</span></div>`;
   }
   if (b.type === 'step') {
-    return `<div class="step-divider"><span>${b.ok ? '✓' : '!'} ${esc(b.agent)}${b.model && b.model !== b.agent ? ` (${esc(b.model)})` : ''} · ${esc(b.elapsedSec)}s</span></div>`;
+    // Auto: a member that failed or was left out, with the reason.
+    if (b.skipped) {
+      const then = b.replacedBy ? ` → ${esc(b.replacedBy)}` : '';
+      return `<div class="step-divider" title="${esc(b.reason || '')}"><span>✕ ${esc(b.agent)} skipped (${esc(b.errorKind || 'error')})${then}</span></div>`;
+    }
+    const role = b.role ? `${esc(b.role)}: ` : '';
+    const tok = b.role && b.tokens ? ` · ${Number(b.tokens.input || 0) + Number(b.tokens.output || 0)} tokens` : '';
+    return `<div class="step-divider"><span>${b.ok ? '✓' : '!'} ${role}${esc(b.agent)}${b.model && b.model !== b.agent ? ` (${esc(b.model)})` : ''} · ${esc(b.elapsedSec)}s${tok}</span></div>`;
   }
   if (b.type === 'sources') {
     const isRunning = b.status === 'running';
@@ -1347,6 +1354,7 @@ function renderOrchestratorView() {
   });
 
   if ($('orch-budget')) $('orch-budget').value = orch.budgetProfile || 'eco';
+  if ($('orch-max-steps')) $('orch-max-steps').value = String(orch.maxSteps || 4);
   // Selects with preset values: keep a value set elsewhere (API, older UI).
   const setSelect = (id, value, label) => {
     const el = $(id);
@@ -4011,6 +4019,7 @@ function bindEvents() {
     const strategy = document.querySelector('input[name="orch-strategy"]:checked')?.value || 'auto';
     const budgetProfile = $('orch-budget')?.value || 'eco';
     const skipPlannerOnSimple = Boolean($('orch-skip-planner')?.checked);
+    const maxSteps = Number($('orch-max-steps')?.value || 4);
     const notifyTelegramLongJobs = Boolean($('orch-notify-tg')?.checked);
     const maxSessionTokens = Number($('orch-token-cap')?.value || 0);
     const maxDailyTokens = Number($('orch-daily-cap')?.value || 0);
@@ -4036,6 +4045,7 @@ function bindEvents() {
           strategy,
           budgetProfile,
           skipPlannerOnSimple,
+          maxSteps,
           notifyTelegramLongJobs,
           maxSessionTokens,
           maxDailyTokens,

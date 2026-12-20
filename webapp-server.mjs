@@ -25,6 +25,7 @@ import {
   bootstrapServer,
   checkCliAuthStatus,
   checkStatus,
+  cliConnectionStatus,
   classifyTaskComplexity,
   DEFAULT_CWD,
   disconnectCliAuth,
@@ -49,6 +50,7 @@ import { createUpdater } from './updater.mjs';
 import { contextWindowFor, eligibleHistory, foldIntoSummary, historyBudget, historyTokens, planFold } from './context.mjs';
 import { estimateTokens } from './provider-errors.mjs';
 import { createUsageLog, makeRecord, priceFor, PRICES_AS_OF, summarizeUsage } from './usage.mjs';
+import { connectionHealth } from './health.mjs';
 import { ensureMemberDirs, ensureMemberRoot, isIsolatedHome, memberIsolation, privateDirProblems, setMemberIsolation } from './isolation.mjs';
 import {
   createVaultManager,
@@ -1294,16 +1296,24 @@ export function startWebAppServer(deps) {
     return profile.connections.map((c) => {
       const safe = vault.sanitizeConnectionForClient(c);
       if (personal(user) && bridgeKey(c)) safe.apiKeyMasked = '';
+      // Auto's circuit breaker for this connection (health.mjs).
+      const health = connectionHealth.snapshot(String(user.id), c.id);
       if (c.kind === 'cli') {
-        const auth = checkCliAuthStatus(c.cliAgent, user.cliHome);
+        // not_installed | signed_out | signed_in, each with its own sentence.
+        const st = cliConnectionStatus(c.cliAgent, user.cliHome);
         const login = getCliDeviceLoginState(user.id, c.cliAgent, user.cliHome);
-        return { ...safe, sharedLogin:personal(user), connected: auth.connected, statusDetail: auth.detail, login };
+        return { ...safe, sharedLogin:personal(user), connected: st.connected, installed: st.installed, signedIn: st.signedIn, status: st.state, statusDetail: st.detail, login, health };
+      }
+      if (c.provider === 'antigravity' && /^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(String(c.baseUrl || ''))) {
+        const st = cliConnectionStatus('antigravity', user.cliHome, { conn: c });
+        return { ...safe, connected: st.connected, installed: st.installed, signedIn: st.signedIn, status: st.state, statusDetail: c.keyDropped || st.detail, health };
       }
       const noKeyNeeded = c.category === 'local' || LOCAL_PROVIDERS.has(c.provider) || c.provider === 'custom';
       return {
         ...safe,
         connected: Boolean(c.baseUrl && c.model && (c.apiKey || noKeyNeeded)),
         statusDetail: c.keyDropped || (c.model ? `${c.model} · ${c.baseUrl}` : 'Configure base URL & model'),
+        health,
       };
     });
   }
@@ -2070,7 +2080,7 @@ export function startWebAppServer(deps) {
     activeRuns.set(runKey, entry);
   }
 
-  async function runSessionTurn(user, session, promptText, { isShell = false, attachments = [], forceTier = null, thinking = 'auto', webSearch = 'auto' } = {}) {
+  async function runSessionTurn(user, session, promptText, { isShell = false, attachments = [], forceTier = null, thinking = 'auto', webSearch = 'auto', origin = 'web' } = {}) {
     if (activeRuns.has(`${user.id}:${session.id}`)) {
       throw Object.assign(new Error('Session is already running a turn'), { status: 409 });
     }
@@ -2180,7 +2190,7 @@ export function startWebAppServer(deps) {
     broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
     broadcast(user.id, 'job_started', { jobId, sessionId: session.id, agent: assistantMsg.agent, cwd: session.cwd });
 
-    (async () => {
+    const done = (async () => {
       const startedAt = Date.now();
       const progress = makeTurnProgress(user.id, session, assistantMsg, abortCtrl.signal, startedAt);
       const { saveCheckpoint, pushDelta } = progress;
@@ -2258,7 +2268,7 @@ export function startWebAppServer(deps) {
               // Proceed without web context if search fails
             }
           }
-          const { plan, results, final, sessions, lastWorkerId } = await orchestrateDynamic(orchPrompt, session.cwd, {
+          const { plan, results, final, sessions, lastWorkerId, skipped = [], overhead = [] } = await orchestrateDynamic(orchPrompt, session.cwd, {
             connections: profile.connections,
             orchestrator: orchCfg,
             history: historyForApi,
@@ -2272,6 +2282,8 @@ export function startWebAppServer(deps) {
             signal: abortCtrl.signal,
             ...hooks,
             cacheKey,
+            // Circuit breaker state is per account (health.mjs).
+            healthScope: String(user.id),
             onPlan: (p) => {
               assistantMsg.plan = p;
               pushDelta(true);
@@ -2296,15 +2308,23 @@ export function startWebAppServer(deps) {
           assistantMsg.agent = results.map((r) => r.label || r.agent).join(' + ') || 'Orchestrator';
           assistantMsg.model = results[results.length - 1]?.model || assistantMsg.agent;
           assistantMsg.text = abortCtrl.signal.aborted ? (final || assistantMsg.text || '') : final;
+          // Steps: planner, each worker's answer, members that failed or were
+          // left out (with the reason), and the synthesis call.
+          const overheadStep = (o) => ({ type: 'step', role: o.role, agent: o.label, model: o.model, ok: o.ok, elapsedSec: o.elapsedSec, tokens: o.tokens });
+          const showSteps = results.length > 1 || skipped.length > 0 || overhead.length > 0;
           assistantMsg.blocks = [
             ...orchBlocks,
+            ...overhead.filter((o) => o.role === 'planner').map(overheadStep),
             ...results.flatMap((r) =>
-              results.length > 1
+              showSteps
                 ? [{ type: 'step', agent: r.label || r.agent, model: r.model, ok: r.ok, elapsedSec: r.elapsedSec }, ...(r.blocks || [])]
                 : r.blocks || [],
             ),
+            ...skipped.map((k) => ({ type: 'step', skipped: true, ok: false, agent: k.label, errorKind: k.errorKind, reason: k.error, replacedBy: k.replacedBy || '' })),
+            ...overhead.filter((o) => o.role !== 'planner').map(overheadStep),
           ];
-          assistantMsg.tokens = results.reduce(
+          // Planner and synthesis tokens count towards the turn too.
+          assistantMsg.tokens = [...results, ...overhead].reduce(
             (acc, r) => ({
               input: acc.input + Number(r.tokens?.input || 0),
               output: acc.output + Number(r.tokens?.output || 0),
@@ -2323,7 +2343,8 @@ export function startWebAppServer(deps) {
                 ? 'done'
                 : 'error';
           const fullTrace = results.map((r) => `=== ${r.label || r.agent} (${r.ok ? 'ok' : 'err'}, ${r.elapsedSec}s) ===\n${r.trace || r.output}`).join('\n\n');
-          const logFile = saveJobLog(jobId, `Plan: ${JSON.stringify(plan)}\n\n${fullTrace}\n\n=== FINAL ===\n${final}`);
+          const skippedLog = skipped.length ? `\n\nSkipped: ${JSON.stringify(skipped)}` : '';
+          const logFile = saveJobLog(jobId, `Plan: ${JSON.stringify(plan)}${skippedLog}\n\n${fullTrace}\n\n=== FINAL ===\n${final}`);
           const mediaPaths = extractMediaPaths(`${final}\n${fullTrace}`, {
             cwd: session.cwd,
             sessionIds: [...results.map((r) => r.sessionId), session.agentSessions?.grok].filter(Boolean),
@@ -2448,6 +2469,7 @@ export function startWebAppServer(deps) {
         broadcast(user.id, 'job_finished', { jobId, sessionId: session.id, status: assistantMsg.status });
         if (
           onNotifyTelegram &&
+          origin !== 'telegram' &&
           elapsedMs >= 15_000 &&
           profile.orchestrator?.notifyTelegramLongJobs !== false &&
           /^\d+$/.test(String(user.id))
@@ -2462,7 +2484,37 @@ export function startWebAppServer(deps) {
       }
     })();
 
-    return { userMsg, assistantMsg };
+    return { userMsg, assistantMsg, done };
+  }
+
+  // Telegram's Auto mode runs through the same engine as the web app: an
+  // owner chat (one per Telegram chat/topic, shown in the web app as well)
+  // whose turn is a normal Auto turn, so it gets the same planner, fallback,
+  // circuit breaker, budgeted history, usage records and token caps.
+  //   onStart(assistantMsg)  the live message object, for progress cards
+  // Resolves with {sessionId, message} when the turn has finished.
+  async function runTelegramAuto({ sessionId = '', title = 'Telegram', text, cwd, readOnly = false, thinking = 'auto', signal, onStart } = {}) {
+    const owner = vault.getUser(effectiveAdminId);
+    if (!owner) throw new Error('Owner account not found');
+    let session = sessionId ? getSessionForUser(owner.id, sessionId) : null;
+    if (!session) session = createSessionForUser(owner, { kind: 'chat', title, mode: 'auto', cwd, readOnly });
+    session.mode = 'auto';
+    session.readOnly = Boolean(readOnly);
+    if (cwd && cwd !== session.cwd && isPathAllowedForUser(owner, cwd) && existsSync(cwd)) session.cwd = cwd;
+    const { assistantMsg, done } = await runSessionTurn(owner, session, String(text || ''), { thinking, origin: 'telegram' });
+    const runKey = `${owner.id}:${session.id}`;
+    const onAbort = () => activeRuns.get(runKey)?.abort.abort();
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (onStart) onStart(assistantMsg);
+    try {
+      await done;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+    return { sessionId: session.id, message: assistantMsg };
   }
 
   const server = createServer(async (req, res) => {
@@ -2888,6 +2940,8 @@ export function startWebAppServer(deps) {
         if (req.method === 'PATCH') {
           const body = await readJsonBody(req);
           const { connection } = vault.upsertConnection(user.id, { ...body, id: connId });
+          // A changed key, model or URL deserves a fresh chance in Auto.
+          connectionHealth.reset(String(user.id), connId);
           return sendJson(res, 200, {
             connection: vault.sanitizeConnectionForClient(connection),
             connections: enrichedConnections(user),
@@ -2914,6 +2968,7 @@ export function startWebAppServer(deps) {
 
         if (action === 'test' && req.method === 'POST') {
           const result = await testConnection(conn, user.cliHome);
+          if (result.ok) connectionHealth.reset(String(user.id), connId);
           return sendJson(res, 200, result);
         }
         if (personal(user)) return sendJson(res, 403, {error:'Manage account sign-in through the installed CLI.'});
@@ -3385,7 +3440,7 @@ export function startWebAppServer(deps) {
       }
 
       if (req.method === 'GET' && pathname === '/api/status') {
-        const agents = await checkStatus();
+        const agents = await checkStatus(user.cliHome);
         return sendJson(res, 200, {
           agents,
           connections: enrichedConnections(user),
@@ -3507,6 +3562,7 @@ export function startWebAppServer(deps) {
     issueLoginLink: (baseUrl, uid = allowedUserId, ttlSec = 15 * 60) =>
       `${baseUrl.replace(/\/+$/, '')}/#login=${encodeURIComponent(auth.issueLoginTicket(uid, ttlSec))}`,
     flushHistory: flushStores,
+    runTelegramAuto,
     close: () => {
       for (const run of activeRuns.values()) run.abort.abort();
       clearInterval(evictTimer);
