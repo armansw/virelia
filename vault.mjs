@@ -837,6 +837,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
           orchestrator: { ...defaultOrchestratorConfig(normalizedConns), ...dec.orchestrator },
           servers,
           pushSubscriptions: Array.isArray(dec.pushSubscriptions) ? dec.pushSubscriptions : [],
+          ...(dec.notifyHooks && typeof dec.notifyHooks === 'object' ? { notifyHooks: dec.notifyHooks } : {}),
         };
       }
       // Decrypted but structurally unusable: keep a copy before resetting.
@@ -1250,8 +1251,44 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     saveUserProfile(userId, profile);
   }
 
+  // ---- ntfy / webhook notification hooks (notify-hooks.mjs), stored with
+  // the encrypted profile. Tokens and secrets never leave the server.
+  function getNotifyHooks(userId) {
+    const h = getUserProfile(userId).notifyHooks;
+    return h && typeof h === 'object' ? h : {};
+  }
+  /**
+   * patch: {ntfy?: {url, token?, allowPrivate?} | null, webhook?: {url, secret?, allowPrivate?} | null}.
+   * An empty url or null removes the hook; an omitted token/secret keeps the
+   * saved one, '' clears it. URL checks are the caller's (they need DNS).
+   */
+  function setNotifyHooks(userId, patch = {}) {
+    const profile = getUserProfile(userId);
+    const hooks = { ...(profile.notifyHooks || {}) };
+    for (const kind of ['ntfy', 'webhook']) {
+      if (!(kind in patch)) continue;
+      const p = patch[kind];
+      if (!p || !String(p.url || '').trim()) {
+        delete hooks[kind];
+        continue;
+      }
+      const prev = hooks[kind] || {};
+      const secretKey = kind === 'ntfy' ? 'token' : 'secret';
+      const next = { url: String(p.url).trim().slice(0, 500), allowPrivate: p.allowPrivate === true };
+      const secret = typeof p[secretKey] === 'string' ? p[secretKey].trim() : prev.url ? prev[secretKey] || '' : '';
+      if (/[\r\n]/.test(secret)) throw Object.assign(new Error('The token must be one line.'), { status: 400 });
+      if (secret) next[secretKey] = secret.slice(0, 300);
+      hooks[kind] = next;
+    }
+    profile.notifyHooks = hooks;
+    saveUserProfile(userId, profile);
+    return hooks;
+  }
+
   return {
     listPushSubscriptions,
+    getNotifyHooks,
+    setNotifyHooks,
     addPushSubscription,
     removePushSubscription,
     touchPushSubscription,

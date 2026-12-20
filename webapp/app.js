@@ -3240,7 +3240,67 @@ function renderNotificationsPanel() {
         (thisOn && pushSupported() ? `<button id="btn-notify-disable" class="btn btn-secondary btn-sm" type="button">Turn off</button>` : '') +
         `<button id="btn-notify-test" class="btn btn-secondary btn-sm" type="button">Send a test</button>` +
       `</div></div></div>` +
-    `<div class="panel-section"><h3>Devices with push</h3><div class="stack-list">${devices}</div></div>`;
+    `<div class="panel-section"><h3>Devices with push</h3><div class="stack-list">${devices}</div></div>` +
+    renderHookForms();
+}
+
+// ntfy topic and generic webhook: same events and the same short payload.
+function renderHookForms() {
+  const hooks = notifState.hooks || {};
+  const canPrivate = Boolean(notifState.canAllowPrivateHooks);
+  const form = (kind, title, sub, placeholder, secretLabel, secretSet) => {
+    const h = hooks[kind] || null;
+    const status = h
+      ? h.lastError
+        ? `Last delivery failed: ${h.lastError}${h.resting ? ' (paused for a few minutes)' : ''}`
+        : h.lastOkAt
+          ? `Last delivered ${relTime(h.lastOkAt)}`
+          : 'Saved'
+      : 'Not set';
+    return (
+      `<div class="conn-card" data-hook-form="${kind}"><div class="conn-card-main hook-form-main">` +
+      `<div class="picker-option-title">${esc(title)}</div><div class="picker-option-sub">${esc(sub)}</div>` +
+      `<label class="field"><span>URL</span><input type="url" data-hook-field="url" placeholder="${esc(placeholder)}" value="${esc(h?.url || '')}" autocomplete="off" spellcheck="false" /></label>` +
+      `<label class="field"><span>${esc(secretLabel)} (optional)</span><input type="password" data-hook-field="secret" placeholder="${secretSet ? 'Saved; leave blank to keep' : ''}" autocomplete="new-password" /></label>` +
+      (canPrivate
+        ? `<label class="worker-check"><div class="worker-check-left"><div><div class="picker-option-title">Private network</div><div class="picker-option-sub">Allow an address on this machine or your LAN (and plain http). Only for a server you run.</div></div></div>` +
+          `<span class="switch"><input type="checkbox" data-hook-field="allowPrivate"${h?.allowPrivate ? ' checked' : ''} /><span class="switch-track"></span></span></label>`
+        : '') +
+      `<div class="picker-option-sub">${esc(status)}</div></div>` +
+      `<div class="conn-card-actions"><button class="btn btn-primary btn-sm" type="button" data-hook-save="${kind}">Save</button>` +
+      (h ? `<button class="btn btn-secondary btn-sm" type="button" data-hook-remove="${kind}">Remove</button>` : '') +
+      `</div></div>`
+    );
+  };
+  return (
+    `<div class="panel-section"><h3>ntfy and webhooks</h3>` +
+    `<p class="panel-sub">Also send these notifications to an ntfy topic or any URL that takes a JSON POST. They carry the same short text as push: what happened and the chat’s title. Public https addresses only${canPrivate ? ', unless you turn on Private network for that hook' : ''}.</p>` +
+    `<div class="stack-list">` +
+    form('ntfy', 'ntfy topic', 'ntfy.sh or your own ntfy server.', 'https://ntfy.sh/your-topic', 'Access token', hooks.ntfy?.hasToken) +
+    form('webhook', 'Webhook', 'POSTs {event, title, chatTitle, sessionId, at}. With a secret, X-Virelia-Signature is sha256 HMAC of "<timestamp>.<body>".', 'https://example.com/hooks/virelia', 'Signing secret', hooks.webhook?.hasSecret) +
+    `</div></div>`
+  );
+}
+
+async function saveHook(kind, remove = false) {
+  const card = document.querySelector(`[data-hook-form="${kind}"]`);
+  if (!card) return;
+  const field = (n) => card.querySelector(`[data-hook-field="${n}"]`);
+  let payload = null;
+  if (!remove) {
+    const url = field('url').value.trim();
+    payload = url ? { url, allowPrivate: Boolean(field('allowPrivate')?.checked) } : null;
+    const secret = field('secret').value;
+    if (payload && secret) payload[kind === 'ntfy' ? 'token' : 'secret'] = secret;
+  }
+  try {
+    const out = await api('/api/notifications/hooks', { method: 'PUT', json: { [kind]: payload } });
+    notifState.hooks = out.hooks;
+    showToast(payload ? 'Saved. Use Send a test to check it.' : 'Removed');
+  } catch (err) {
+    showToast(err.message);
+  }
+  renderNotificationsPanel();
 }
 
 async function refreshNotificationsPanel() {
@@ -3274,10 +3334,17 @@ function bindNotificationEvents() {
     box.addEventListener('click', async (e) => {
       if (e.target.closest('#btn-notify-enable')) return enableNotificationsOnThisDevice();
       if (e.target.closest('#btn-notify-disable')) return disableNotificationsOnThisDevice();
+      const hookSave = e.target.closest('[data-hook-save]');
+      if (hookSave) return saveHook(hookSave.dataset.hookSave);
+      const hookRemove = e.target.closest('[data-hook-remove]');
+      if (hookRemove) return saveHook(hookRemove.dataset.hookRemove, true);
       if (e.target.closest('#btn-notify-test')) {
         try {
           const r = await api('/api/notifications/test', { method: 'POST' });
-          showToast(r.sent ? `Test sent to ${r.sent} device${r.sent === 1 ? '' : 's'}.` : 'Test shown here; no device has push turned on.');
+          const hookNotes = Object.entries(r.hooks || {}).map(([k, v]) => `${k === 'ntfy' ? 'ntfy' : 'webhook'} ${v.ok ? 'ok' : `failed (${v.error})`}`);
+          const base = r.sent ? `Test sent to ${r.sent} device${r.sent === 1 ? '' : 's'}.` : 'Test shown here; no device has push turned on.';
+          showToast(hookNotes.length ? `${base} ${hookNotes.join(', ')}.` : base);
+          if (hookNotes.length) refreshNotificationsPanel();
         } catch (err) {
           showToast(err.message);
         }

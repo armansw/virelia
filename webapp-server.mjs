@@ -61,6 +61,7 @@ import { resolveSearchProvider, searchDecision, webSearch as runWebSearch } from
 import { ensureMemberDirs, ensureMemberRoot, isIsolatedHome, memberIsolation, privateDirProblems, setMemberIsolation } from './isolation.mjs';
 import { log } from './log.mjs';
 import { createNotifier } from './notify.mjs';
+import { checkHookUrl, publicHooks } from './notify-hooks.mjs';
 import {
   createVaultManager,
   loadOrCreateHubKeys,
@@ -968,6 +969,7 @@ export function startWebAppServer(deps) {
     telegram: onNotifyTelegram,
     ...(deps.pushFetch ? { fetchImpl: deps.pushFetch } : {}),
     ...(deps.pushExtraHosts ? { pushExtraHosts: deps.pushExtraHosts } : {}),
+    ...(deps.hookSender ? { hookSender: deps.hookSender } : {}),
   });
   function notifyUser(user, ev) {
     let profile = null;
@@ -3975,7 +3977,32 @@ export function startWebAppServer(deps) {
           telegram: Boolean(onNotifyTelegram) && /^\d+$/.test(String(user.id)) && o.notifyTelegramLongJobs !== false,
           vapidPublicKey,
           devices: vault.listPushSubscriptions(user.id),
+          hooks: publicHooks(vault.getNotifyHooks(user.id), notifier.hookStatus(user.id)),
+          canAllowPrivateHooks: user.role === 'admin',
         });
+      }
+      // ntfy topic / webhook URL. Public https only; a private address (and
+      // plain http) only for the owner, who must say so per hook.
+      if (req.method === 'PUT' && pathname === '/api/notifications/hooks') {
+        const body = await readJsonBody(req, 8 * 1024);
+        const patch = {};
+        for (const kind of ['ntfy', 'webhook']) {
+          if (!(kind in body)) continue;
+          const h = body[kind];
+          if (!h || !String(h.url || '').trim()) {
+            patch[kind] = null;
+            notifier.resetHook(user.id, kind);
+            continue;
+          }
+          const allowPrivate = h.allowPrivate === true;
+          if (allowPrivate && user.role !== 'admin') return sendJson(res, 403, { error: 'Only the owner can send notifications to a private address.' });
+          await checkHookUrl(String(h.url).trim(), { allowPrivate, ...(deps.hookLookup ? { lookup: deps.hookLookup } : {}) });
+          patch[kind] = { url: String(h.url).trim(), allowPrivate, ...(typeof h.token === 'string' ? { token: h.token } : {}), ...(typeof h.secret === 'string' ? { secret: h.secret } : {}) };
+          notifier.resetHook(user.id, kind);
+        }
+        const hooks = vault.setNotifyHooks(user.id, patch);
+        log.info('notify_hooks_saved', { uid: user.id, ntfy: Boolean(hooks.ntfy), webhook: Boolean(hooks.webhook) });
+        return sendJson(res, 200, { ok: true, hooks: publicHooks(hooks, notifier.hookStatus(user.id)) });
       }
       if (req.method === 'POST' && pathname === '/api/notifications/subscribe') {
         const body = await readJsonBody(req, 16 * 1024);
@@ -3989,9 +4016,11 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, { ok: true, removed, devices: vault.listPushSubscriptions(user.id) });
       }
       if (req.method === 'POST' && pathname === '/api/notifications/test') {
-        const r = await notifier.pushToDevices(user, { type: 'test', sessionTitle: 'Test notification' });
+        const testEv = { type: 'test', sessionTitle: 'Test notification' };
+        const [r, hooks] = await Promise.all([notifier.pushToDevices(user, testEv), notifier.sendHooks(user, testEv, { force: true })]);
         broadcast(user.id, 'notify', { type: 'test', title: 'Notifications are on', body: 'Test notification', sessionId: '', tag: 'virelia-test' });
-        return sendJson(res, 200, { ok: true, ...r });
+        const hookResults = Object.fromEntries(Object.entries(hooks).map(([k, v]) => [k, { ok: Boolean(v.ok), ...(v.ok ? {} : { error: v.status ? `HTTP ${v.status}` : v.error || 'failed' }) }]));
+        return sendJson(res, 200, { ok: true, ...r, hooks: hookResults });
       }
 
       if (req.method === 'GET' && pathname === '/api/approvals') {
