@@ -64,14 +64,31 @@ if ! command -v grok >/dev/null 2>&1; then
 fi
 
 mkdir -p /srv/agents/repos /opt/agent-hub
+# The hub's data (keys, vault, chats) is private to the service user.
+chmod 0700 /opt/agent-hub
+
+# Member isolation: invited members' agents, shells and CLIs run as this
+# unprivileged account, in homes under /var/lib/virelia-members that it owns,
+# and cannot read /opt/agent-hub. See SECURITY.md.
+MEMBER_USER="${VIRELIA_MEMBER_USER:-virelia-member}"
+if ! id -u "$MEMBER_USER" >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$MEMBER_USER"
+fi
+install -d -o root -g root -m 0711 /var/lib/virelia-members
 
 if [ ! -f /opt/agent-hub/.env ]; then
-  cat > /opt/agent-hub/.env <<'EOF'
+  cat > /opt/agent-hub/.env <<EOF
 AGENT_HUB_CWD=/srv/agents/repos
 AGENT_TIMEOUT_MS=600000
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_ALLOWED_USER_ID=
+VIRELIA_MEMBER_USER=$MEMBER_USER
+VIRELIA_MEMBER_ROOT=/var/lib/virelia-members
 EOF
+  chmod 0600 /opt/agent-hub/.env
+elif ! grep -q '^VIRELIA_MEMBER_' /opt/agent-hub/.env; then
+  printf '\n# Member isolation (see SECURITY.md)\nVIRELIA_MEMBER_USER=%s\nVIRELIA_MEMBER_ROOT=/var/lib/virelia-members\n' "$MEMBER_USER" >> /opt/agent-hub/.env
+  echo "Added member isolation settings to /opt/agent-hub/.env (restart the service to apply)."
 fi
 
 cat > /etc/systemd/system/agent-hub-telegram.service <<'EOF'
