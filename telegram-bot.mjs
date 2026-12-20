@@ -70,6 +70,20 @@ export function isDangerousCommand(cmd) {
   return DANGEROUS_PATTERNS.some((rx) => rx.test(String(cmd || '')));
 }
 
+/** Validate a /clone argument: a single https://, ssh:// or git@host:path URL. */
+export function parseCloneTarget(input, baseDir) {
+  const url = String(input || '').trim();
+  if (!url || /\s/.test(url) || url.startsWith('-')) return { ok: false, error: 'Usage: /clone <https://… | ssh://… | git@host:owner/repo.git>' };
+  const okForm = /^https:\/\/[^\s/@-][^\s/]*\/\S+$/.test(url) || /^ssh:\/\/([A-Za-z0-9._-]+@)?[A-Za-z0-9.][A-Za-z0-9.-]*(:\d+)?\/\S+$/.test(url) || /^[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9.][A-Za-z0-9.-]*:[A-Za-z0-9._][A-Za-z0-9._\/-]*$/.test(url);
+  if (!okForm) return { ok: false, error: 'Only https://, ssh:// or git@host:path repository URLs are accepted.' };
+  if (/^(ext|fd|file)::/i.test(url) || url.includes('::')) return { ok: false, error: 'Transport helpers are not allowed.' };
+  const name = basename(url.replace(/\/+$/, '')).replace(/\.git$/, '');
+  if (!/^[A-Za-z0-9._-]+$/.test(name) || name === '.' || name === '..' || name.startsWith('-')) {
+    return { ok: false, error: 'Could not derive a safe folder name from that URL.' };
+  }
+  return { ok: true, url, dest: join(baseDir, name) };
+}
+
 export function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -1069,10 +1083,18 @@ async function handleMessage(msg) {
   }
 
   if (raw.startsWith('/clone ')) {
-    const url = raw.slice(7).trim();
-    const name = basename(url).replace(/\.git$/, '');
-    const dest = join('/root', name);
-    const out = await withTyping(chatId, threadId, () => runShell(`git clone "${url}" "${dest}"`, '/root'));
+    const target = parseCloneTarget(raw.slice(7), DEFAULT_CWD);
+    if (!target.ok) {
+      await sendHtml(chatId, `⚠️ ${esc(target.error)}`, mainMenu(ctx), threadId);
+      return;
+    }
+    const { url, dest } = target;
+    // argv, no shell: the URL can't inject commands or git options.
+    const out = await withTyping(chatId, threadId, () =>
+      runProcess('git', ['clone', '--', url, dest], { cwd: DEFAULT_CWD, env: AGENT_ENV, timeoutMs: 10 * 60_000 })
+        .then(({ stdout, stderr }) => (stdout + stderr).trim() || 'Cloned.')
+        .catch((err) => [err.stdout, err.stderr, err.message].filter(Boolean).join('\n').trim()),
+    );
     if (existsSync(dest)) {
       ctx.cwd = dest;
       ctx.sessions = { grok: null, codex: null, claude: null };
