@@ -10,16 +10,18 @@ import {
   extractProviderMessage,
   isRetryable,
   parseRetryAfter,
+  shouldFallback,
   sleepAbortable,
   userMessage,
 } from './provider-errors.mjs';
+import { HARD_KINDS, connectionHealth } from './health.mjs';
 import { ensureMemberHome, isIsolatedHome, memberIsolation } from './isolation.mjs';
-import { contextWindowFor, fitHistory, historyBudget } from './context.mjs';
+import { contextWindowFor, fitHistory, historyBudget, historyDigest, historyTokens } from './context.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -1268,12 +1270,34 @@ export async function runAgent(name, prompt, cwd = DEFAULT_CWD, optsOrSignal = u
       ? optsOrSignal
       : { signal: optsOrSignal, onProgress: legacyOnProgress };
 
-  const res = await spawnAgentOnce(name, prompt, cwd, opts);
-  if (!res.ok && opts.sessionId && !opts.signal?.aborted) {
-    // Expired or invalid session ID — retry once cleanly as a fresh session
-    return spawnAgentOnce(name, prompt, cwd, { ...opts, sessionId: null });
+  let res = await spawnAgentOnce(name, prompt, cwd, opts);
+  // Only a session the CLI no longer knows is worth a fresh retry. Any other
+  // failure (rate limit, sign-in, crash) would fail again, cost a second run
+  // and throw away the warm session.
+  if (!res.ok && opts.sessionId && !opts.signal?.aborted && isStaleSessionError(`${res.output}\n${res.trace}`)) {
+    res = await spawnAgentOnce(name, prompt, cwd, { ...opts, sessionId: null });
   }
+  if (!res.ok) res.errorKind = opts.signal?.aborted ? 'cancelled' : classifyCliFailure(`${res.output}\n${res.trace}`);
   return res;
+}
+
+const STALE_SESSION_RE = /(session|conversation|thread|rollout)[^\n]{0,60}(not found|no longer exists|does not exist|doesn't exist|invalid|expired|unknown|could not be (found|loaded|resumed))|no (conversation|session|thread|rollout) found|(could not|cannot|can't|failed to|unable to) (find|load|resume)[^\n]{0,40}(session|conversation|thread|rollout)/i;
+// "session expired, run grok login" is a sign-in problem, not a stale chat session.
+export const isStaleSessionError = (text) => STALE_SESSION_RE.test(String(text || '')) && !/log ?in|sign ?in|unauthori[sz]ed|\b401\b|credential/i.test(String(text || ''));
+
+/** errorKind (provider-errors.mjs) for a failed CLI run, from its output. */
+export function classifyCliFailure(text) {
+  const t = String(text || '');
+  if (/\bENOENT\b|command not found|not installed/i.test(t)) return 'unavailable';
+  if (/usage limit|quota|credit balance|billing|out of credits|plan limit|limit reached.*(upgrade|reset)/i.test(t)) return 'quota';
+  if (/rate.?limit|too many requests|\b429\b/i.test(t)) return 'rate_limit';
+  if (/not (logged|signed) in|please (log|sign) ?in|run [`'"]?\w+ (auth )?login|\blogin required|unauthori[sz]ed|\b401\b|invalid api key|authentication (failed|error)|session expired|token (has )?expired|oauth/i.test(t)) return 'auth';
+  if (/model[^\n]{0,40}(not found|does not exist|not available|not supported)/i.test(t)) return 'not_found';
+  if (/context.?(length|window)|prompt is too long|too many tokens/i.test(t)) return 'context_length';
+  if (/timed out|no output for \d+ min/i.test(t)) return 'timeout';
+  if (/overloaded|\b5\d\d\b|internal server error|service unavailable/i.test(t)) return 'server';
+  if (/ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|network error|fetch failed/i.test(t)) return 'network';
+  return 'unknown';
 }
 
 export async function ensureWorktree(repoDir, agentName, branchName) {
@@ -1360,112 +1384,121 @@ export function parsePlan(raw) {
   }
 }
 
-export async function orchestrate(goal, cwd = DEFAULT_CWD, { signal, onStep, onPlan, sessions = {}, readOnly = false } = {}) {
-  const cls = classifyTaskComplexity(goal, { budgetProfile: 'eco', skipPlannerEnabled: true });
-  let plan;
-
-  if (cls.skipPlanner) {
-    const chosen = cls.domain === 'media' || cls.domain === 'research' || cls.domain === 'general' ? 'grok' : 'codex';
-    plan = {
-      strategy: 'single',
-      tier: cls.tier,
-      fastPath: true,
-      reason: `${cls.reason} -> ${chosen}`,
-      steps: [{ agent: chosen, tier: cls.tier, task: goal }],
-    };
-  } else {
-    if (onStep) await onStep('orchestrator', `Planning (${cls.tier} task) with fast planner...`, null);
-    const plannerPrompt =
-      `You are the Token-Efficient Server Orchestrator. Pick the cheapest sufficient plan.\n` +
-      `Tier rules: "fast" for simple lookups/checks/media, "balanced" for normal coding/research, "deep" ONLY for hard architecture/security/multi-system bugs.\n` +
-      `Available agents: grok (web/X/research/media), codex (code/git/VPS), claude (deep architecture).\n` +
-      `Reply ONLY with valid JSON:\n` +
-      `{"strategy":"single"|"parallel"|"pipeline","reason":"short reason","steps":[{"agent":"grok"|"codex"|"claude","tier":"fast"|"balanced"|"deep","task":"specific sub-prompt"}]}\n\n` +
-      `User request:\n${goal}`;
-    const planRes = await runAgent('grok', plannerPrompt, cwd, { signal, readOnly: true, tier: 'fast' });
-    const parsed = parsePlan(planRes.output);
-    plan = parsed
-      ? { ...parsed, tier: cls.tier, steps: parsed.steps.map((s) => ({ ...s, tier: s.tier || cls.tier })) }
-      : { strategy: 'single', tier: cls.tier, reason: cls.reason, steps: [{ agent: routeAutoAgent(goal), tier: cls.tier, task: goal }] };
-  }
-  if (onPlan) await onPlan(plan);
-
-  const nextSessions = { ...sessions };
-  if (signal?.aborted) return { plan, results: [], final: 'Cancelled.', sessions: nextSessions };
-
-  let results = [];
-  if (plan.strategy === 'parallel' && plan.steps.length > 1) {
-    if (onStep) await onStep('orchestrator', `Running ${plan.steps.length} agents in parallel (${plan.steps.map((s) => s.agent).join(' + ')})...`, null);
-    let gpu = Promise.resolve();
-    results = await Promise.all(
-      plan.steps.map((s) =>
-        runAgent(s.agent, s.task, cwd, {
-          signal,
-          readOnly,
-          tier: s.tier || cls.tier,
-          sessionId: nextSessions[s.agent],
-          onProgress: (t, snap) => onStep && onStep(s.agent, t, snap),
-        }),
-      ),
-    );
-    for (const r of results) {
-      if (r.sessionId) nextSessions[r.agent] = r.sessionId;
-    }
-  } else {
-    let prev = '';
-    for (let i = 0; i < plan.steps.length; i++) {
-      if (signal?.aborted) break;
-      const step = plan.steps[i];
-      if (onStep) await onStep(step.agent, `Step ${i + 1}/${plan.steps.length}: ${step.agent} (${step.tier || cls.tier})...`, null);
-      const stepPrompt = prev ? `${step.task}\n\nConcise handoff from previous step:\n${compressHandoff(prev)}` : step.task;
-      let r = await runAgent(step.agent, stepPrompt, cwd, {
-        signal,
-        readOnly,
-        tier: step.tier || cls.tier,
-        sessionId: nextSessions[step.agent],
-        onProgress: (t, snap) => onStep && onStep(step.agent, t, snap),
-      });
-      if (!r.ok && step.agent === 'claude' && !signal?.aborted) {
-        r = await runAgent('codex', stepPrompt, cwd, {
-          signal,
-          readOnly,
-          tier: step.tier || cls.tier,
-          sessionId: nextSessions.codex,
-          onProgress: (t, snap) => onStep && onStep('codex', t, snap),
-        });
-      }
-      if (r.sessionId) nextSessions[r.agent] = r.sessionId;
-      results.push(r);
-      prev = r.output;
-    }
-  }
-
-  if (results.length === 1) {
-    return { plan, results, final: results[0].output, sessions: nextSessions };
-  }
-
-  if (onStep) await onStep('orchestrator', 'Synthesizing final answer (fast tier)...', null);
-  const combined = results.map((r) => `## ${r.agent.toUpperCase()} (${r.ok ? 'ok' : 'err'})\n${compressHandoff(r.output, 3200)}`).join('\n\n');
-  const synth = await runAgent(
-    'grok',
-    `Synthesize these agent outputs into one concise, accurate final answer for the user.\n\nOriginal request:\n${goal}\n\nAgent outputs:\n${combined}`,
-    cwd,
-    { signal, readOnly: true, tier: 'fast' },
-  );
-  return { plan, results, final: synth.ok ? synth.output : combined, sessions: nextSessions };
-}
-
-export async function checkStatus() {
+/**
+ * Per CLI: installed (`available`, with its version) and signed in, as one
+ * `state`: not_installed | signed_out | signed_in (see cliConnectionStatus).
+ */
+export async function checkStatus(cliHome = homedir()) {
   const status = {};
   for (const [name, runner] of Object.entries(RUNNERS)) {
+    let version = null;
     try {
       const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, env: AGENT_ENV });
-      status[name] = { available: true, version: stdout.trim().split('\n')[0] };
-    } catch {
-      status[name] = { available: false, version: null };
-    }
+      version = stdout.trim().split('\n')[0];
+    } catch {}
+    const st = version ? cliConnectionStatus(name, cliHome, { fresh: true }) : { state: 'not_installed', signedIn: false, detail: `${CLI_NAMES[name]} isn't installed on this server.` };
+    status[name] = { available: Boolean(version), version, signedIn: st.signedIn, state: st.state, detail: st.detail };
   }
   return status;
+}
+
+// ---------------------------------------------------------------- CLI status
+// A subscription connection is usable when its CLI is installed on this
+// server AND signed in. The two are separate questions with separate answers
+// in the UI ("not installed" needs an install, "not signed in" needs Connect
+// subscription), and Auto only routes to connections that pass both.
+//   installed: the binary resolves on the agents' PATH (cached briefly; no spawn)
+//   signed in: checkCliAuthStatus() below. Where and how sign-in is detected
+//              (which HOME, asking the CLI itself) is its business alone, so
+//              it can change without touching this logic.
+
+const CLI_NAMES = { claude: 'Claude Code', codex: 'Codex CLI', grok: 'Grok Build', antigravity: 'Antigravity (agy)' };
+const installCache = new Map(); // bin -> {at, path}
+const INSTALL_CACHE_MS = 60_000;
+
+/** Absolute path of `bin` if it is an executable on `pathList`, else ''. */
+export function resolveExecutable(bin, pathList = AGENT_ENV.PATH || '') {
+  if (!bin) return '';
+  const isExec = (f) => {
+    try {
+      accessSync(f, fsConstants.X_OK);
+      return statSync(f).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (bin.includes('/')) return isExec(bin) ? bin : '';
+  for (const dir of String(pathList).split(':').filter(Boolean)) {
+    const f = join(dir, bin);
+    if (isExec(f)) return f;
+  }
+  return '';
+}
+
+function cliBinary(cliAgent) {
+  if (cliAgent === 'antigravity') {
+    const local = join(homedir(), '.local', 'bin', 'agy');
+    return process.env.AGY_BIN || (resolveExecutable(local) ? local : 'agy');
+  }
+  return RUNNERS[cliAgent]?.bin || '';
+}
+
+/** {installed, path} for a CLI agent; cached for a minute. */
+export function cliInstalled(cliAgent, { fresh = false } = {}) {
+  const bin = cliBinary(cliAgent);
+  if (!bin) return { installed: false, path: '' };
+  const hit = installCache.get(bin);
+  if (!fresh && hit && Date.now() - hit.at < INSTALL_CACHE_MS) return { installed: Boolean(hit.path), path: hit.path };
+  const path = resolveExecutable(bin);
+  installCache.set(bin, { at: Date.now(), path });
+  return { installed: Boolean(path), path };
+}
+
+/**
+ * One of three states for a subscription connection, with a sentence for the UI:
+ *   not_installed  the CLI is missing on this server
+ *   signed_out     installed but not signed in
+ *   signed_in      ready (connected)
+ * `conn` is only needed for Antigravity, which runs through the local agy
+ * bridge: "signed in" there means the bridge token is configured.
+ */
+export function cliConnectionStatus(cliAgent, cliHome, { conn = null, fresh = false } = {}) {
+  const name = CLI_NAMES[cliAgent] || cliAgent;
+  const inst = cliInstalled(cliAgent, { fresh });
+  if (!inst.installed) {
+    return { state: 'not_installed', installed: false, signedIn: false, connected: false, detail: `${name} isn't installed on this server.` };
+  }
+  if (cliAgent === 'antigravity') {
+    const ok = Boolean(conn?.apiKey);
+    return {
+      state: ok ? 'signed_in' : 'signed_out',
+      installed: true,
+      signedIn: ok,
+      connected: ok,
+      detail: ok ? 'Antigravity bridge configured' : 'agy is installed; start the Antigravity bridge and sign in (see README).',
+    };
+  }
+  const auth = checkCliAuthStatus(cliAgent, cliHome);
+  return {
+    state: auth.connected ? 'signed_in' : 'signed_out',
+    installed: true,
+    signedIn: Boolean(auth.connected),
+    connected: Boolean(auth.connected),
+    detail: auth.connected ? auth.detail : `${name} is installed but not signed in. Click Connect subscription.`,
+  };
+}
+
+/** Subscription connections that need the installed/signed-in check (local runs only). */
+export const isSubscriptionConn = (c) => c?.kind === 'cli' || c?.provider === 'antigravity';
+
+/** Whether Auto may route to this connection (enabled, and for subscriptions: installed and signed in). */
+export function autoEligible(c, { cliHome, remote = false } = {}) {
+  if (!c?.enabled) return false;
+  if (c.kind === 'cli') return remote || cliConnectionStatus(c.cliAgent, cliHome).state === 'signed_in';
+  if (c.provider === 'antigravity' && /^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(String(c.baseUrl || ''))) {
+    return cliConnectionStatus('antigravity', cliHome, { conn: c }).state === 'signed_in';
+  }
+  return true;
 }
 
 export function checkCliAuthStatus(cliAgent, cliHome = '/root') {
@@ -2708,10 +2741,12 @@ export async function testConnection(conn, cliHome = '/root') {
     return {ok, latencyMs:Date.now()-t0, ...(ok ? {detail:'Local profile available'} : {error:result.error || 'Profile unavailable'})};
   }
   if (conn.kind === 'cli') {
-    const auth = checkCliAuthStatus(conn.cliAgent, cliHome);
-    if (!auth.connected) {
-      return { ok: false, latencyMs: Date.now() - t0, error: `${conn.label}: not signed in yet. Click Connect subscription.` };
+    const st = cliConnectionStatus(conn.cliAgent, cliHome, { fresh: true });
+    if (st.state === 'not_installed') return { ok: false, latencyMs: Date.now() - t0, errorKind: 'unavailable', state: st.state, error: st.detail };
+    if (st.state !== 'signed_in') {
+      return { ok: false, latencyMs: Date.now() - t0, errorKind: 'auth', state: st.state, error: `${conn.label}: not signed in yet. Click Connect subscription.` };
     }
+    const auth = { detail: st.detail };
     try {
       const runner = RUNNERS[conn.cliAgent];
       const { stdout } = await execFileAsync(runner.bin, ['--version'], { timeout: 5_000, cwd: homeCwd(cliHome), ...spawnOptionsForCliHome(cliHome) });
@@ -2794,6 +2829,43 @@ export function isStickyFollowUp(goal) {
   ) || /\b(it|that|this|above|previous|same)\b/.test(lower);
 }
 
+// Steps a plan may have: Settings > maxSteps (default 4, 1-6), lower on
+// cheaper budget profiles. Applies to planner plans and councils alike.
+export function planStepCap(orchestrator = {}, budgetProfile = 'eco') {
+  const n = Math.round(Number(orchestrator.maxSteps) || 4);
+  const set = Math.max(1, Math.min(6, n));
+  if (budgetProfile === 'always_fast') return Math.min(set, 2);
+  if (budgetProfile === 'eco') return Math.min(set, 3);
+  return set;
+}
+
+const NO_FALLBACK = new Set(['budget', 'cancelled', 'loop']);
+const brief = (res) => String(res?.error || res?.output || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+
+/**
+ * Auto: plan, run and combine one turn across the user's connections.
+ *
+ * Routing only uses connections that are enabled and (for subscriptions)
+ * installed and signed in, and leaves out connections whose circuit breaker
+ * is open (health.mjs) unless nothing else is left.
+ *
+ * Failures are handled by kind (provider-errors.mjs):
+ *   auth / quota / not_found   the connection is skipped for the rest of the
+ *                              run and cools down for later runs; next candidate
+ *   rate_limit / server / timeout / network / ...   next candidate
+ *   context_length             retry once with a smaller history share, then a
+ *                              connection with a larger context window
+ *   bad_request / blocked      no fallback: the same request fails anywhere
+ *   budget / cancelled / loop  stop
+ * A fallback is never a connection that is already part of this plan, so a
+ * council never has the same model answering twice.
+ *
+ * Pipelines return the last successful step's answer; only parallel plans
+ * with two or more answers (or a plan with "synthesize": true) pay for a
+ * synthesis call. Returns {plan, results, final, sessions, lastWorkerId,
+ * skipped, overhead}: `skipped` lists failed or left-out members with the
+ * reason, `overhead` the planner and synthesis calls (for token totals).
+ */
 export async function orchestrateDynamic(
   goal,
   cwd,
@@ -2804,6 +2876,7 @@ export async function orchestrateDynamic(
     sessions = {},
     lastWorkerId = null,
     forceTier = null,
+    thinking = '',
     server = null,
     readOnly = false,
     cliHome = '/root',
@@ -2813,15 +2886,15 @@ export async function orchestrateDynamic(
     onUsage,
     beforeCall,
     cacheKey = '',
+    healthScope = '',
+    health = connectionHealth,
   } = {},
 ) {
   // Every call below (workers, fallbacks, planner, synthesis) is counted in
   // usage and checked against the token caps before it is made.
   const accounting = (role) => ({ onUsage, beforeCall, usageRole: role, historyTokenBudget: orchestrator.historyTokenBudget || 0 });
-  const isRemoteServer = server && server.type === 'ssh' && server.host;
-  const enabled = connections.filter(
-    (c) => c.enabled && (c.kind !== 'cli' || isRemoteServer || checkCliAuthStatus(c.cliAgent, cliHome).connected),
-  );
+  const isRemoteServer = Boolean(server && server.type === 'ssh' && server.host);
+  const enabled = connections.filter((c) => autoEligible(c, { cliHome, remote: isRemoteServer }));
   if (!enabled.length) {
     return {
       plan: { strategy: 'single', tier: 'fast', reason: 'No active connections', steps: [] },
@@ -2829,6 +2902,8 @@ export async function orchestrateDynamic(
       final: 'No connected AI providers or subscriptions yet. Open the **Connections** tab to sign in with a subscription or add an API key.',
       sessions: { ...sessions },
       lastWorkerId: null,
+      skipped: [],
+      overhead: [],
     };
   }
 
@@ -2837,88 +2912,192 @@ export async function orchestrateDynamic(
   if (Array.isArray(orchestrator.workerIds) && !workers.length)
     throw Error('Select at least one available worker in Settings to use Auto.');
   const activeWorkers = workers.length ? workers : enabled;
-  const workerById = new Map(activeWorkers.map(c => [c.id,c]));
-  const planner = byId.get(orchestrator.plannerId) || activeWorkers[0];
-  const configuredFallbacks = (orchestrator.fallbackIds || []).map((id) => byId.get(id)).filter(Boolean);
-  // Universal failover: configured fallbacks first, then any other healthy active worker
-  const fallbackPool = [
-    ...configuredFallbacks,
-    ...activeWorkers.filter((w) => !configuredFallbacks.some((f) => f.id === w.id)),
-  ];
   const systemPrompt = orchestrator.systemPrompt || '';
   const budgetProfile = forceTier === 'fast' ? 'always_fast' : forceTier === 'deep' ? 'deep' : orchestrator.budgetProfile || 'eco';
   const skipPlannerEnabled = orchestrator.skipPlannerOnSimple !== false;
   const nextSessions = { ...sessions };
+  const stepCap = planStepCap(orchestrator, budgetProfile);
+
+  // ---- health
+  const runSkip = new Map(); // connId -> {kind, error}: unusable for the rest of this run
+  const usable = (c) => Boolean(c) && !runSkip.has(c.id) && health.available(healthScope, c.id);
+  const skipped = [];
+  const fallbacks = [];
+  const overhead = [];
+  const coolingNote = (c) => {
+    const h = health.snapshot(healthScope, c.id);
+    return `cooling down after ${h.kind || 'repeated'} errors`;
+  };
+  // Workers Auto routes to: the healthy ones, or all of them if none is.
+  const healthyWorkers = activeWorkers.filter(usable);
+  const routable = healthyWorkers.length ? healthyWorkers : activeWorkers;
+  // Shown as skipped when they would have been council / pipeline members.
+  const cooling = healthyWorkers.length
+    ? activeWorkers
+        .filter((w) => !healthyWorkers.includes(w))
+        .map((w) => ({ connId: w.id, label: w.label, errorKind: health.snapshot(healthScope, w.id).kind || 'unknown', error: `skipped: ${coolingNote(w)}`, replacedBy: null }))
+    : [];
+  const workerById = new Map(routable.map((c) => [c.id, c]));
+  const configuredPlanner = byId.get(orchestrator.plannerId);
+  const planner = usable(configuredPlanner) ? configuredPlanner : routable[0];
+  const configuredFallbacks = (orchestrator.fallbackIds || []).map((id) => byId.get(id)).filter(Boolean);
+  // Configured fallbacks first, then any other active worker.
+  const fallbackPool = [...configuredFallbacks, ...activeWorkers.filter((w) => !configuredFallbacks.some((f) => f.id === w.id))];
 
   const classification = classifyTaskComplexity(goal, { budgetProfile, skipPlannerEnabled });
   if (forceTier && ['fast', 'balanced', 'deep'].includes(forceTier)) {
     classification.tier = forceTier;
   }
 
-  // `ctx` narrows what a step sees (S13): council members take a share of
-  // the history budget, later pipeline steps only the last exchange (they get
-  // the previous step's output as a handoff).
-  const runWithFallback = async (conn, taskPrompt, stepTier, ctx = {}) => {
-    const effectiveTier = forceTier || stepTier || classification.tier;
+  const call = async (conn, taskPrompt, tier, ctx, share, historyCap = 0) => {
+    health.begin(healthScope, conn.id);
     const sessKey = conn.kind === 'cli' ? conn.cliAgent : conn.id;
-    const stepHistory = ctx.history || history;
-    const share = ctx.historyShare || 1;
-    let res = await runConnection(conn, taskPrompt, cwd, {
+    const res = await runConnection(conn, taskPrompt, cwd, {
       ...accounting('worker'),
+      ...(historyCap ? { historyTokenBudget: historyCap } : {}),
       historyShare: share,
       cacheKey,
       signal,
       readOnly,
       cliHome,
       server,
-      history: stepHistory,
+      history: ctx.history || history,
       systemPrompt,
-      tier: effectiveTier,
+      tier,
       budgetProfile,
+      thinking,
       sessionId: nextSessions[sessKey] || null,
       onProgress: (t, snap) => onStep && onStep(conn.label, t, snap),
     });
     if (res.sessionId) nextSessions[sessKey] = res.sessionId;
-    if (!res.ok && !signal?.aborted && res.errorKind !== 'budget') {
-      for (const fb of fallbackPool) {
-        if (fb.id === conn.id) continue;
-        if (onStep) await onStep(fb.label, `${conn.label} unavailable, failing over to ${fb.label}...`, null);
-        const fbKey = fb.kind === 'cli' ? fb.cliAgent : fb.id;
-        res = await runConnection(fb, taskPrompt, cwd, {
-          ...accounting('worker'),
-          historyShare: share,
-          cacheKey,
-          signal,
-          readOnly,
-          cliHome,
-          server,
-          history: stepHistory,
-          systemPrompt,
-          tier: effectiveTier,
-          budgetProfile,
-          sessionId: nextSessions[fbKey] || null,
-          onProgress: (t, snap) => onStep && onStep(fb.label, t, snap),
-        });
-        if (res.sessionId) nextSessions[fbKey] = res.sessionId;
-        if (res.ok) break;
+    if (res.ok) health.success(healthScope, conn.id);
+    else if (!signal?.aborted) health.failure(healthScope, conn.id, res.errorKind || 'unknown', brief(res));
+    return res;
+  };
+
+  const leftOut = (conn, kind, error) => ({
+    ok: false,
+    agent: conn.id,
+    connId: conn.id,
+    label: conn.label,
+    model: conn.model || '',
+    output: error,
+    trace: `[skipped] ${error}`,
+    blocks: [],
+    tokens: { input: 0, output: 0, cached: 0 },
+    elapsedSec: '0.0',
+    sessionId: null,
+    errorKind: kind,
+    error,
+  });
+
+  // `ctx` narrows what a step sees (S13): council members take a share of
+  // the history budget, later pipeline steps only the last exchange.
+  // `ctx.exclude` holds the plan's other members: never used as fallbacks.
+  const runWithFallback = async (conn, taskPrompt, stepTier, ctx = {}) => {
+    const tier = forceTier || stepTier || classification.tier;
+    const exclude = ctx.exclude || new Set();
+    const baseShare = ctx.historyShare || 1;
+    const tried = new Set();
+    let minWindow = 0;
+    const nextCandidate = (current) =>
+      fallbackPool.find(
+        (fb) =>
+          fb.id !== current.id &&
+          !tried.has(fb.id) &&
+          !exclude.has(fb.id) &&
+          usable(fb) &&
+          (!minWindow || (fb.kind !== 'cli' && contextWindowFor(fb) > minWindow)),
+      );
+    const switchTo = async (from, kind, why, next) => {
+      skipped.push({ connId: from.id, label: from.label, errorKind: kind, error: why, replacedBy: next.label });
+      fallbacks.push(`${from.label} -> ${next.label} (${kind})`);
+      if (onStep) await onStep(next.label, `${from.label} unavailable (${kind}), failing over to ${next.label}...`, null);
+    };
+
+    let current = conn;
+    let res;
+    if (!usable(current)) {
+      // Known bad: failed hard earlier in this run, or its breaker is open.
+      tried.add(current.id);
+      const kind = runSkip.get(current.id)?.kind || health.snapshot(healthScope, current.id).kind || 'unknown';
+      const why = runSkip.has(current.id) ? `skipped: ${runSkip.get(current.id).error || kind} earlier in this turn` : `skipped: ${coolingNote(current)}`;
+      const next = nextCandidate(current);
+      if (next) {
+        await switchTo(current, kind, why, next);
+        current = next;
+      } else if (runSkip.has(current.id)) {
+        return leftOut(current, kind, why);
       }
+    }
+    const share = baseShare;
+    let shrunk = false;
+    res = await call(current, taskPrompt, tier, ctx, share);
+    for (;;) {
+      if (res.ok || signal?.aborted) break;
+      const kind = res.errorKind || 'unknown';
+      if (NO_FALLBACK.has(kind)) break;
+      if (HARD_KINDS.has(kind)) runSkip.set(current.id, { kind, error: brief(res) });
+      const sentHistory = historyTokens(ctx.history || history);
+      if (kind === 'context_length' && !shrunk && current.kind !== 'cli' && sentHistory > 512) {
+        // Same model, much less history (older turns folded into a digest):
+        // usually enough, and keeps the plan. Pointless when the request is
+        // long without any history.
+        shrunk = true;
+        const had = historyBudget(contextWindowFor(current), {
+          systemTokens: estimateTokens(systemPrompt),
+          promptTokens: estimateTokens(taskPrompt),
+          cap: orchestrator.historyTokenBudget || 0,
+        }) * share;
+        // streamProvider applies the share again, so the cap is per full share.
+        const cap = Math.max(256, Math.floor((Math.min(sentHistory, had) * 0.4) / share));
+        if (onStep) await onStep(current.label, `${current.label}: conversation too long, retrying with a shorter history...`, null);
+        res = await call(current, taskPrompt, tier, ctx, share, cap);
+        continue;
+      }
+      if (kind === 'context_length') minWindow = Math.max(minWindow, contextWindowFor(current));
+      else if (!shouldFallback(kind)) break;
+      tried.add(current.id);
+      const next = nextCandidate(current);
+      if (!next) break;
+      await switchTo(current, kind, brief(res), next);
+      current = next;
+      shrunk = false;
+      res = await call(current, taskPrompt, tier, ctx, share);
     }
     return res;
   };
 
+  // ---- plan
   let plan;
   const stickyConn = lastWorkerId ? workerById.get(lastWorkerId) : null;
+  const deterministic = (why = '', avoidId = '') => {
+    // Healthy workers first, and not the planner that just failed.
+    const pool = routable.filter((c) => usable(c) && c.id !== avoidId);
+    const chosen = pickBestWorkerForDomain(pool.length ? pool : routable, classification.domain);
+    return {
+      strategy: 'single',
+      tier: classification.tier,
+      reason: `${why}${classification.reason} -> ${chosen.label}`,
+      steps: [{ agent: chosen.id, label: chosen.label, tier: classification.tier, task: goal }],
+    };
+  };
 
-  if (orchestrator.strategy === 'parallel' && activeWorkers.length > 1) {
+  if (orchestrator.strategy === 'parallel' && routable.length > 1) {
+    const members = routable.slice(0, stepCap);
+    skipped.push(...cooling);
     plan = {
       strategy: 'parallel',
       tier: classification.tier,
-      reason: `Parallel council (${classification.tier} tier) across ${activeWorkers.map((w) => w.label).join(', ')}`,
-      steps: activeWorkers.slice(0, 4).map((w) => ({ agent: w.id, label: w.label, tier: classification.tier, task: goal })),
+      reason: `Parallel council (${classification.tier} tier) across ${members.map((w) => w.label).join(', ')}`,
+      steps: members.map((w) => ({ agent: w.id, label: w.label, tier: classification.tier, task: goal })),
     };
   } else if (orchestrator.strategy === 'pipeline') {
     const pipeWorkers = (orchestrator.pipelineIds || []).map((id) => workerById.get(id)).filter(Boolean);
-    const chosen = pipeWorkers.length ? pipeWorkers : activeWorkers.slice(0, 2);
+    const chosen = (pipeWorkers.length ? pipeWorkers : routable.slice(0, 2)).slice(0, stepCap);
+    skipped.push(...cooling.filter((c) => (orchestrator.pipelineIds || []).includes(c.connId)));
+    // Per-step tiers from Settings (pipelineTiers), else the task's tier.
+    const tiers = Array.isArray(orchestrator.pipelineTiers) ? orchestrator.pipelineTiers : [];
     plan = {
       strategy: 'pipeline',
       tier: classification.tier,
@@ -2926,17 +3105,17 @@ export async function orchestrateDynamic(
       steps: chosen.map((w, idx) => ({
         agent: w.id,
         label: w.label,
-        tier: idx === 0 && chosen.length > 1 ? 'fast' : classification.tier,
-        task: idx === 0 ? goal : `Continue and verify the previous step's work for this goal:\n${goal}`,
+        tier: ['fast', 'balanced', 'deep'].includes(tiers[idx]) ? tiers[idx] : classification.tier,
+        task: idx === 0 ? goal : `Review the previous step's answer to this request. Fix mistakes, fill gaps, and reply with the corrected, complete final answer only (no review notes).\n\nRequest:\n${goal}`,
       })),
     };
-  } else if (activeWorkers.length === 1) {
+  } else if (routable.length === 1) {
     plan = {
       strategy: 'single',
       tier: classification.tier,
       fastPath: true,
-      reason: `${classification.reason} -> ${activeWorkers[0].label}`,
-      steps: [{ agent: activeWorkers[0].id, label: activeWorkers[0].label, tier: classification.tier, task: goal }],
+      reason: `${classification.reason} -> ${routable[0].label}`,
+      steps: [{ agent: routable[0].id, label: routable[0].label, tier: classification.tier, task: goal }],
     };
   } else if (stickyConn && skipPlannerEnabled && classification.domain !== 'multi' && isStickyFollowUp(goal)) {
     // Sticky follow-up: preserve warm CLI session & prompt cache!
@@ -2949,26 +3128,22 @@ export async function orchestrateDynamic(
       steps: [{ agent: stickyConn.id, label: stickyConn.label, tier: classification.tier, task: goal }],
     };
   } else if (classification.skipPlanner) {
-    const chosen = pickBestWorkerForDomain(activeWorkers, classification.domain);
-    plan = {
-      strategy: 'single',
-      tier: classification.tier,
-      fastPath: true,
-      reason: `${classification.reason} -> ${chosen.label}`,
-      steps: [{ agent: chosen.id, label: chosen.label, tier: classification.tier, task: goal }],
-    };
+    plan = { ...deterministic(), fastPath: true };
   } else {
     if (onStep) await onStep(planner.label, `Planning (${classification.tier} task) with fast planner...`, null);
-    const workerDesc = activeWorkers
-      .map((w) => `- ${w.id} (${w.label}, kind=${w.kind}, role=${w.role})`)
-      .join('\n');
+    const workerDesc = routable.map((w) => `- ${w.id} (${w.label}, kind=${w.kind}, role=${w.role})`).join('\n');
+    const digest = historyDigest(history, { chars: 1500 });
+    const lastLabel = lastWorkerId ? byId.get(lastWorkerId)?.label : '';
     const plannerPrompt =
       `You are the Token-Efficient AI Orchestrator. Pick the cheapest sufficient plan using ONLY these worker IDs.\n` +
       `Tier rules: use "fast" for simple lookups/research/summaries, "balanced" for normal coding/features, and "deep" ONLY for hard architecture/security/multi-system bugs.\n` +
+      `Use at most ${stepCap} steps. "pipeline" runs steps in order and the LAST step's reply is the answer; "parallel" asks several workers and merges their answers.\n` +
       `Available workers:\n${workerDesc}\n\n` +
+      (digest ? `Conversation so far (digest; the request may refer to it):\n${digest}\n${lastLabel ? `The previous reply came from ${lastLabel}.\n` : ''}\n` : '') +
       `Reply ONLY with valid JSON (no markdown):\n` +
       `{"strategy":"single"|"parallel"|"pipeline","reason":"short reason","steps":[{"agent":"<worker_id>","tier":"fast"|"balanced"|"deep","task":"concise sub-prompt"}]}\n\n` +
       `User request:\n${goal}`;
+    health.begin(healthScope, planner.id);
     const planRes = await runConnection(planner, plannerPrompt, cwd, {
       ...accounting('planner'),
       signal,
@@ -2977,39 +3152,55 @@ export async function orchestrateDynamic(
       tier: 'fast',
       budgetProfile: 'always_fast',
     });
-    const parsed = parseDynamicPlan(planRes.output, new Set(activeWorkers.map((w) => w.id)));
+    overhead.push({ role: 'planner', connId: planner.id, label: planner.label, model: planRes.model, ok: planRes.ok, tokens: planRes.tokens, elapsedSec: planRes.elapsedSec, errorKind: planRes.errorKind });
+    if (planRes.ok) health.success(healthScope, planner.id);
+    else if (!signal?.aborted) {
+      health.failure(healthScope, planner.id, planRes.errorKind || 'unknown', brief(planRes));
+      if (HARD_KINDS.has(planRes.errorKind)) runSkip.set(planner.id, { kind: planRes.errorKind, error: brief(planRes) });
+    }
+    const parsed = planRes.ok ? parseDynamicPlan(planRes.output, new Set(routable.filter(usable).map((w) => w.id))) : null;
     if (parsed) {
+      let steps = parsed.steps.slice(0, stepCap);
+      // A council of the same worker twice is one answer paid for twice.
+      if (parsed.strategy === 'parallel') steps = steps.filter((s, i) => steps.findIndex((x) => x.agent === s.agent) === i);
       plan = {
         ...parsed,
+        strategy: steps.length > 1 ? parsed.strategy : 'single',
         tier: classification.tier,
-        steps: parsed.steps.map((s) => ({
+        steps: steps.map((s) => ({
           ...s,
           tier: forceTier || s.tier || classification.tier,
           label: byId.get(s.agent)?.label || s.agent,
         })),
       };
     } else {
-      const chosen = pickBestWorkerForDomain(activeWorkers, classification.domain);
-      plan = {
-        strategy: 'single',
-        tier: classification.tier,
-        reason: `${classification.reason} -> ${chosen.label}`,
-        steps: [{ agent: chosen.id, label: chosen.label, tier: classification.tier, task: goal }],
-      };
+      // Planner failed or answered with something unusable: plan by rules.
+      const why = !planRes.ok
+        ? `Planner ${planner.label} failed (${planRes.errorKind || 'error'}); routed by rules: `
+        : 'Planner reply was not a usable plan; routed by rules: ';
+      plan = deterministic(why, planRes.ok ? '' : planner.id);
     }
   }
 
   if (onPlan) await onPlan(plan);
-  if (signal?.aborted) return { plan, results: [], final: 'Cancelled.', sessions: nextSessions, lastWorkerId };
+  const done = (extra) => {
+    if (fallbacks.length) {
+      plan = { ...plan, reason: `${plan.reason} · fell back: ${fallbacks.join(', ')}`, fallbacks: [...fallbacks] };
+    }
+    return { plan, sessions: nextSessions, skipped, overhead, ...extra };
+  };
+  if (signal?.aborted) return done({ results: [], final: 'Cancelled.', lastWorkerId });
 
+  const members = new Set(plan.steps.map((s) => s.agent));
   let results = [];
   if (plan.strategy === 'parallel' && plan.steps.length > 1) {
     let gpu = Promise.resolve();
+    const exclude = members;
     results = await Promise.all(
       plan.steps.map((s) => {
-        const conn = byId.get(s.agent) || activeWorkers[0];
+        const conn = byId.get(s.agent) || routable[0];
         // Members share one turn's budget: each gets half the history room.
-        const run = () => runWithFallback(conn, s.task, s.tier, { historyShare: 0.5 });
+        const run = () => runWithFallback(conn, s.task, s.tier, { historyShare: 0.5, exclude });
         if (conn.provider !== 'violet') return run();
         gpu = gpu.then(run);
         return gpu;
@@ -3017,38 +3208,56 @@ export async function orchestrateDynamic(
     );
   } else {
     let prev = '';
+    const multi = plan.steps.length > 1;
     for (let i = 0; i < plan.steps.length; i++) {
       if (signal?.aborted) break;
       const step = plan.steps[i];
-      const conn = byId.get(step.agent) || activeWorkers[0];
+      const conn = byId.get(step.agent) || routable[0];
+      const last = multi && i === plan.steps.length - 1;
+      const finalNote = last && plan.strategy !== 'pipeline' ? `\n\nYour reply is the final answer shown to the user: give the complete answer, not notes about earlier steps.` : '';
+      // Without a previous answer (first step, or it failed), a later step
+      // works from the original request.
       const stepPrompt = prev
-        ? `${step.task}\n\nConcise handoff from previous step:\n${compressHandoff(prev)}`
-        : step.task;
-      const r = await runWithFallback(conn, stepPrompt, step.tier, i > 0 ? { history: lastExchange(history) } : {});
+        ? `${step.task}${finalNote}\n\nPrevious step's answer:\n${compressHandoff(prev, 24_000)}`
+        : i > 0
+          ? goal
+          : step.task;
+      const r = await runWithFallback(conn, stepPrompt, step.tier, { exclude: members, ...(i > 0 && prev ? { history: lastExchange(history) } : {}) });
       results.push(r);
-      prev = r.output;
+      if (r.ok) prev = r.output;
+      if (!r.ok && NO_FALLBACK.has(r.errorKind)) break;
     }
   }
 
-  const finalWorkerId = results[results.length - 1]?.connId || lastWorkerId || null;
-
-  if (results.length === 1) {
-    return { plan, results, final: results[0].output, sessions: nextSessions, lastWorkerId: finalWorkerId };
-  }
-
-  const combined = results.map((r) => `## ${r.label || r.agent} (${r.ok ? 'ok' : 'err'})\n${compressHandoff(r.output, 3200)}`).join('\n\n');
-  // Nothing to reconcile when at most one step succeeded: use it as is
-  // instead of paying for a synthesis call.
+  // Failed members whose turn others covered are reported as skipped, not
+  // as the answer.
   const succeeded = results.filter((r) => r.ok);
-  if (plan.strategy === 'parallel' && succeeded.length <= 1) {
-    return { plan, results, final: succeeded[0]?.output || combined, sessions: nextSessions, lastWorkerId: succeeded[0]?.connId || finalWorkerId };
+  if (succeeded.length && succeeded.length < results.length) {
+    for (const r of results) {
+      if (!r.ok) skipped.push({ connId: r.connId, label: r.label, errorKind: r.errorKind || 'unknown', error: brief(r), replacedBy: null });
+    }
+    results = succeeded;
   }
-  if (onStep) await onStep(planner.label, `Synthesizing final answer (fast tier)...`, null);
+  const lastOk = succeeded[succeeded.length - 1];
+  const finalWorkerId = lastOk?.connId || results[results.length - 1]?.connId || lastWorkerId || null;
+
+  const wantsSynthesis = plan.strategy === 'parallel' ? plan.synthesize !== false : plan.synthesize === true;
+  if (succeeded.length < 2 || !wantsSynthesis) {
+    // A pipeline's answer is its last step; a lone survivor is used as is.
+    const final = lastOk ? lastOk.output : results[results.length - 1]?.output || '';
+    return done({ results, final, lastWorkerId: finalWorkerId });
+  }
+
+  const combined = results.map((r) => `## ${r.label || r.agent}\n${compressHandoff(r.output, 3200)}`).join('\n\n');
+  const synthConn = usable(planner) ? planner : succeeded.find(usable) || planner;
+  if (onStep) await onStep(synthConn.label, `Synthesizing final answer (fast tier)...`, null);
   const synth = await runConnection(
-    planner,
+    synthConn,
     `Synthesize these outputs into one clear, accurate final answer.\n\nOriginal request:\n${goal}\n\nOutputs:\n${combined}`,
     cwd,
     { ...accounting('synthesis'), signal, readOnly: true, cliHome, systemPrompt, tier: 'fast', budgetProfile: 'always_fast' },
   );
-  return { plan, results, final: synth.ok ? synth.output : combined, sessions: nextSessions, lastWorkerId: finalWorkerId };
+  overhead.push({ role: 'synthesis', connId: synthConn.id, label: synthConn.label, model: synth.model, ok: synth.ok, tokens: synth.tokens, elapsedSec: synth.elapsedSec, errorKind: synth.errorKind });
+  if (!synth.ok && !signal?.aborted) health.failure(healthScope, synthConn.id, synth.errorKind || 'unknown', brief(synth));
+  return done({ results, final: synth.ok ? synth.output : combined, lastWorkerId: finalWorkerId });
 }

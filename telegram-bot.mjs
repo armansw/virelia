@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { AGENT_ENV, checkStatus, DEFAULT_CWD, orchestrate, runAgent, runProcess, runTeam } from './agents.mjs';
+import { AGENT_ENV, checkStatus, DEFAULT_CWD, runAgent, runProcess, runTeam } from './agents.mjs';
 import { startWebAppServer } from './webapp-server.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -560,6 +560,10 @@ async function executeJob(job) {
   }
 
   if (mode === 'auto') {
+    // Same engine as the web app's Auto (webapp-server.mjs runTelegramAuto ->
+    // orchestrateDynamic): every connection configured in the app (API keys,
+    // local models, subscriptions), error-aware fallback, usage and caps.
+    if (!webAppHandle?.runTelegramAuto) throw new Error('The Virelia app server is not running.');
     const card = await sendHtml(
       chatId,
       formatLiveCard(jobId, 'orchestrator', cwd, readOnly, '⏳ Planning strategy...', ''),
@@ -567,54 +571,55 @@ async function executeJob(job) {
       threadId,
     );
     const msgId = card?.result?.message_id;
-    let lastEdit = 0;
     let lastHtml = '';
-
-    const { plan, results, final, sessions } = await withTyping(chatId, threadId, () =>
-      orchestrate(rawText, cwd, {
-        signal: abortCtrl.signal,
-        sessions: ctx.sessions,
-        readOnly,
-        onStep: async (stepAgent, trace) => {
-          const now = Date.now();
-          if (msgId && now - lastEdit >= 2000) {
-            lastEdit = now;
-            const html = formatLiveCard(jobId, stepAgent, cwd, readOnly, '⏳ Orchestrating...', trace);
-            if (html !== lastHtml) {
-              lastHtml = html;
-              await editHtml(chatId, msgId, html, { inline_keyboard: [[{ text: '🛑 Cancel', callback_data: `cancel:${jobId}` }]] });
-            }
-          }
-        },
-      }),
-    );
-
-    ctx.sessions = sessions;
+    let live = null;
+    const timer = setInterval(async () => {
+      if (!msgId || !live) return;
+      const html = formatLiveCard(jobId, live.agent || 'orchestrator', cwd, readOnly, '⏳ Orchestrating...', String(live.text || '').slice(-1500));
+      if (html === lastHtml) return;
+      lastHtml = html;
+      await editHtml(chatId, msgId, html, { inline_keyboard: [[{ text: '🛑 Cancel', callback_data: `cancel:${jobId}` }]] }).catch(() => {});
+    }, 2500);
+    let out;
+    try {
+      out = await withTyping(chatId, threadId, () =>
+        webAppHandle.runTelegramAuto({
+          sessionId: ctx.webSessionId || '',
+          title: `Telegram ${threadId ? `${chatId}/${threadId}` : chatId}`,
+          text: rawText,
+          cwd,
+          readOnly,
+          signal: abortCtrl.signal,
+          onStart: (m) => {
+            live = m;
+          },
+        }),
+      );
+    } finally {
+      clearInterval(timer);
+    }
+    const msg = out.message;
+    ctx.webSessionId = out.sessionId;
     saveState(state);
 
-    const fullTrace = results.map((r) => `=== ${r.agent} (${r.ok ? 'ok' : 'err'}, ${r.elapsedSec}s) ===\n${r.trace || r.output}`).join('\n\n');
-    const logFile = saveJobLog(jobId, `Plan: ${JSON.stringify(plan)}\n\n${fullTrace}\n\n=== FINAL ===\n${final}`);
-    const stepBadges = results.map((r) => `${r.ok ? '✅' : '⚠️'} <b>${esc(r.agent)}</b> (${r.elapsedSec}s)`).join(' → ');
-    const traceBlock = fullTrace ? `\n\n<b>🧠 Thinking &amp; Activity:</b>\n<blockquote expandable>${formatPrettyTrace(fullTrace)}</blockquote>` : '';
-
+    const final = String(msg.text || '');
+    const plan = msg.plan || { strategy: 'single', reason: '' };
+    const steps = (msg.blocks || []).filter((b) => b.type === 'step');
+    const ok = msg.status === 'done';
+    const logFile = saveJobLog(jobId, `Plan: ${JSON.stringify(plan)}\n\nSteps: ${JSON.stringify(steps)}\n\n=== FINAL ===\n${final}`);
+    const stepBadges = steps
+      .map((b) => (b.skipped ? `✕ <b>${esc(b.agent)}</b> skipped (${esc(b.errorKind || 'error')})` : `${b.ok ? '✅' : '⚠️'} ${b.role ? `${esc(b.role)}: ` : ''}<b>${esc(b.agent)}</b> (${esc(b.elapsedSec)}s)`))
+      .join(' → ');
     if (msgId) {
       await editHtml(
         chatId,
         msgId,
-        `<b>✨ Orchestrator</b> ✅ <code>#${esc(jobId)}</code>\n<i>${esc(plan.strategy)}${plan.reason ? `: ${esc(plan.reason)}` : ''}</i>\n${stepBadges}${traceBlock}`,
+        `<b>✨ Orchestrator</b> ${ok ? '✅' : msg.status === 'cancelled' ? '🛑' : '❌'} <code>#${esc(jobId)}</code> • ${esc(msg.agent || '')}\n<i>${esc(plan.strategy || '')}${plan.reason ? `: ${esc(plan.reason)}` : ''}</i>${stepBadges ? `\n${stepBadges}` : ''}`,
       );
     }
 
     pushHistory(ctx, 'Orchestrator', final);
-    recordJob({
-      id: jobId,
-      agent: results.map((r) => r.agent).join('+'),
-      ok: results.every((r) => r.ok),
-      elapsedSec: results.reduce((a, r) => a + Number(r.elapsedSec || 0), 0).toFixed(1),
-      cwd,
-      at: new Date().toISOString(),
-      logFile,
-    });
+    recordJob({ id: jobId, agent: msg.agent || 'orchestrator', ok, elapsedSec: msg.elapsedSec, cwd, at: new Date().toISOString(), logFile });
 
     const formatted = mdToTgHtml(final);
     if (formatted.length <= 3600) {
@@ -623,13 +628,8 @@ async function executeJob(job) {
       await sendText(chatId, final.slice(0, 3600) + '\n\n...(full output attached)', mainMenu(ctx), threadId);
       await sendDocument(chatId, logFile, `Full output for #${jobId}`, threadId);
     }
-
-    const mediaPaths = extractMediaPaths(`${final}\n${fullTrace}`, {
-      cwd,
-      sessionIds: [...results.map((r) => r.sessionId), ctx.sessions?.grok].filter(Boolean),
-      startedAt: jobStartedAt,
-    });
-    await sendGeneratedMedia(chatId, mediaPaths, threadId);
+    const mediaPaths = (msg.media || []).map((m) => m.path).filter(Boolean);
+    if (mediaPaths.length) await sendGeneratedMedia(chatId, mediaPaths, threadId);
     return;
   }
 
@@ -760,7 +760,9 @@ async function formatStatusHtml(ctx) {
   const lines = Object.entries(status).map(([k, v]) => {
     const badge = AGENT_BADGE[k] || k;
     const sess = ctx.sessions?.[k] ? ` (session <code>${esc(ctx.sessions[k].slice(0, 8))}</code>)` : '';
-    return v.available ? `🟢 <b>${esc(badge)}</b> — <code>${esc(v.version)}</code>${sess}` : `🔴 <b>${esc(badge)}</b> — not found`;
+    if (!v.available) return `🔴 <b>${esc(badge)}</b> — not installed`;
+    if (!v.signedIn) return `🟡 <b>${esc(badge)}</b> — <code>${esc(v.version)}</code>, not signed in${sess}`;
+    return `🟢 <b>${esc(badge)}</b> — <code>${esc(v.version)}</code>${sess}`;
   });
   const activeLine = currentJob ? `<code>#${esc(currentJob.id)}</code> (${esc(currentJob.mode)})` : 'idle';
   return (
@@ -832,6 +834,7 @@ async function handleCallback(cb) {
     if (existsSync(dir)) {
       ctx.cwd = dir;
       ctx.sessions = { grok: null, codex: null, claude: null };
+      delete ctx.webSessionId;
       saveState(state);
       await sendHtml(chatId, `Active dir set to <code>${esc(dir)}</code> (sessions reset for new dir)`, mainMenu(ctx), threadId);
     }
@@ -845,6 +848,7 @@ async function handleCallback(cb) {
   } else if (data === 'cmd:reset') {
     ctx.history = [];
     ctx.sessions = { grok: null, codex: null, claude: null };
+    delete ctx.webSessionId;
     saveState(state);
     await sendHtml(chatId, '🧹 Native sessions & conversation memory cleared for this topic.', mainMenu(ctx), threadId);
   } else if (data.startsWith('approve:')) {
@@ -968,7 +972,7 @@ async function handleMessage(msg) {
   if (raw === '/start' || raw === '/help') {
     await sendHtml(
       chatId,
-      `<b>✨ Virelia</b>\n\nSend any <b>text</b>, <b>voice note</b>, <b>photo/video</b>, or <b>file</b> — I'll plan across Grok/Codex/Claude, resume native sessions per topic, and stream live progress.\n\n<b>Mode:</b> <code>${esc(ctx.mode)}</code> | <b>Safety:</b> ${ctx.readOnly ? '🔒 Read-Only' : '✏️ Write'}\n<b>Dir:</b> <code>${esc(ctx.cwd)}</code>`,
+      `<b>✨ Virelia</b>\n\nSend any <b>text</b>, <b>voice note</b>, <b>photo/video</b>, or <b>file</b> — I'll plan across every connection set up in the app (subscriptions, API keys, local models), keep one chat per topic, and stream live progress.\n\n<b>Mode:</b> <code>${esc(ctx.mode)}</code> | <b>Safety:</b> ${ctx.readOnly ? '🔒 Read-Only' : '✏️ Write'}\n<b>Dir:</b> <code>${esc(ctx.cwd)}</code>`,
       mainMenu(ctx),
       threadId,
     );
@@ -1046,6 +1050,7 @@ async function handleMessage(msg) {
   if (raw === '/reset') {
     ctx.history = [];
     ctx.sessions = { grok: null, codex: null, claude: null };
+    delete ctx.webSessionId;
     saveState(state);
     await sendHtml(chatId, '🧹 Native sessions & conversation memory cleared for this topic.', mainMenu(ctx), threadId);
     return;
@@ -1098,6 +1103,7 @@ async function handleMessage(msg) {
     if (existsSync(dest)) {
       ctx.cwd = dest;
       ctx.sessions = { grok: null, codex: null, claude: null };
+      delete ctx.webSessionId;
       saveState(state);
     }
     await sendHtml(chatId, `<pre>${esc(out.slice(0, 3200))}</pre>\n<b>Active dir:</b> <code>${esc(ctx.cwd)}</code>`, mainMenu(ctx), threadId);
@@ -1156,6 +1162,7 @@ async function handleMessage(msg) {
     if (existsSync(dir)) {
       ctx.cwd = dir;
       ctx.sessions = { grok: null, codex: null, claude: null };
+      delete ctx.webSessionId;
       saveState(state);
       await sendHtml(chatId, `Active dir set to <code>${esc(dir)}</code>`, mainMenu(ctx), threadId);
     } else {

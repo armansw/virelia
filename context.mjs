@@ -359,3 +359,34 @@ export function fitHistory(history = [], budget = Infinity) {
     verbatim: new Set(live.map((m) => m.turn)).size,
   };
 }
+
+/**
+ * A short, deterministic digest of the conversation for Auto's planner, so a
+ * follow-up ("now add tests for it") is planned knowing what "it" is. The
+ * session summary (trimmed) first, then one line per recent turn
+ * (extractiveSummary), newest turns kept, within `chars` characters.
+ * Accepts prepared history ({role, text, turn} plus an optional summary item)
+ * or plain {role, text} messages. Returns '' when there is no history.
+ */
+export function historyDigest(history = [], { chars = 1500, turns = 6 } = {}) {
+  const items = (Array.isArray(history) ? history : []).filter((m) => m && m.text && ['user', 'assistant', 'summary'].includes(m.role));
+  const summary = items.find((m) => m.role === 'summary');
+  let t = 0;
+  const live = items
+    .filter((m) => m.role !== 'summary')
+    .map((m) => {
+      if (m.role === 'user' || t === 0) t++;
+      return { ...m, turn: m.turn || t };
+    });
+  const turnIds = [...new Set(live.map((m) => m.turn))].slice(-turns);
+  const recent = live.filter((m) => turnIds.includes(m.turn));
+  const parts = [];
+  let room = chars;
+  if (summary) {
+    const s = squeeze(summary.text, Math.floor(chars * (recent.length ? 0.35 : 1)));
+    parts.push(`Earlier (summary): ${s}`);
+    room -= s.length + 20;
+  }
+  if (recent.length && room > 120) parts.push(extractiveSummary(recent, room));
+  return parts.join('\n');
+}
