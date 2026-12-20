@@ -128,10 +128,88 @@ export function loadSessionsStore(filePath) {
 }
 
 export function saveSessionsStore(store, filePath) {
-  mkdirSync(dirname(filePath), { recursive: true });
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(store, null, 2));
+  // Compact JSON, private file: chats can contain file contents and secrets.
+  writeFileSync(tmp, JSON.stringify(store), { mode: 0o600 });
   renameSync(tmp, filePath);
+}
+
+// Bounds for stored chat history, so one long-lived account can't grow memory
+// and the per-checkpoint rewrite without limit. All configurable.
+function envInt(name, fallback) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+export const HISTORY_LIMITS = {
+  sessions: envInt('VIRELIA_MAX_SESSIONS', 300),
+  messages: envInt('VIRELIA_MAX_SESSION_MESSAGES', 400),
+  textChars: envInt('VIRELIA_MAX_MESSAGE_CHARS', 200_000),
+  blockChars: envInt('VIRELIA_MAX_BLOCK_CHARS', 48_000),
+  blocks: 200,
+};
+
+function clip(str, max) {
+  if (typeof str !== 'string' || str.length <= max) return str;
+  return `${str.slice(0, max)}\n\n[... ${str.length - max} characters trimmed from stored history]`;
+}
+
+function isRunningSession(session) {
+  return (session.messages || []).some((m) => m.status === 'running');
+}
+
+/**
+ * Trim a sessions store in place to the history limits: oldest sessions
+ * beyond the cap (never one with a running turn), oldest messages beyond the
+ * per-session cap, and oversized texts and tool outputs. Returns the store.
+ */
+export function trimSessionsStore(store, limits = HISTORY_LIMITS) {
+  if (!store || !Array.isArray(store.sessions)) return store;
+  if (store.sessions.length > limits.sessions) {
+    const ranked = [...store.sessions].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    const keep = new Set(ranked.slice(0, limits.sessions));
+    for (const sess of store.sessions) if (isRunningSession(sess)) keep.add(sess);
+    store.sessions = store.sessions.filter((sess) => keep.has(sess));
+  }
+  for (const sess of store.sessions) {
+    const msgs = Array.isArray(sess.messages) ? sess.messages : [];
+    if (msgs.length > limits.messages) {
+      const dropped = msgs.length - limits.messages;
+      sess.messages = msgs.slice(dropped);
+      sess.trimmedMessages = (sess.trimmedMessages || 0) + dropped;
+    }
+    for (const m of sess.messages || []) {
+      if (typeof m.text === 'string') m.text = clip(m.text, limits.textChars);
+      if (!Array.isArray(m.blocks)) continue;
+      if (m.blocks.length > limits.blocks) m.blocks = m.blocks.slice(-limits.blocks);
+      for (const b of m.blocks) {
+        if (!b || typeof b !== 'object') continue;
+        for (const k of ['text', 'output', 'content']) if (typeof b[k] === 'string') b[k] = clip(b[k], limits.blockChars);
+        if (b.input && typeof b.input === 'object') {
+          for (const [k, v] of Object.entries(b.input)) if (typeof v === 'string') b.input[k] = clip(v, limits.blockChars);
+        }
+      }
+    }
+  }
+  return store;
+}
+
+// One process-exit hook flushes every server's pending history writes.
+const pendingFlushers = new Set();
+let exitHookInstalled = false;
+function registerFlusher(fn) {
+  pendingFlushers.add(fn);
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    process.once('exit', () => {
+      for (const f of pendingFlushers) {
+        try {
+          f();
+        } catch {}
+      }
+    });
+  }
+  return () => pendingFlushers.delete(fn);
 }
 
 // Bodies of unauthenticated requests are capped hard; authenticated JSON
@@ -479,10 +557,15 @@ export function startWebAppServer(deps) {
   const sseClients = new Map(); // res -> { uid }
   const activeRuns = new Map(); // `${uid}:${sessionId}` -> { abort, jobId, messageId }
 
+  const storeUsedAt = new Map(); // uid -> last access (ms)
+  const dirtyStores = new Set();
+  let flushTimer = null;
+
   function getUserStore(uid) {
     const key = String(uid);
+    storeUsedAt.set(key, Date.now());
     if (!userStores.has(key)) {
-      const store = loadSessionsStore(vault.userSessionsFile(key));
+      const store = trimSessionsStore(loadSessionsStore(vault.userSessionsFile(key)));
       for (const session of store.sessions) {
         for (const msg of session.messages || []) {
           if (msg.role === 'assistant' && msg.status === 'running') {
@@ -505,10 +588,53 @@ export function startWebAppServer(deps) {
     return userStores.get(key);
   }
 
+  // Writes are coalesced: many updates within half a second become one write
+  // of the (trimmed, compact) store. Pending writes are flushed on close and
+  // at process exit.
+  function writeStoreNow(key) {
+    dirtyStores.delete(key);
+    const store = userStores.get(key);
+    if (!store) return;
+    trimSessionsStore(store);
+    const file = vault.userSessionsFile(key);
+    if (closed && !existsSync(dirname(file))) return; // data dir removed after shutdown
+    try {
+      saveSessionsStore(store, file);
+    } catch (err) {
+      console.error(`History: could not save sessions for ${key}: ${err.message}`);
+    }
+  }
+  function flushStores() {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    for (const key of [...dirtyStores]) writeStoreNow(key);
+  }
+  const unregisterFlusher = registerFlusher(flushStores);
+
+  let closed = false;
   function persistUserStore(uid) {
     const key = String(uid);
-    saveSessionsStore(getUserStore(key), vault.userSessionsFile(key));
+    getUserStore(key);
+    dirtyStores.add(key);
+    if (closed) return writeStoreNow(key);
+    if (!flushTimer) {
+      flushTimer = setTimeout(flushStores, 500);
+      flushTimer.unref?.();
+    }
   }
+
+  // Drop idle accounts' history from memory; it is reloaded from disk on use.
+  const IDLE_STORE_MS = 30 * 60_000;
+  const evictTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [key, at] of storeUsedAt) {
+      if (now - at < IDLE_STORE_MS || dirtyStores.has(key)) continue;
+      if ([...activeRuns.keys()].some((k) => k.startsWith(`${key}:`))) continue;
+      userStores.delete(key);
+      storeUsedAt.delete(key);
+    }
+  }, 5 * 60_000);
+  evictTimer.unref?.();
 
   function broadcast(uid, event, data) {
     const target = String(uid);
@@ -2657,8 +2783,13 @@ export function startWebAppServer(deps) {
     // One-time sign-in link; the session it creates is revocable like any other.
     issueLoginLink: (baseUrl, uid = allowedUserId, ttlSec = 15 * 60) =>
       `${baseUrl.replace(/\/+$/, '')}/#login=${encodeURIComponent(auth.issueLoginTicket(uid, ttlSec))}`,
+    flushHistory: flushStores,
     close: () => {
       for (const run of activeRuns.values()) run.abort.abort();
+      clearInterval(evictTimer);
+      closed = true;
+      flushStores();
+      unregisterFlusher();
       for (const res of sseClients.keys()) {
         try {
           res.end();
