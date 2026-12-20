@@ -18,6 +18,7 @@ export const LOGIN_TICKET_TTL_SEC = 120;
 const nowSec = () => Math.floor(Date.now() / 1000);
 
 export function signToken(claims, key) {
+  if (!key) throw new Error('A signing key is required');
   const payload = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
   const sig = createHmac('sha256', `AgentHubToken:${key}`).update(payload).digest('base64url');
   return `${payload}.${sig}`;
@@ -47,6 +48,7 @@ export function issueLoginTicket(uid, key, ttlSec = LOGIN_TICKET_TTL_SEC) {
 }
 
 export function createAuthStore({ file, signingKey }) {
+  if (!signingKey || String(signingKey).length < 32) throw new Error('createAuthStore needs a random signing key (no default).');
   let state = { v: 1, sessions: {}, usedNonces: {}, passwordFingerprint: '' };
   try {
     if (existsSync(file)) {

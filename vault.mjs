@@ -158,7 +158,11 @@ export const LOCAL_PROVIDERS = new Set(['violet', 'ollama', 'lmstudio', 'vllm', 
 // once per process and reused.
 const derivedKeys = new Map();
 function deriveKey(secret) {
-  const s = String(secret || 'agent-hub-default-secret');
+  // No built-in fallback: an empty secret is a configuration error, never a
+  // well-known key. (The old default strings are tried explicitly, read-only,
+  // as migration candidates in createVaultManager.)
+  if (!secret) throw new Error('A vault secret is required');
+  const s = String(secret);
   let k = derivedKeys.get(s);
   if (!k) {
     k = scryptSync(s, 'agent-hub-vault-salt-v1', 32);
@@ -452,6 +456,8 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
         secret,
         ...legacySecrets,
         ...String(process.env.VIRELIA_LEGACY_VAULT_SECRETS || '').split(','),
+        // Defaults of older releases: only ever used to decrypt and migrate
+        // a v1 profile that was written with them, never to encrypt.
         'agent-hub-default-secret',
         'virelia-local-secret',
       ]

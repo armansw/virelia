@@ -40,7 +40,7 @@ test('tickets and sessions expire; sessions survive restarts and can be revoked'
     const s3 = a.issueSession('local-admin');
     assert.ok(a.revoke(s3.sid));
     assert.equal(a.verifySession(s3.token), null);
-    assert.equal(store(dir, 'another-key').verifySession(a.issueSession('x').token), null, 'other signing key rejected');
+    assert.equal(store(dir, 'z'.repeat(64)).verifySession(a.issueSession('x').token), null, 'other signing key rejected');
 
     const login = issueLoginTicket('local-admin', 'k'.repeat(64), 120);
     now += 121_000;
@@ -67,4 +67,12 @@ test('changing the passphrase revokes the owner sessions', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('there is no built-in fallback secret for signing or the vault', async () => {
+  const { signToken } = await import('../auth.mjs');
+  const { encryptJson } = await import('../vault.mjs');
+  assert.throws(() => signToken({ uid: 'x' }, ''), /signing key is required/);
+  assert.throws(() => createAuthStore({ file: '/nonexistent/x.json', signingKey: '' }), /no default/);
+  assert.throws(() => encryptJson({ a: 1 }, ''), /vault secret is required/);
 });
