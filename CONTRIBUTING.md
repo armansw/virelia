@@ -19,4 +19,5 @@ npm start         # launch Virelia locally on http://127.0.0.1:8788
 - Never commit `.env`, API keys, server IPs, or personal IDs.
 - Add or update tests in `tests/hub.test.mjs` for new backend or vault behavior.
 - Ensure `npm run check && npm test` passes before opening a pull request.
+- For remote control changes, also run `npm run remote-e2e` the same way: a hub, a computer and a phone-width browser with a virtual passkey.
 - For web UI changes, also run `npm run csp-smoke` (needs a local Playwright with Chromium; it skips without one).
