@@ -444,8 +444,9 @@ test('a chat-level turn runs each offered CLI with its tools off, in an empty pr
   const by = Object.fromEntries(conns.map((c) => [c.cliAgent || c.id, c]));
   assert.equal(by.claude.offered, true);
   assert.equal(by.codex.offered, false);
-  assert.match(by.codex.reason, /tools off/);
+  assert.match(by.codex.reason, /not installed/);
   assert.equal(by.grok.offered, false);
+  assert.match(by.grok.reason, /still reads files/);
   assert.match(await chatOnlyProblem({ provider: 'antigravity', kind: 'openai_compat' }), /Antigravity/);
   assert.match(await chatOnlyProblem({ provider: 'custom', kind: 'openai_compat', baseUrl: 'http://127.0.0.1:11435/v1' }), /Antigravity/);
   assert.equal((await phone.req('POST', '/api/sessions', { mode: by.codex.id })).status, 403);

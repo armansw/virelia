@@ -1,6 +1,7 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
 import { assertOutboundAllowed, connAllowsPrivate, guardedLookup } from './netguard.mjs';
 import { hostedRefusal, isHosted } from './hosted.mjs';
+import { codexChatArgs, codexChatHome, codexChatSupport } from './codex-chat.mjs';
 import {
   ProviderError,
   RETRY_DEFAULTS,
@@ -1102,8 +1103,9 @@ export function extractBlockedActions(res) {
 // ---------------------------------------------------------------- chat only
 // Which CLIs can run a turn with every tool off. Decided from the installed
 // binary's own --help, so an older or changed CLI is not offered rather than
-// run with tools (fail closed). No other CLI has a documented way to turn all
-// tools off: their plan / read-only modes still read files.
+// run with tools (fail closed). Codex additionally has to pass a self-test
+// (codex-chat.mjs). Grok Build is not offered: with every tool removed it still
+// inserts files named with @path in the prompt.
 const chatOnlyCache = new Map(); // binary identity -> reason ('' = supported)
 /** Why this connection cannot run without tools, or '' when it can. */
 export async function chatOnlyProblem(conn) {
@@ -1119,7 +1121,8 @@ export async function chatOnlyProblem(conn) {
     return '';
   }
   const runner = RUNNERS[conn.cliAgent];
-  if (!runner?.chatFlags) return `${label} has no documented way to turn all its tools off (its read-only mode still reads files).`;
+  if (conn.cliAgent === 'grok') return `${label} still reads files named with @ in a message, even with all its tools off.`;
+  if (conn.cliAgent !== 'codex' && !runner?.chatFlags) return `${label} has no documented way to turn all its tools off (its read-only mode still reads files).`;
   const bin = resolveExecutable(runner.bin);
   if (!bin) return `${label} is not installed on this computer.`;
   let id;
@@ -1128,6 +1131,13 @@ export async function chatOnlyProblem(conn) {
     id = `${bin}:${st.mtimeMs}:${st.size}`;
   } catch {
     return `${label} is not installed on this computer.`;
+  }
+  if (conn.cliAgent === 'codex') {
+    // The private home links to this file; a sign-in kept in the system
+    // keyring is not visible there.
+    if (!existsSync(join(codexAuthHome(), 'auth.json'))) return `${label} is not signed in with a sign-in file (${join('.codex', 'auth.json')}), which a chat without tools needs.`;
+    const s = await codexChat(bin, id);
+    return s.problem ? `The installed ${label} ${s.problem}.` : '';
   }
   if (!chatOnlyCache.has(id)) {
     const check = runProcess(bin, ['--help'], { env: buildAgentEnv(process.env, { owner: false }), timeoutMs: 20_000, maxBuffer: 512 * 1024 })
@@ -1139,6 +1149,17 @@ export async function chatOnlyProblem(conn) {
         chatOnlyCache.delete(id); // try again next time
         return `${label} could not be checked for a tools-off mode.`;
       });
+    chatOnlyCache.set(id, check);
+  }
+  return chatOnlyCache.get(id);
+}
+const codexAuthHome = () => AGENT_ENV.CODEX_HOME || join(AGENT_ENV.HOME || homedir(), '.codex');
+function codexChat(bin, id) {
+  if (!chatOnlyCache.has(id)) {
+    const check = codexChatSupport({ bin, run: runProcess, env: buildAgentEnv(process.env, { owner: false }), system: CHAT_ONLY_SYSTEM }).catch(() => {
+      chatOnlyCache.delete(id); // try again next time
+      return { problem: 'could not be checked for a tools-off mode' };
+    });
     chatOnlyCache.set(id, check);
   }
   return chatOnlyCache.get(id);
@@ -1164,12 +1185,27 @@ async function spawnAgentOnce(name, prompt, cwd, opts = {}) {
   } catch (err) {
     return refuse(`Could not prepare an empty folder: ${err.code || 'failed'}`);
   }
-  const res = await spawnAgent(name, prompt, cwd, opts);
-  // Nothing was runnable, so there is nothing to offer an approval for.
-  return { ...res, denials: [] };
+  let chat = null;
+  try {
+    if (name === 'codex') {
+      const bin = resolveExecutable(RUNNERS.codex.bin);
+      const st = statSync(bin);
+      const { features, catalog } = await codexChat(bin, `${bin}:${st.mtimeMs}:${st.size}`);
+      if (!features) return refuse('Codex could not be prepared for a chat without tools.');
+      chat = { features, home: codexChatHome(dirname(cwd), { catalog, auth: codexAuthHome() }) };
+    }
+    const res = await spawnAgent(name, prompt, cwd, { ...opts, chat });
+    // Nothing was runnable, so there is nothing to offer an approval for.
+    // Codex keeps no session of such a run: it gets the conversation each time.
+    return { ...res, denials: [], ...(chat ? { sessionId: null } : {}) };
+  } catch (err) {
+    return refuse(`Could not start ${name}: ${err.code || 'failed'}`);
+  } finally {
+    chat?.home.close();
+  }
 }
 
-function spawnAgent(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess, chatOnly } = {}) {
+function spawnAgent(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess, chatOnly, chat } = {}) {
   const runner = RUNNERS[name];
   if (!runner) return Promise.reject(new Error(`Unknown agent: ${name}`));
   if (isHosted()) {
@@ -1191,11 +1227,13 @@ function spawnAgent(name, prompt, cwd, { signal, onProgress, sessionId, readOnly
   const resolved = !model && !effort ? resolveTierModel(name, tier || 'balanced', 'eco') : { model, effort, tier: tier || 'balanced' };
   if (resolved.model === 'CLI default') resolved.model = undefined;
   const safePrompt = prompt.startsWith('-') ? ' ' + prompt : prompt;
-  const cliArgs = chatOnly
+  const cliArgs = chat
+    ? codexChatArgs(prompt, { cwd, home: chat.home.home, model: resolved.model, effort: resolved.effort, features: chat.features })
+    : chatOnly
     ? runner.chatArgs(safePrompt, { sessionId, model: resolved.model, effort: resolved.effort })
     : runner.args(safePrompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort, dangerFullAccess });
   // Do not let the CLI report on a git checkout above the empty folder.
-  if (chatOnly) run = { ...run, env: { ...run.env, GIT_CEILING_DIRECTORIES: dirname(cwd) } };
+  if (chatOnly) run = { ...run, env: { ...run.env, GIT_CEILING_DIRECTORIES: dirname(cwd), ...(chat ? chat.home.env : {}) } };
 
   if (isRemote) {
     try {
