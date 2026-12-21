@@ -2,7 +2,7 @@
   "expo": {
     "name": "Virelia",
     "slug": "virelia",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -24,7 +24,7 @@
     },
     "android": {
       "package": "com.armansw.virelia",
-      "versionCode": 10001,
+      "versionCode": 10002,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0e0b13"

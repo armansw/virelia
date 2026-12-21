@@ -90,6 +90,18 @@ function relTime(iso) {
   return `${Math.floor(diff / 86400)}d`;
 }
 
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b >= 1073741824) return `${(b / 1073741824).toFixed(1)} GB`;
+  if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+  if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+  return `${b} B`;
+}
+function fmtCount(n) {
+  const v = Number(n) || 0;
+  return v >= 1_000_000 ? `${(v / 1_000_000).toFixed(v % 1_000_000 ? 1 : 0)}M` : v >= 1000 ? `${(v / 1000).toFixed(v % 1000 ? 1 : 0)}k` : String(v);
+}
+
 function fmtTokens(t) {
   if (!t || (!t.input && !t.output)) return '';
   const fmt = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
@@ -722,7 +734,7 @@ function renderMessageHtml(msg) {
 function renderUserFooter() {
   const u = appState.user;
   if (!u) return;
-  $('user-badge').textContent = `${u.firstName}${u.role === 'admin' ? ' · Admin' : ''}`;
+  $('user-badge').textContent = `${u.memberUsername || u.firstName}${u.role === 'admin' ? ' · Admin' : ''}`;
   const avatar = $('user-avatar');
   if (avatar) avatar.textContent = (u.firstName || 'U').slice(0, 1).toUpperCase();
   if ($('stab-admin')) $('stab-admin').hidden = u.role !== 'admin';
@@ -1626,9 +1638,84 @@ function renderOrchestratorView() {
 }
 
 // ---------- Admin View ----------
+// Hosted mode: invite links (single use, expiry, note), members with their
+// usage (disable, enable, delete) and the per-account limits.
+const HOSTED_LIMIT_FIELDS = [
+  ['dailyTokens', 'Tokens per day', 'per account, UTC day; 0 = no hosted cap'],
+  ['maxRuns', 'Replies at once', 'per account'],
+  ['quotaMb', 'Storage (MB)', 'chats, usage and uploads per account'],
+  ['maxUploadMb', 'Largest upload (MB)', ''],
+  ['maxBodyKb', 'Largest request (KB)', ''],
+  ['maxMembers', 'Members', 'invited accounts'],
+];
+function renderHostedAdmin(data) {
+  const h = data.hosted || {};
+  $('hosted-access').hidden = false;
+  $('hosted-limits').hidden = false;
+  const now = Date.now();
+  const invites = data.invites || [];
+  $('hosted-invites-list').innerHTML = invites.length
+    ? invites
+        .map((inv) => {
+          const used = (inv.uses || 0) >= (inv.maxUses || 1);
+          const expired = inv.expiresAt && now > inv.expiresAt;
+          const link = `${location.origin}/#invite=${inv.code}`;
+          const state = used ? 'Used' : expired ? 'Expired' : `Open until ${new Date(inv.expiresAt).toLocaleString()}`;
+          return (
+            `<div class="list-card">` +
+              `<div class="invite-meta"><div style="font-weight:600">${esc(inv.note || 'Invite')}</div>` +
+              `<div class="picker-option-sub">${esc(state)} · created ${esc(new Date(inv.createdAt).toLocaleString())}</div>` +
+              (used || expired ? '' : `<div class="picker-option-sub mono">${esc(link)}</div>`) +
+              `</div>` +
+              `<div class="conn-card-actions">` +
+                (used || expired ? '' : `<button class="btn btn-secondary btn-sm" type="button" data-copy-text="${esc(link)}">Copy link</button>`) +
+                `<button class="btn btn-secondary btn-sm" type="button" data-del-invite="${esc(inv.code)}">${used || expired ? 'Remove' : 'Revoke'}</button>` +
+              `</div>` +
+            `</div>`
+          );
+        })
+        .join('')
+    : `<div class="empty-inline">No invite links yet.</div>`;
+
+  const lim = h.limits || {};
+  const envLim = h.envLimits || {};
+  const over = h.overrides || {};
+  $('hosted-limits-form').innerHTML =
+    HOSTED_LIMIT_FIELDS.map(
+      ([k, label, sub]) =>
+        `<label class="field"><span>${esc(label)}</span>` +
+        `<input type="number" min="0" step="1" data-hosted-limit="${k}" value="${k in over ? esc(String(over[k])) : ''}" placeholder="${esc(String(envLim[k] ?? lim[k] ?? ''))}" />` +
+        (sub ? `<small class="picker-option-sub">${esc(sub)}</small>` : '') +
+        `</label>`,
+    ).join('') +
+    `<div class="form-actions"><button class="btn btn-primary" type="submit">Save limits</button><span class="picker-option-sub">${esc(`${h.members ?? 0} of ${lim.maxMembers ?? '?'} members`)}</span></div>`;
+
+  $('users-list').innerHTML = (data.users || [])
+    .map((u) => {
+      const name = u.memberUsername || u.username || u.firstName;
+      const usage = `${fmtCount(u.todayTokens || 0)} tokens today · ${fmtBytes(u.storageBytes || 0)} of ${lim.quotaMb ?? '?'} MB`;
+      return (
+        `<div class="list-card">` +
+          `<div><div style="font-weight:600">${esc(name)}${u.inviteNote ? ` <span class="picker-option-sub">(${esc(u.inviteNote)})</span>` : ''}</div>` +
+          `<div class="picker-option-sub">${esc(u.role === 'admin' ? 'Owner' : u.status === 'active' ? 'Active' : 'Disabled')} · ${esc(usage)}</div></div>` +
+          (u.role === 'admin'
+            ? `<span class="conn-status-pill is-ok">Owner</span>`
+            : `<div class="conn-card-actions">` +
+                (u.status === 'active'
+                  ? `<button class="btn btn-secondary btn-sm" type="button" data-user-status="${esc(u.id)}:blocked">Disable</button>`
+                  : `<button class="btn btn-primary btn-sm" type="button" data-user-status="${esc(u.id)}:active">Enable</button>`) +
+                `<button class="btn btn-danger btn-sm" type="button" data-delete-user="${esc(u.id)}" data-user-name="${esc(name)}">Delete</button>` +
+              `</div>`) +
+        `</div>`
+      );
+    })
+    .join('');
+}
+
 function renderAdminView() {
   const data = appState.adminData;
   if (!data) return;
+  if (appState.hosted) return renderHostedAdmin(data);
   $('btn-policy-invite').classList.toggle('is-selected', data.policy === 'invite');
   $('btn-policy-open').classList.toggle('is-selected', data.policy === 'open');
 
@@ -1957,6 +2044,20 @@ async function resolveApproval(id, approve, scope = document) {
 async function refreshAccountSessions() {
   const el = $('account-sessions');
   if (!el) return;
+  const usage = $('hosted-usage');
+  if (usage) {
+    usage.hidden = !appState.hosted;
+    if (appState.hosted) {
+      api('/api/me')
+        .then((me) => {
+          const h = me.hosted;
+          if (!h) return;
+          const cap = h.limits.dailyTokens ? ` of ${fmtCount(h.limits.dailyTokens)}` : '';
+          usage.textContent = `This hosted server: ${fmtCount(h.todayTokens)}${cap} tokens used today (resets 00:00 UTC) · storage ${fmtBytes(h.storageBytes)} of ${h.limits.quotaMb} MB · ${h.limits.maxRuns} reply at a time.`;
+        })
+        .catch(() => {});
+    }
+  }
   try {
     const { sessions } = await api('/api/auth/sessions');
     const fmt = (sec) => new Date(sec * 1000).toLocaleString();
@@ -2921,6 +3022,10 @@ async function bootAuthorizedSession() {
     return;
   }
   appState.user = me.user;
+  // Hosted mode: host features are hidden here and refused by the server.
+  appState.hosted = me.hosted || null;
+  document.body.classList.toggle('is-hosted', Boolean(appState.hosted));
+  if ($('account-password-form')) $('account-password-form').hidden = !(appState.hosted && me.user?.memberUsername);
   appState.elevation = me.elevation || 'unavailable';
   appState.botUsername = me.botUsername || '';
   appState.presets = me.presets || [];
@@ -2976,7 +3081,28 @@ async function signOut(everywhere = false) {
   await handleSessionEnded(everywhere ? 'Signed out on every device.' : 'Signed out.');
 }
 
-async function authenticateAndBoot(inviteCode = '', password = '', notice = '') {
+// Hosted mode: an invite link (#invite=CODE) opens the "create account" form.
+async function showJoinForm(code) {
+  document.body.classList.add('is-hosted');
+  for (const id of ['password-form', 'member-form', 'invite-form']) if ($(id)) $(id).hidden = true;
+  $('auth-title').textContent = 'Join Virelia';
+  $('join-form').dataset.code = code;
+  $('join-form').hidden = true;
+  $('auth-gate').hidden = false;
+  try {
+    const r = await fetch('/api/auth/invite', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, check: true }) });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || 'This invite link does not work.');
+    $('auth-message').textContent = `You were invited to this Virelia server. Choose a username and a password; the link works once${data.expiresAt ? ` and until ${new Date(data.expiresAt).toLocaleString()}` : ''}.`;
+    $('join-form').hidden = false;
+    $('join-username-input').focus();
+  } catch (err) {
+    $('auth-message').textContent = `${err.message} Already have an account? Sign in below.`;
+    $('member-form').hidden = false;
+  }
+}
+
+async function authenticateAndBoot(inviteCode = '', password = '', notice = '', member = null) {
   $('auth-gate').hidden = true;
   $('auth-title').textContent = 'Welcome to Virelia';
   // One-time sign-in links carry #login=<ticket>; it is exchanged for a
@@ -2993,10 +3119,17 @@ async function authenticateAndBoot(inviteCode = '', password = '', notice = '') 
   const savedToken = localStorage.getItem('virelia_token') || sessionStorage.getItem('agent_hub_token');
   const initData = tg?.initData || '';
 
+  if (hashInvite && !member) {
+    const modeInfo = await fetch('/api/auth/mode').then((r) => r.json()).catch(() => ({}));
+    if (modeInfo.hosted) return showJoinForm(inviteCode);
+  }
+
   try {
     let authRes;
-    if (notice && !password) throw new Error(notice);
-    if (password) {
+    if (notice && !password && !member) throw new Error(notice);
+    if (member) {
+      authRes = await api('/api/auth', { method: 'POST', json: member });
+    } else if (password) {
       authRes = await api('/api/auth', { method: 'POST', json: { password } });
     } else if (loginTicket) {
       try {
@@ -3020,8 +3153,18 @@ async function authenticateAndBoot(inviteCode = '', password = '', notice = '') 
     localStorage.removeItem('virelia_token');
     sessionStorage.removeItem('agent_hub_token');
     const modeInfo = await fetch('/api/auth/mode').then((r) => r.json()).catch(() => ({}));
-    $('auth-message').textContent = err.message;
+    $('auth-message').textContent =
+      modeInfo.hosted && /Standalone mode active|Sign in with your admin passphrase/.test(err.message)
+        ? 'Sign in with your username and password. The owner signs in with the passphrase.'
+        : err.message;
+    document.body.classList.toggle('is-hosted', Boolean(modeInfo.hosted));
     if ($('password-form')) $('password-form').hidden = !modeInfo.passwordEnabled;
+    if ($('member-form')) $('member-form').hidden = !modeInfo.memberLogin;
+    if ($('join-form')) $('join-form').hidden = true;
+    if (modeInfo.hosted && $('auth-password-input')) {
+      $('auth-password-input').placeholder = 'Only the owner has it';
+      $('auth-password-label').textContent = 'Owner passphrase';
+    }
     $('invite-form').hidden = !err.data?.needsInvite;
     if (inviteCode) $('invite-code-input').value = inviteCode;
     $('auth-gate').hidden = false;
@@ -3434,9 +3577,9 @@ function renderFirstRun() {
   if (firstRun.step === 'choose') {
     html =
       `<p class="panel-sub fr-lead">Connect one model to start. You can add more later in Connections.</p>` +
-      firstRunCard('cli', 'A subscription you already pay for', 'Claude Code, Codex or Grok, signed in on this server') +
+      (appState.hosted ? '' : firstRunCard('cli', 'A subscription you already pay for', 'Claude Code, Codex or Grok, signed in on this server')) +
       firstRunCard('api', 'An API key', 'OpenAI, Anthropic, Google, xAI, OpenRouter and more') +
-      firstRunCard('local', 'A model running on this machine or your network', 'Ollama, LM Studio, vLLM, llama.cpp and other local runtimes') +
+      (appState.hosted ? '' : firstRunCard('local', 'A model running on this machine or your network', 'Ollama, LM Studio, vLLM, llama.cpp and other local runtimes')) +
       `<div class="form-actions"><button class="btn btn-secondary btn-sm" type="button" data-fr-skip>Skip for now</button></div>`;
   } else if (firstRun.step === 'cli') {
     const clis = appState.connections.filter((c) => c.kind === 'cli');
@@ -3813,6 +3956,42 @@ function bindEvents() {
   $('invite-form').addEventListener('submit', (e) => {
     e.preventDefault();
     authenticateAndBoot($('invite-code-input').value.trim());
+  });
+  $('member-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const username = $('member-username-input').value.trim();
+    const pw = $('member-password-input').value;
+    if (username && pw) authenticateAndBoot('', '', '', { username, password: pw });
+  });
+  $('join-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = $('join-username-input').value.trim();
+    const pw = $('join-password-input').value;
+    if (pw !== $('join-password2-input').value) {
+      $('auth-message').textContent = 'The two passwords are different.';
+      return;
+    }
+    try {
+      const r = await api('/api/auth/invite', { method: 'POST', json: { code: $('join-form').dataset.code || '', username, password: pw } });
+      appState.token = r.token;
+      localStorage.setItem('virelia_token', r.token);
+      $('join-form').hidden = true;
+      await bootAuthorizedSession();
+    } catch (err) {
+      $('auth-message').textContent = err.message;
+    }
+  });
+  $('account-password-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/account/password', { method: 'POST', json: { current: $('account-pw-current').value, next: $('account-pw-next').value } });
+      $('account-pw-current').value = '';
+      $('account-pw-next').value = '';
+      showToast('Password changed; other devices were signed out');
+      refreshAccountSessions();
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   $('btn-theme').addEventListener('click', () => {
@@ -4972,8 +5151,49 @@ function bindEvents() {
     }
   });
 
+  // Hosted mode: invite links and limits.
+  $('hosted-invite-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api('/api/admin/invites', { method: 'POST', json: { note: $('hosted-invite-note').value.trim(), ttlHours: Number($('hosted-invite-ttl').value) || 72 } });
+      $('hosted-invite-note').value = '';
+      const link = `${location.origin}${r.path}`;
+      await refreshAdmin();
+      await navigator.clipboard?.writeText(link).catch(() => {});
+      showToast('Invite link created and copied');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $('hosted-limits-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const limits = {};
+    for (const input of $('hosted-limits-form').querySelectorAll('[data-hosted-limit]')) {
+      limits[input.dataset.hostedLimit] = input.value.trim() === '' ? null : Number(input.value);
+    }
+    try {
+      await api('/api/admin/hosted', { method: 'PUT', json: { limits } });
+      await refreshAdmin();
+      showToast('Limits saved');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
   // Admin View events (inside Settings -> Access)
   $('spanel-admin').addEventListener('click', async (e) => {
+    const delUser = e.target.closest('[data-delete-user]');
+    if (delUser) {
+      if (!confirm(`Delete ${delUser.dataset.userName}? Their chats, usage, uploads and saved API keys are removed. This cannot be undone.`)) return;
+      try {
+        await api(`/api/admin/users/${encodeURIComponent(delUser.dataset.deleteUser)}`, { method: 'DELETE' });
+        await refreshAdmin();
+        showToast('Member deleted');
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
     const copyBtn = e.target.closest('[data-copy-text]');
     if (copyBtn) {
       await navigator.clipboard.writeText(copyBtn.dataset.copyText).catch(() => {});

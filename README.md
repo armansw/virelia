@@ -78,6 +78,42 @@ Then click **Connections → Local Models → Scan local runtimes** inside Virel
 
 ---
 
+## Hosted mode
+
+`VIRELIA_HOSTED=1` runs Virelia as an always-on web service for you and the people you invite, on a server that also runs other things (for example behind Caddy at `https://hub.example.com`). Everyone brings their own API keys. Because the server is shared, everything that could reach the machine itself is turned off **for every account, the owner included**, and refused by the server (HTTP 403 with `errorKind: "hosted_disabled"`), not only hidden in the app:
+
+| Off in hosted mode | Why |
+| --- | --- |
+| Host shell, `!command`, the local-model tool loop (BASH / READ_FILE / WRITE_FILE), voice transcription (a local Whisper process) | They run programs on the server. Virelia starts no processes at all in hosted mode. |
+| CLI agents (Claude Code, Codex, Grok Build), their sign-in, Team mode, Antigravity and `agy-bridge`; Auto never plans with them | Same: they are programs on the server with access to its files. |
+| Local model discovery and scans, local model connections, health sweeps, custom endpoints and hooks on loopback, LAN, private or metadata addresses (the owner's **Private network** switch too) | Requests to private addresses could reach the other services on the machine. Outbound requests are public-only (netguard ignores every private-address override). |
+| SSH servers (adding, probing, using any server) and git (diff, commit) | Remote and local command execution. Chats run "nowhere": API calls only, files stay in the data directory. |
+| Installing updates from the app | It runs git and restarts the service; update checks still notify the owner. |
+| VIOLET, the Telegram bot, the MCP server, scheduled tasks, preview accounts and open sign-up | They depend on the above or on Telegram. `mcp-server.mjs` and `agy-bridge.mjs` refuse to start. |
+
+What stays: chats and Auto with **API-key providers at their own public hosts** (OpenAI, Anthropic, Google Gemini, xAI, OpenRouter, DeepSeek, Groq) and **Custom (OpenAI-compatible)** on a public `https://` URL; web search only through a public provider you configure (`VIRELIA_BRAVE_API_KEY`, or a SearXNG on a public `https://` URL); uploads (kept in the data directory); usage, caps, notifications (Web Push, public ntfy/webhooks); `/healthz` and `/healthz?deep=1`. The service refuses to start as root.
+
+**Accounts.** You (the owner) sign in with the standalone passphrase (`VIRELIA_ADMIN_PASSWORD`, or the one generated in `.standalone-auth.json` in the data directory). To add someone, open **Settings → Access**, write an optional note, pick an expiry (1 to 30 days) and **Create invite link**; the link (`https://<your host>/#invite=…`) is copied. It works once; you can revoke it until it is used. The person opens it, chooses a username and a password (10+ characters, stored as an scrypt hash in `member-credentials.json`, never in the registry) and lands in their own workspace with their own encrypted vault for API keys, chats and usage; members can't see each other's or your data. Members sign in on the same page with username and password and can change their password under **Settings → Account** (other devices are signed out). In **Settings → Access** you see each member's tokens today and storage, and can **Disable** (signs them out at once), **Enable** or **Delete** them (deleting removes their chats, usage, uploads, workspace and saved keys). Failed sign-ins and invite guesses back off per address and per username like the passphrase.
+
+**Limits per account** (the owner's too), set in the environment and changeable by the owner in **Settings → Access** (saved in `hosted-settings.json`; empty fields return to the environment value):
+
+| Setting | Default | Variable |
+| --- | --- | --- |
+| Tokens per day (UTC), counted like the daily cap; 0 = no hosted cap | 2,000,000 | `VIRELIA_HOSTED_DAILY_TOKENS` |
+| Replies running at once | 1 | `VIRELIA_HOSTED_MAX_RUNS` |
+| Largest JSON request | 1024 KB | `VIRELIA_HOSTED_MAX_BODY_KB` |
+| Largest upload | 10 MB | `VIRELIA_HOSTED_MAX_UPLOAD_MB` |
+| Storage in the data directory (chats, usage, uploads, workspace); over it, uploads, new chats and new turns are refused with `errorKind: "quota"` | 100 MB | `VIRELIA_HOSTED_QUOTA_MB` |
+| Invited members | 20 | `VIRELIA_HOSTED_MAX_MEMBERS` |
+
+The existing history caps (`VIRELIA_MAX_SESSIONS`, `VIRELIA_MAX_SESSION_MESSAGES`, …) still apply, and each account's own session and daily caps can only lower these.
+
+**Running it.** [`deploy/virelia-hosted.service`](deploy/virelia-hosted.service) is a systemd unit that runs the checkout in `/opt/virelia` as a throwaway unprivileged user (`DynamicUser`) on `127.0.0.1:8790`, with its data in `/var/lib/virelia` (`StateDirectory`), the passphrase in a root-only `/etc/virelia/hosted.env`, and a tight sandbox: read-only system, no home directories, private `/tmp` and devices, no capabilities or privilege changes, `@system-service` system calls only, IPv4/IPv6/Unix sockets only, private and link-local address ranges dropped by the kernel, 350 MB memory, 60% of a CPU and 64 tasks. Copy [`deploy/virelia-hosted.service.d/secrets.conf.example`](deploy/virelia-hosted.service.d/secrets.conf.example) to `/etc/systemd/system/virelia-hosted.service.d/secrets.conf` and list the other services' directories so they are invisible to Virelia. The steps are at the top of the unit file. Put Caddy in front (`reverse_proxy 127.0.0.1:8790`); it adds the visitor's address to `X-Forwarded-For`, which the sign-in backoff uses. For monitoring, `GET /healthz` needs nothing and `/healthz?deep=1` takes `X-Virelia-Health-Token` (`VIRELIA_HEALTH_TOKEN` in `hosted.env`).
+
+**Updating** (the app only tells you): `git -C /opt/virelia fetch --tags && git -C /opt/virelia checkout vX.Y.Z && systemctl restart virelia-hosted`.
+
+**Backups.** Everything is in the data directory: back up `/var/lib/private/virelia` (with `DynamicUser`; `/var/lib/virelia` otherwise) as a whole, for example with the service stopped or from a filesystem snapshot. It must include `.virelia-keys.json`: without it the encrypted API keys of every account cannot be opened. `member-credentials.json` holds the members' password hashes, `users.json` the accounts and invites, `users/<id>/` each account's vault, chats and usage. Keep the backup as private as the server.
+
 ## Updating
 
 Virelia asks GitHub for the latest release when it starts and every 6 hours. When a newer version exists, admins see a notice at the top of the app with the release notes and **Update now** (or **How to update**), **Later** (hides it for a day) and **Skip this version**. Members don't see it. **Settings → About** shows your version, the last check and the last update, and lets an admin check now, change the interval or turn checks off (`VIRELIA_UPDATE_CHECK=0` turns them off for good, `VIRELIA_UPDATE_INTERVAL_HOURS` changes the default). What the check sends is described in [SECURITY.md](SECURITY.md).
@@ -189,6 +225,7 @@ When to search is per account (**Settings → Web search**): **Ask** (default) o
 - [`log.mjs`](log.mjs) — Text or JSON logs (`VIRELIA_LOG_FORMAT=json`) that drop content and secrets.
 - [`agents.mjs`](agents.mjs) — CLI runners (`claude`, `codex`, `grok`), OpenAI/Anthropic/Local streaming, model discovery (`discoverModels`, `scanLocalRuntimes`), complexity router, and SSH wrapper.
 - [`vault.mjs`](vault.mjs) — AES-256-GCM per-user encrypted vault, invite registry, and `ed25519` SSH keypair generator.
+- [`hosted.mjs`](hosted.mjs) — Hosted mode policy (which connections are allowed, per-account limits) and the members' scrypt password store.
 - [`setup.mjs`](setup.mjs) — Interactive CLI setup wizard (`npm run setup`).
 - [`webapp/`](webapp/) — Vanilla ES module PWA & Telegram Mini App (`index.html`, `styles.css`, `app.js`).
 

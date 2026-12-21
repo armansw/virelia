@@ -340,6 +340,9 @@ function manualCommands(install, tag, appDir) {
   if (install.type === 'docker') {
     return [`cd <your virelia checkout>`, `git fetch --tags origin && git checkout ${t}`, 'docker compose up -d --build'];
   }
+  if (install.type === 'hosted') {
+    return [`# Hosted mode: as the operator, in the checkout the service runs from:`, `git fetch --tags origin && git checkout ${t} && npm run check`, 'sudo systemctl restart virelia-hosted'];
+  }
   if (install.type === 'copy') {
     return [
       `# This install is not a git checkout. In the checkout you deploy from:`,
@@ -386,7 +389,8 @@ export function createUpdater({
   const defaultInterval = envInterval > 0 && envInterval <= 24 * 30 ? envInterval : DEFAULT_INTERVAL_HOURS;
 
   const currentVersion = readPackageVersion(appDir);
-  const install = installOverride || detectInstall({ appDir, env });
+  // Hosted mode never runs git or restarts itself: checks only notify.
+  const install = installOverride || (String(env.VIRELIA_HOSTED || '').trim() === '1' ? { type: 'hosted' } : detectInstall({ appDir, env }));
   let currentCommit = '';
 
   let state = { settings: { enabled: true, intervalHours: defaultInterval }, dismissals: {}, cache: {}, lastCheck: null };
@@ -489,6 +493,7 @@ export function createUpdater({
   function installability() {
     if (install.type === 'docker') return { canInstall: false, reason: 'Docker installs are updated by rebuilding the image.' };
     if (install.type === 'copy') return { canInstall: false, reason: 'This install is not a git checkout.' };
+    if (install.type === 'hosted') return { canInstall: false, reason: 'Hosted mode: the operator installs updates on the server (README, Hosted mode).' };
     const sup = install.supervisor || { kind: 'manual' };
     if (sup.kind === 'systemd' && !systemdRun) return { canInstall: false, reason: 'systemd-run is not available, so Virelia cannot restart its own service.' };
     if (sup.kind === 'manual') return { canInstall: false, reason: 'Virelia does not know how it was started, so it cannot restart itself.' };

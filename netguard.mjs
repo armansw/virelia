@@ -6,6 +6,8 @@
 //   never allowed: no model server lives there, cloud credentials do.
 // - Loopback and private ranges are allowed only when the caller says so
 //   (`allowPrivate`), i.e. for a local-model provider configured by the owner.
+// - In hosted mode (VIRELIA_HOSTED=1) private and loopback addresses are
+//   refused for every caller; `allowPrivate` is ignored.
 // - Hostnames are resolved and every address is checked, so a public-looking
 //   name that points at 127.0.0.1 is treated as loopback.
 import { lookup as dnsLookup } from 'node:dns';
@@ -72,10 +74,17 @@ export function classifyAddress(ip) {
   return 'private'; // not an IP: treat conservatively
 }
 
+// Hosted mode (VIRELIA_HOSTED=1, see hosted.mjs) is public-only: no caller
+// can allow private or loopback addresses, whatever it asks for.
+const hostedMode = () => String(process.env.VIRELIA_HOSTED || '').trim() === '1';
+
 function checkAddress(ip, allowPrivate, host) {
   const cls = classifyAddress(ip);
   if (cls === 'link-local') {
     throw new OutboundBlockedError(`Blocked request to ${host}: link-local/metadata addresses are never allowed.`);
+  }
+  if (cls === 'private' && hostedMode()) {
+    throw new OutboundBlockedError(`Blocked request to ${host}: this hosted server only connects to public addresses (no loopback, LAN or private networks).`);
   }
   if (cls === 'private' && !allowPrivate) {
     throw new OutboundBlockedError(

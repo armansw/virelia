@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 export const PROVIDER_PRESETS = [
   {
@@ -516,7 +516,9 @@ export function defaultOrchestratorConfig(connections) {
 // `secret` and `legacySecrets` are only used to read profiles written by older
 // versions (v1, scrypt of the bot token / standalone secret); those profiles
 // are backed up and re-encrypted with the vault key on first read.
-export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secret = '', legacySecrets = [] }) {
+// `hosted` (hosted.mjs): every account's workspace and home are kept inside
+// the data directory, including the owner's.
+export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secret = '', legacySecrets = [], hosted = false }) {
   const usersFile = join(hubDir, 'users.json');
   const usersDir = join(hubDir, 'users');
   const workspacesDir = join(hubDir, 'workspaces');
@@ -614,8 +616,15 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     return uDir;
   }
 
+  // Hosted mode: the owner works inside the data directory too (a view, not
+  // saved, so switching hosted mode off restores the owner's own folders).
+  function hostedView(u) {
+    if (!hosted || !u || (u.role !== 'admin' && String(u.id) !== adminId)) return u;
+    return { ...u, workspaceDir: join(workspacesDir, String(u.id)), cliHome: join(usersDir, String(u.id), 'home'), allowShell: false };
+  }
+
   function getUser(userId) {
-    const u = registry.users[String(userId)] || null;
+    const u = hostedView(registry.users[String(userId)] || null);
     if (u) ensureUserDirs(u);
     if (u?.role === 'admin' && u.id === 'local-admin' && process.env.VIRELIA_VIOLET === '1' && process.env.HOME)
       return {...u, cliHome: process.env.HOME};
@@ -673,20 +682,89 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     return true;
   }
 
-  function createInvite({ maxUses = 5, ttlHours = 168 } = {}) {
+  function createInvite({ maxUses = 5, ttlHours = 168, note = '' } = {}) {
     // 128-bit codes. Shorter codes issued by older versions keep working until
     // they expire (consumeInvite compares whole codes).
     const code = randomBytes(16).toString('hex').toUpperCase();
     const invite = {
       code,
-      maxUses: Math.max(1, Number(maxUses || 5)),
+      maxUses: Math.max(1, Math.min(100, Math.floor(Number(maxUses || 5)) || 1)),
       uses: 0,
       createdAt: Date.now(),
-      expiresAt: Date.now() + Math.max(1, Number(ttlHours || 168)) * 3600_000,
+      expiresAt: Date.now() + Math.max(1, Math.min(24 * 90, Number(ttlHours || 168) || 168)) * 3600_000,
+      ...(String(note || '').trim() ? { note: String(note).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80) } : {}),
     };
     registry.invites = [invite, ...registry.invites].slice(0, 30);
     saveRegistry();
     return invite;
+  }
+
+  /** The invite if it can still be used (not expired, uses left), else null. */
+  function peekInvite(code) {
+    const clean = String(code || '').trim().toUpperCase();
+    if (!clean) return null;
+    const inv = registry.invites.find((i) => i.code.toUpperCase() === clean);
+    if (!inv || (inv.expiresAt && Date.now() > inv.expiresAt) || (inv.maxUses && inv.uses >= inv.maxUses)) return null;
+    return { ...inv };
+  }
+
+  /**
+   * A member account created from an invite (hosted mode: username and
+   * password, no Telegram). Consumes the invite; null when it can't be used.
+   */
+  function createMemberFromInvite({ username, inviteCode }) {
+    const inv = peekInvite(inviteCode);
+    if (!inv || !consumeInvite(inviteCode)) return null;
+    let uid;
+    do uid = `m-${randomBytes(6).toString('hex')}`;
+    while (registry.users[uid]);
+    const user = {
+      id: uid,
+      firstName: String(username),
+      username: String(username),
+      role: 'member',
+      status: 'active',
+      auth: 'password',
+      workspaceDir: join(workspacesDir, uid),
+      cliHome: join(usersDir, uid, 'home'),
+      allowShell: false,
+      ...(inv.note ? { inviteNote: inv.note } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    placeMember(user);
+    registry.users[uid] = user;
+    saveRegistry();
+    ensureUserDirs(user);
+    return user;
+  }
+
+  /**
+   * Delete a member and everything Virelia keeps for them in the data
+   * directory (profile and vault, chats, usage, workspace, home). The owner
+   * cannot be deleted. Returns the removed record or null.
+   */
+  function deleteUser(userId) {
+    const uid = String(userId);
+    const u = registry.users[uid];
+    if (!u || uid === adminId || u.role === 'admin') return null;
+    delete registry.users[uid];
+    saveRegistry();
+    const inside = (p) => {
+      const r = resolve(String(p || ''));
+      return r.startsWith(`${resolve(hubDir)}/`) && r !== resolve(hubDir);
+    };
+    const dirs = [join(usersDir, uid), join(workspacesDir, uid), u.workspaceDir, u.cliHome];
+    if (isIsolatedHome(u.cliHome)) {
+      try {
+        dirs.push(memberDirs(uid).base);
+      } catch {}
+    }
+    for (const d of new Set(dirs)) {
+      if (!d) continue;
+      if (inside(d) || isIsolatedHome(d)) rmSync(d, { recursive: true, force: true });
+    }
+    for (const f of [...profileCache.keys()]) if (f.startsWith(`${join(usersDir, uid)}/`)) profileCache.delete(f);
+    return u;
   }
 
   function deleteInvite(code) {
@@ -725,7 +803,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
   }
 
   function listUsers() {
-    return Object.values(registry.users).sort((a, b) => (a.role === 'admin' ? -1 : b.role === 'admin' ? 1 : (b.createdAt || '').localeCompare(a.createdAt || '')));
+    return Object.values(registry.users).map(hostedView).sort((a, b) => (a.role === 'admin' ? -1 : b.role === 'admin' ? 1 : (b.createdAt || '').localeCompare(a.createdAt || '')));
   }
 
   // Per-user encrypted profile (connections + orchestrator config)
@@ -1024,7 +1102,9 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     return { ok: true, profile };
   }
 
-  function upsertConnection(userId, input) {
+  // `validate(next)` may throw to refuse the result before anything is saved
+  // (hosted mode: only public API-key providers).
+  function upsertConnection(userId, input, { validate } = {}) {
     const profile = getUserProfile(userId);
     const id = input.id && typeof input.id === 'string' ? input.id.trim() : `conn-${randomBytes(4).toString('hex')}`;
     const existingIdx = profile.connections.findIndex((c) => c.id === id);
@@ -1088,6 +1168,7 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
       next.keyDropped = `Key removed because the base URL changed from ${urlOrigin(existing.baseUrl) || '(none)'}; enter it again.`;
     }
     if (next.apiKey) delete next.keyDropped;
+    if (validate) validate(next);
 
     if (existingIdx >= 0) profile.connections[existingIdx] = next;
     else profile.connections.push(next);
@@ -1326,6 +1407,9 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     getUser,
     registerOrUpdateUser,
     createInvite,
+    peekInvite,
+    createMemberFromInvite,
+    deleteUser,
     deleteInvite,
     setPolicy,
     updateUser,

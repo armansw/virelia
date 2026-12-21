@@ -1,0 +1,120 @@
+# Virelia in hosted mode (README "Hosted mode"): a shared web service for the
+# owner and invited members, API-key providers only, on a server that also
+# runs other things. The app refuses shell, CLI agents, local models, private
+# networks, SSH, git and self-update by itself; this unit adds an OS sandbox
+# so a bug in it still cannot reach the rest of the machine.
+#
+# Install (as root):
+#   git clone https://github.com/armansw/virelia.git /opt/virelia   # root-owned, read-only to the service
+#   git -C /opt/virelia checkout vX.Y.Z
+#   install -m 0644 /opt/virelia/deploy/virelia-hosted.service /etc/systemd/system/
+#   install -d -m 0700 /etc/virelia
+#   printf 'VIRELIA_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 24)" > /etc/virelia/hosted.env
+#   chmod 0600 /etc/virelia/hosted.env                              # read by systemd as root, never by the app user
+#   # Hide this machine's secrets from the service (see the drop-in example):
+#   install -d /etc/systemd/system/virelia-hosted.service.d
+#   install -m 0644 /opt/virelia/deploy/virelia-hosted.service.d/secrets.conf.example \
+#     /etc/systemd/system/virelia-hosted.service.d/secrets.conf     # then edit the paths
+#   systemctl daemon-reload && systemctl enable --now virelia-hosted
+#   systemd-analyze security virelia-hosted                         # review the exposure score
+#
+# Data, keys and vault: /var/lib/virelia (StateDirectory; with DynamicUser it
+# lives in /var/lib/private/virelia). Back it up as a whole, including
+# .virelia-keys.json: without that file the encrypted API keys are lost.
+#
+# Caddy in front (TLS), e.g.:
+#   hub.virelia.armstep.com {
+#     reverse_proxy 127.0.0.1:8790
+#   }
+
+[Unit]
+Description=Virelia (hosted mode)
+Documentation=https://github.com/armansw/virelia#hosted-mode
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# A throwaway unprivileged account allocated by systemd (no shell, no home,
+# no files outside its StateDirectory). To use a fixed account instead, set
+# DynamicUser=no and User=/Group= to a dedicated system user.
+DynamicUser=yes
+StateDirectory=virelia
+StateDirectoryMode=0700
+WorkingDirectory=/opt/virelia
+ExecStart=/usr/bin/node /opt/virelia/telegram-bot.mjs
+EnvironmentFile=-/etc/virelia/hosted.env
+Environment=VIRELIA_HOSTED=1
+Environment=NODE_ENV=production
+Environment=NODE_OPTIONS=--max-old-space-size=256
+Environment=HOME=%S/virelia
+Environment=AGENT_HUB_DIR=%S/virelia
+Environment=WEBAPP_HOST=127.0.0.1
+Environment=WEBAPP_PORT=8790
+Environment=WEBAPP_URL=https://hub.virelia.armstep.com
+# The reverse proxy on this machine is the only client; it appends the
+# visitor's address to X-Forwarded-For, which the sign-in backoff uses.
+Environment=VIRELIA_TRUST_PROXY=1
+Environment=VIRELIA_LOG_FORMAT=json
+# Limits per account (README "Hosted mode"); the owner can change them in
+# Settings > Access. Uncomment to change the defaults.
+#Environment=VIRELIA_HOSTED_DAILY_TOKENS=2000000
+#Environment=VIRELIA_HOSTED_MAX_RUNS=1
+#Environment=VIRELIA_HOSTED_MAX_BODY_KB=1024
+#Environment=VIRELIA_HOSTED_MAX_UPLOAD_MB=10
+#Environment=VIRELIA_HOSTED_QUOTA_MB=100
+#Environment=VIRELIA_HOSTED_MAX_MEMBERS=20
+# Monitoring: GET /healthz (no sign-in) and /healthz?deep=1 with
+# X-Virelia-Health-Token (put VIRELIA_HEALTH_TOKEN in /etc/virelia/hosted.env).
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+# ---- resources
+MemoryHigh=300M
+MemoryMax=350M
+MemorySwapMax=0
+CPUQuota=60%
+TasksMax=64
+LimitNOFILE=4096
+LimitCORE=0
+
+# ---- sandbox
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+KeyringMode=private
+# Node's JIT needs writable+executable memory, so MemoryDenyWriteExecute stays off.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @module
+SystemCallErrorNumber=EPERM
+# Network: loopback stays reachable (Caddy connects to 127.0.0.1:8790), the
+# public internet is needed for the model APIs; private, link-local and
+# multicast ranges are dropped by the kernel too, not only by the app.
+IPAddressDeny=link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7 169.254.0.0/16 fe80::/10
+DevicePolicy=closed
+
+[Install]
+WantedBy=multi-user.target

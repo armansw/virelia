@@ -1,4 +1,10 @@
 import readline from 'node:readline';
+
+// Hosted mode never runs CLI agents, so there is no MCP server to offer.
+if (String(process.env.VIRELIA_HOSTED || '').trim() === '1') {
+  console.error('The Virelia MCP server is not available in hosted mode (VIRELIA_HOSTED=1).');
+  process.exit(78);
+}
 import { checkStatus, DEFAULT_CWD, runAgent, runTeam } from './agents.mjs';
 
 const TOOLS = [

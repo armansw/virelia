@@ -65,7 +65,21 @@ import { log } from './log.mjs';
 import { createNotifier } from './notify.mjs';
 import { checkHookUrl, publicHooks } from './notify-hooks.mjs';
 import {
+  createCredentialStore,
+  createHostedSettings,
+  diskUsage,
+  HOSTED_DISABLED,
+  hostedConnectionProblem,
+  hostedRefusal,
+  hostedUrlProblem,
+  isHosted,
+  normalizeUsername,
+  passwordProblem,
+  usernameProblem,
+} from './hosted.mjs';
+import {
   createVaultManager,
+  defaultServersForUser,
   loadOrCreateHubKeys,
   loadOrCreateVapidKeys,
   notifySettings,
@@ -370,8 +384,9 @@ function htmlSecurityHeaders(rel) {
 export function clientError(err, fallbackStatus = 500) {
   const status = Number(err?.status) || fallbackStatus;
   if (status >= 400 && status < 500 && err?.message) {
-    return { status, body: { error: err.message, ...(err.code ? { code: err.code } : {}) } };
+    return { status, body: { error: err.message, ...(err.code ? { code: err.code } : {}), ...(err.errorKind ? { errorKind: err.errorKind } : {}) } };
   }
+  if (status === 507 && err?.message) return { status, body: { error: err.message, code: err.code || 'QUOTA', errorKind: err.errorKind || 'quota' } };
   if (err?.code === 'VAULT_LOCKED') {
     log.error('vault_locked', 'Vault locked', { error: err.message });
     return {
@@ -649,7 +664,7 @@ export function startWebAppServer(deps) {
   const {
     port = Number(process.env.WEBAPP_PORT || 8788),
     host = process.env.WEBAPP_HOST || '127.0.0.1',
-    botToken = '',
+    botToken: depsBotToken = '',
     authSecret = '',
     adminPassword = process.env.VIRELIA_ADMIN_PASSWORD || '',
     botUsername = process.env.TELEGRAM_BOT_USERNAME || '',
@@ -667,8 +682,22 @@ export function startWebAppServer(deps) {
     saveJobLog,
     recordJob,
     pendingApprovals,
-    onNotifyTelegram = null,
+    onNotifyTelegram: depsNotifyTelegram = null,
   } = deps;
+
+  // Hosted mode (hosted.mjs): a shared web service. Nothing here reaches the
+  // host (shell, CLIs, local models, private networks, SSH, git, self-update)
+  // for any account, Telegram is off, and accounts are the owner plus members
+  // who joined with an invite link (username + password).
+  const HOSTED = deps.hosted ?? isHosted();
+  const botToken = HOSTED ? '' : depsBotToken;
+  const onNotifyTelegram = HOSTED ? null : depsNotifyTelegram;
+  const hostedSettings = HOSTED ? createHostedSettings({ hubDir }) : null;
+  const hostedLimits = () => hostedSettings?.limits() || null;
+  const credentials = HOSTED ? createCredentialStore({ file: join(hubDir, 'member-credentials.json') }) : null;
+  // Authenticated JSON bodies: 8 MB, or the hosted limit.
+  const readJson = (req, max = JSON_BODY_LIMIT) => readJsonBody(req, HOSTED ? Math.min(max, hostedLimits().maxBodyKb * 1024) : max);
+  const hostedProblemError = (message) => Object.assign(new Error(message), { status: 403, code: 'HOSTED_DISABLED', errorKind: HOSTED_DISABLED });
 
   // Dedicated random keys (see vault.mjs). The bot token, HUB_VAULT_SECRET and
   // the standalone authSecret are only legacy inputs for migrating old vaults.
@@ -705,7 +734,8 @@ export function startWebAppServer(deps) {
     hubDir,
     adminUserId: effectiveAdminId,
     vaultKey: hubKeys.vaultKey,
-    legacySecrets: [process.env.HUB_VAULT_SECRET, authSecret, botToken, standaloneLegacySecret],
+    legacySecrets: [process.env.HUB_VAULT_SECRET, authSecret, depsBotToken, standaloneLegacySecret],
+    hosted: HOSTED,
   });
   const vaultSummary = vault.migrateAllProfiles();
   if (vaultSummary.migrated) log.info('vault_migrated', `Vault: migrated ${vaultSummary.migrated} profile(s) to the dedicated vault key (backups kept as *.bak-v1-*).`, { count: vaultSummary.migrated });
@@ -713,10 +743,11 @@ export function startWebAppServer(deps) {
   {
     const hasMembers = vault.getRegistry().users.some((u) => u.role !== 'admin');
     const warning = memberIsolationWarning({ multiUser: Boolean(botToken) || hasMembers });
-    if (warning) log.warn('member_isolation', warning);
+    if (warning && !HOSTED) log.warn('member_isolation', warning);
+    if (HOSTED) log.info('hosted_mode', 'Hosted mode: shell, CLI agents, local models, private networks, SSH, git, self-update and Telegram are off for every account.');
   }
 
-  const personal = user => process.env.VIRELIA_VIOLET === '1' && user?.id === 'local-admin' && user.role === 'admin';
+  const personal = user => !HOSTED && process.env.VIRELIA_VIOLET === '1' && user?.id === 'local-admin' && user.role === 'admin';
   function bridgeKey(c) {
     if (c.id !== 'antigravity-local' || c.provider !== 'antigravity' || c.kind !== 'openai_compat' ||
         c.baseUrl !== 'http://127.0.0.1:11435/v1') return '';
@@ -730,6 +761,7 @@ export function startWebAppServer(deps) {
   // A Custom/OpenAI connection with "Private network" on (owner only) may
   // also reach a proxy on this machine or the LAN.
   function allowPrivateFor(user, conn) {
+    if (HOSTED) return false;
     if (!connAllowsPrivate({ provider: conn?.provider, category: conn?.category })) return Boolean(conn?.privateNetwork) && user?.role === 'admin';
     return user?.role === 'admin' || process.env.VIRELIA_MEMBER_LOCAL_MODELS === '1';
   }
@@ -738,6 +770,9 @@ export function startWebAppServer(deps) {
     if (personal(user)) {
       profile.connections = profile.connections.map(c => ({...c, apiKey:c.apiKey || bridgeKey(c)}));
     }
+    // Hosted: only public API-key connections exist as far as every caller
+    // (Auto, direct chats, tests, summaries, health) is concerned.
+    if (HOSTED) profile.connections = profile.connections.filter((c) => !hostedConnectionProblem(c));
     profile.connections = profile.connections.map((c) => ({ ...c, allowPrivateNetwork: allowPrivateFor(user, c) }));
     return profile;
   }
@@ -810,8 +845,10 @@ export function startWebAppServer(deps) {
   // Writes are coalesced: many updates within half a second become one write
   // of the (trimmed, compact) store. Pending writes are flushed on close and
   // at process exit.
+  const deletedUids = new Set(); // accounts removed while something may still write for them
   function writeStoreNow(key) {
     dirtyStores.delete(key);
+    if (deletedUids.has(key)) return;
     const store = userStores.get(key);
     if (!store) return;
     trimSessionsStore(store);
@@ -846,8 +883,33 @@ export function startWebAppServer(deps) {
   // attached to its messages. Removed with the session (and by retention).
   function userFilesRoot(uid) {
     const u = vault.getUser(uid);
-    return resolve(u?.role === 'admin' ? filesDir : join(filesDir, String(uid)));
+    // Hosted: every account, the owner too, has its own upload folder (quota).
+    return resolve(u?.role === 'admin' && !HOSTED ? filesDir : join(filesDir, String(uid)));
   }
+  const filesInsideData = resolve(filesDir).startsWith(`${resolve(hubDir)}/`);
+
+  // ---- hosted mode: storage per account and its quota
+  const storageCache = new Map(); // uid -> {at, bytes}
+  function storageUsed(uid, { fresh = false } = {}) {
+    const key = String(uid);
+    const hit = storageCache.get(key);
+    if (!fresh && hit && Date.now() - hit.at < 30_000) return hit.bytes;
+    const u = vault.getUser(key);
+    const inData = (p) => p && resolve(p).startsWith(`${resolve(hubDir)}/`);
+    const bytes = diskUsage([join(hubDir, 'users', key), inData(u?.workspaceDir) ? u.workspaceDir : '', join(filesDir, key)]);
+    storageCache.set(key, { at: Date.now(), bytes });
+    return bytes;
+  }
+  const fmtMB = (b) => `${(b / 1048576).toFixed(b < 10 * 1048576 ? 1 : 0)} MB`;
+  /** Hosted: why a write of `extra` bytes must be refused for this account, or ''. */
+  function quotaProblem(user, extra = 0) {
+    if (!HOSTED) return '';
+    const quota = hostedLimits().quotaMb * 1048576;
+    const used = storageUsed(user.id);
+    if (used + extra <= quota) return '';
+    return `This account's storage on the hosted server is full (${fmtMB(used)} of ${fmtMB(quota)}). Delete chats or uploads you no longer need, or ask the owner to raise the quota.`;
+  }
+  const quotaError = (msg) => Object.assign(new Error(msg), { status: 507, code: 'QUOTA', errorKind: 'quota' });
   // Uploads live in the hub's private data directory, which an isolated
   // member's agent cannot read. Copy the member's own uploads into their home
   // (written by the member account) and point the prompt at the copies.
@@ -1059,6 +1121,8 @@ export function startWebAppServer(deps) {
   }
 
   function allowedRootsForUser(user) {
+    // Hosted: data-directory folders only, for every account.
+    if (HOSTED) return [user.workspaceDir, join(hubDir, 'users', String(user.id)), join(filesDir, String(user.id))];
     if (user.role === 'admin') {
       return ['/root/.grok/sessions/', `${resolve(filesDir)}/`, '/root/', '/srv/agents/', join(hubDir, 'users', user.id), user.workspaceDir];
     }
@@ -1068,7 +1132,7 @@ export function startWebAppServer(deps) {
   function isPathAllowedForUser(user, targetPath) {
     if (!targetPath) return false;
     const resolved = resolve(String(targetPath));
-    if (user.role === 'admin') return true;
+    if (user.role === 'admin' && !HOSTED) return true;
     const ws = resolve(user.workspaceDir);
     return resolved === ws || resolved.startsWith(`${ws}/`);
   }
@@ -1099,7 +1163,7 @@ export function startWebAppServer(deps) {
   }
 
   function listDirsForUser(user) {
-    if (user.role === 'admin') return listProjects();
+    if (user.role === 'admin' && !HOSTED) return listProjects();
     return [user.workspaceDir];
   }
 
@@ -1156,6 +1220,7 @@ export function startWebAppServer(deps) {
       .reduce((sum, m) => sum + Number(m.tokens?.input || 0) + Number(m.tokens?.output || 0), 0);
   }
   function recordUsage(user, session, conn, res, { role = 'single', ms = 0 } = {}) {
+    if (deletedUids.has(String(user.id))) return;
     const rec = makeRecord({ conn, res, role, sessionId: session?.id || '', ms });
     if (!rec.i && !rec.o && rec.ek === 'budget') return; // refused before the call
     usageLog.record(user.id, rec);
@@ -1194,6 +1259,14 @@ export function startWebAppServer(deps) {
       const used = sessionTokensUsed(session);
       if (used >= cap) {
         return `This chat reached its ${fmtK(cap)} token cap (${fmtK(used)} used). Compact it to reset the counter, start a new chat, or raise the cap in Settings.`;
+      }
+    }
+    // Hosted: the owner's per-account daily allowance comes first.
+    const hostedDaily = HOSTED ? Number(hostedLimits().dailyTokens || 0) : 0;
+    if (hostedDaily > 0) {
+      const used = usageLog.todayTokens(user.id);
+      if (used >= hostedDaily) {
+        return `This account's daily allowance of ${fmtK(hostedDaily)} tokens on this hosted server is used up (${fmtK(used)} today). It resets at 00:00 UTC; the owner can raise it in Settings > Access.`;
       }
     }
     const daily = Number(o.maxDailyTokens || 0);
@@ -1343,7 +1416,15 @@ export function startWebAppServer(deps) {
     return srv;
   }
 
+  // Hosted: no SSH servers; every chat runs "nowhere" (API calls only) with
+  // its folder in the account's workspace.
+  function hostedServer(user) {
+    const profile = vault.getUserProfile(user.id);
+    const local = (profile.servers || []).find((s) => s.type !== 'ssh' && s.builtIn) || defaultServersForUser(user)[0];
+    return { ...local, type: 'local', defaultCwd: user.workspaceDir };
+  }
   function resolveServerForUser(user, serverId) {
+    if (HOSTED) return hostedServer(user);
     const profile = vault.getUserProfile(user.id);
     return withSshPolicy(user, profile.servers.find((s) => s.id === (serverId || 'local')) || profile.servers[0]);
   }
@@ -1528,13 +1609,14 @@ export function startWebAppServer(deps) {
       localSweepRunning = false;
     }
   }
-  const LOCAL_HEALTH_MS = Number(deps.localHealthMs ?? process.env.VIRELIA_LOCAL_HEALTH_MS ?? 60_000);
+  const LOCAL_HEALTH_MS = HOSTED ? 0 : Number(deps.localHealthMs ?? process.env.VIRELIA_LOCAL_HEALTH_MS ?? 60_000);
   const localHealthTimer = LOCAL_HEALTH_MS > 0 ? setInterval(() => sweepLocalConnections().catch(() => {}), LOCAL_HEALTH_MS) : null;
   localHealthTimer?.unref?.();
 
   // Ask the installed CLIs themselves whether they are signed in (cached for
   // a minute); never holds a request for more than ~2.5 s.
   async function warmCliAuth(user) {
+    if (HOSTED) return;
     const jobs = ['claude', 'codex', 'grok']
       .filter((a) => cliInstalled(a).installed)
       .map((a) => refreshCliAuthStatus(a, user.cliHome).catch(() => {}));
@@ -1813,6 +1895,13 @@ export function startWebAppServer(deps) {
     try {
       settings = { searxngUrl: vault.getUserProfile(effectiveAdminId).orchestrator?.searxngUrl || '' };
     } catch {}
+    if (HOSTED) {
+      // Public providers only: SearXNG on a public https URL, or Brave.
+      const env = { ...process.env, ...(String(process.env.VIRELIA_SEARCH || '').toLowerCase() === 'violet' ? { VIRELIA_SEARCH: 'off' } : {}) };
+      const p = await resolveSearchProvider({ env, settings, violetAllowed: false });
+      if (!p || p.type === 'violet' || (p.type === 'searxng' && hostedUrlProblem(p.url))) return null;
+      return p;
+    }
     const violetAllowed = process.env.VIRELIA_VIOLET === '1' || (profile?.connections || []).some((c) => c.provider === 'violet' && c.enabled);
     return resolveSearchProvider({ settings, violetAllowed });
   }
@@ -1858,6 +1947,7 @@ export function startWebAppServer(deps) {
   // Approvals always run against the requesting user's own profile; there is
   // no fallback to the hub's local server.
   function serverForUser(user, serverId) {
+    if (HOSTED) return hostedServer(user);
     return withSshPolicy(user, vault.getUserProfile(user.id).servers.find((s) => s.id === (serverId || 'local')) || null);
   }
 
@@ -1899,6 +1989,7 @@ export function startWebAppServer(deps) {
   // for VIOLET, and for any local model whose connection has "Tools" turned
   // on by its owner. Same approvals and working-directory confinement.
   function usesLocalTools(conn) {
+    if (HOSTED) return false;
     if (conn?.provider === 'violet') return true;
     return Boolean(conn?.localTools) && conn.kind !== 'cli' && (conn.category === 'local' || LOCAL_PROVIDERS.has(conn.provider));
   }
@@ -2534,10 +2625,31 @@ export function startWebAppServer(deps) {
     activeRuns.set(runKey, entry);
   }
 
+  // Hosted mode, before a turn starts (sync, so the concurrency count and the
+  // claim that follows cannot interleave with another request).
+  function hostedTurnCheck(user, session, { isShell = false } = {}) {
+    if (isShell) throw hostedRefusal('The host shell');
+    const mode = String(session.mode || 'auto');
+    if (mode === 'team') throw hostedRefusal('Team mode (CLI agents)');
+    if (mode !== 'auto') {
+      const raw = vault.getUserProfile(user.id).connections.find((c) => c.id === mode || (c.kind === 'cli' && c.cliAgent === mode));
+      const problem = raw ? hostedConnectionProblem(raw) : ['claude', 'codex', 'grok'].includes(mode) ? hostedConnectionProblem({ kind: 'cli' }) : '';
+      if (problem) throw hostedProblemError(problem);
+    }
+    const maxRuns = hostedLimits().maxRuns;
+    const running = [...activeRuns.keys()].filter((k) => k.startsWith(`${user.id}:`)).length;
+    if (running >= maxRuns) {
+      throw Object.assign(new Error(`This account already has ${running} ${running === 1 ? 'reply' : 'replies'} running; the hosted server allows ${maxRuns} at a time. Wait for it to finish or stop it.`), { status: 429, code: 'BUSY', errorKind: 'busy' });
+    }
+    const q = quotaProblem(user);
+    if (q) throw quotaError(q);
+  }
+
   async function runSessionTurn(user, session, promptText, { isShell = false, attachments = [], forceTier = null, thinking = 'auto', webSearch = 'auto', origin = 'web' } = {}) {
     if (activeRuns.has(`${user.id}:${session.id}`)) {
       throw Object.assign(new Error('Session is already running a turn'), { status: 409 });
     }
+    if (HOSTED) hostedTurnCheck(user, session, { isShell });
     const profile = runtimeProfile(user);
     const targetServer = resolveServerForUser(user, session.serverId || 'local');
     const isRemoteServer = targetServer && targetServer.type === 'ssh';
@@ -2974,6 +3086,50 @@ export function startWebAppServer(deps) {
     return { sessionId: session.id, message: assistantMsg };
   }
 
+  // What an account sees of hosted mode: its limits and what it has used.
+  function hostedAccountInfo(user) {
+    const limits = hostedLimits();
+    return {
+      limits,
+      todayTokens: usageLog.todayTokens(user.id),
+      storageBytes: storageUsed(user.id),
+      disabled: ['shell', 'cli', 'local-models', 'private-network', 'ssh', 'git', 'self-update', 'telegram', 'mcp'],
+    };
+  }
+
+  // Remove a member: stop their turns and streams, then their sessions,
+  // job logs, approvals, uploads, credentials and data folders.
+  function deleteMemberData(uid) {
+    const key = String(uid);
+    deletedUids.add(key);
+    for (const [k, run] of activeRuns) if (k.startsWith(`${key}:`)) run.abort.abort();
+    auth.revokeAll(key);
+    closeStreams((m) => m.uid === key);
+    for (const [id, a] of pendingApprovals) if (String(a.uid) === key) pendingApprovals.delete(id);
+    if (Array.isArray(state?.jobs)) {
+      const jobsDir = resolve(join(hubDir, 'jobs'));
+      const mine = state.jobs.filter((j) => String(j.uid || '') === key);
+      for (const j of mine) {
+        const f = j.logFile ? resolve(String(j.logFile)) : '';
+        if (f && dirname(f) === jobsDir) rmSync(f, { force: true });
+      }
+      if (mine.length) {
+        state.jobs = state.jobs.filter((j) => String(j.uid || '') !== key);
+        try {
+          saveState(state);
+        } catch {}
+      }
+    }
+    dirtyStores.delete(key);
+    userStores.delete(key);
+    storeUsedAt.delete(key);
+    storageCache.delete(key);
+    const own = resolve(join(filesDir, key));
+    if (own.startsWith(`${resolve(filesDir)}/`)) rmSync(own, { recursive: true, force: true });
+    credentials?.remove(key);
+    vault.deleteUser(key);
+  }
+
   const server = createServer(async (req, res) => {
     try {
       // Baseline headers on every response.
@@ -3040,8 +3196,52 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, {
           telegramEnabled: Boolean(botToken),
           passwordEnabled: Boolean(adminPassword),
-          botUsername,
+          botUsername: HOSTED ? '' : botUsername,
+          // Hosted: members sign in with a username and password and join with invite links.
+          hosted: HOSTED,
+          memberLogin: HOSTED,
         });
+      }
+
+      // Hosted: joining with an invite link (single use). {code, check:true}
+      // only says whether the link still works; {code, username, password}
+      // creates the account and signs it in.
+      if (req.method === 'POST' && pathname === '/api/auth/invite') {
+        if (!HOSTED) return sendJson(res, 404, { error: 'Not found' });
+        const ip = `ip:${clientIp(req)}`;
+        const gate = limiter.check(ip);
+        if (!gate.ok) {
+          res.setHeader('Retry-After', String(gate.retryAfterSec));
+          return sendJson(res, 429, { error: `Too many failed attempts. Try again in ${gate.retryAfterSec}s.`, retryAfterSec: gate.retryAfterSec });
+        }
+        const body = await readJsonBody(req, PRE_AUTH_BODY_LIMIT);
+        const code = String(body.code || '').trim().slice(0, 64);
+        const invalid = () => {
+          limiter.fail(ip);
+          return sendJson(res, 410, { error: 'This invite link has expired, was already used or was revoked. Ask the owner for a new one.', errorKind: 'invite_invalid' });
+        };
+        const inv = /^[A-Za-z0-9]{8,64}$/.test(code) ? vault.peekInvite(code) : null;
+        if (!inv) return invalid();
+        if (body.check === true) return sendJson(res, 200, { ok: true, expiresAt: inv.expiresAt });
+        const username = normalizeUsername(body.username);
+        const password = String(body.password || '');
+        const bad = usernameProblem(username) || passwordProblem(password);
+        if (bad) return sendJson(res, 400, { error: bad, errorKind: 'invalid' });
+        const limits = hostedLimits();
+        const memberCount = () => vault.getRegistry().users.filter((u) => u.role !== 'admin').length;
+        if (memberCount() >= limits.maxMembers) return sendJson(res, 403, { error: `This hosted server already has its maximum of ${limits.maxMembers} members. Ask the owner.`, errorKind: 'limit' });
+        if (credentials.usernameTaken(username)) return sendJson(res, 409, { error: 'That username is taken. Choose another.', errorKind: 'invalid' });
+        // Hash first (slow); then check and create in one synchronous step.
+        const rec = await credentials.prepare(password);
+        if (credentials.usernameTaken(username)) return sendJson(res, 409, { error: 'That username is taken. Choose another.', errorKind: 'invalid' });
+        if (memberCount() >= limits.maxMembers) return sendJson(res, 403, { error: `This hosted server already has its maximum of ${limits.maxMembers} members. Ask the owner.`, errorKind: 'limit' });
+        const user = vault.createMemberFromInvite({ username, inviteCode: code });
+        if (!user) return invalid();
+        credentials.put(user.id, username, rec);
+        limiter.succeed(ip);
+        log.info('member_joined', { uid: user.id });
+        const { token } = auth.issueSession(user.id, { method: 'member', ua: String(req.headers['user-agent'] || '') });
+        return sendJson(res, 201, { ok: true, token, user: vault.getUser(user.id) });
       }
 
       // Auth endpoint (token + standalone passphrase + Telegram multi-user/invite)
@@ -3056,7 +3256,7 @@ export function startWebAppServer(deps) {
         // the global cap (they are unguessable) so the owner keeps a way in.
         const ipGate = limiter.check(ip, { global: false });
         if (!ipGate.ok) return tooMany(ipGate);
-        const body = await readJsonBody(req, PRE_AUTH_BODY_LIMIT);
+        const body = await readJson(req, PRE_AUTH_BODY_LIMIT);
         const ua = String(req.headers['user-agent'] || '');
         const gate = limiter.check(ip, { global: !(typeof body.loginTicket === 'string' && body.loginTicket) });
         if (!gate.ok) return tooMany(gate);
@@ -3080,6 +3280,25 @@ export function startWebAppServer(deps) {
           const user = vault.getUser(v.uid);
           if (!user || user.status !== 'active') return sendJson(res, 403, { error: 'Account pending or disabled' });
           return sendJson(res, 200, { ok: true, token: body.token, user });
+        }
+
+        // Hosted members: username + password (scrypt), backed off per
+        // address and per username like the passphrase.
+        if (HOSTED && typeof body.username === 'string' && body.username.trim()) {
+          const name = normalizeUsername(body.username).slice(0, 64);
+          const keys = [ip, `member:${name}`];
+          const g = limiter.check(keys);
+          if (!g.ok) return tooMany(g);
+          const uid = await credentials.verify(name, String(body.password || '').slice(0, 256));
+          const member = uid ? vault.getUser(uid) : null;
+          if (!member) {
+            limiter.fail(keys);
+            return sendJson(res, 401, { error: 'Wrong username or password.' });
+          }
+          limiter.succeed(keys);
+          if (member.status !== 'active') return sendJson(res, 403, { error: 'This account has been disabled by the owner.' });
+          const { token } = auth.issueSession(member.id, { method: 'member', ua });
+          return sendJson(res, 200, { ok: true, token, user: member });
         }
 
         if (typeof body.password === 'string' && body.password.trim()) {
@@ -3167,7 +3386,7 @@ export function startWebAppServer(deps) {
 
       // Short-lived, single-purpose URL tickets for EventSource and <img>/<video>.
       if (req.method === 'POST' && pathname === '/api/tickets') {
-        const body = await readJsonBody(req, 64 * 1024);
+        const body = await readJson(req, 64 * 1024);
         if (body.purpose === 'events') {
           return sendJson(res, 200, auth.issueTicket({ uid: user.id, sid: authResult.sid, purpose: 'events', path: '/api/events' }));
         }
@@ -3189,14 +3408,36 @@ export function startWebAppServer(deps) {
         const vaultStatus = vault.profileStatus(user.id);
         return sendJson(res, 200, {
           // ownerCliHome: the CLIs run with the server's own sign-ins (no Disconnect from the UI).
-          user: { ...user, ownerCliHome: isOwnerHome(user.cliHome) },
+          user: { ...user, ownerCliHome: !HOSTED && isOwnerHome(user.cliHome), ...(HOSTED && credentials.usernameOf(user.id) ? { memberUsername: credentials.usernameOf(user.id) } : {}) },
           vaultError: vaultStatus.ok ? null : vaultStatus.error,
           elevation: elevationMethod(user),
-          botUsername,
-          presets: PROVIDER_PRESETS,
-          localPresets: LOCAL_MODEL_PRESETS,
+          botUsername: HOSTED ? '' : botUsername,
+          presets: HOSTED ? PROVIDER_PRESETS.filter((p) => !hostedConnectionProblem({ ...p, baseUrl: p.provider === 'custom' ? '' : p.baseUrl })) : PROVIDER_PRESETS,
+          localPresets: HOSTED ? [] : LOCAL_MODEL_PRESETS,
           policy: vault.getRegistry().policy,
+          hosted: HOSTED ? hostedAccountInfo(user) : null,
         });
+      }
+
+      // Hosted members change their own password (the current one is required).
+      if (req.method === 'POST' && pathname === '/api/account/password') {
+        if (!HOSTED || !credentials.usernameOf(user.id)) return sendJson(res, 404, { error: 'Not found' });
+        const body = await readJson(req, 4096);
+        const keys = [`pw:${user.id}`, `ip:${clientIp(req)}`];
+        const g = limiter.check(keys, { global: false });
+        if (!g.ok) return sendJson(res, 429, { error: `Too many failed attempts. Try again in ${g.retryAfterSec}s.`, retryAfterSec: g.retryAfterSec });
+        if (!(await credentials.checkPassword(user.id, String(body.current || '').slice(0, 256)))) {
+          limiter.fail(keys);
+          return sendJson(res, 403, { error: 'The current password is wrong.' });
+        }
+        limiter.succeed(keys);
+        const bad = passwordProblem(body.next);
+        if (bad) return sendJson(res, 400, { error: bad, errorKind: 'invalid' });
+        await credentials.setPassword(user.id, credentials.usernameOf(user.id), String(body.next));
+        // Other devices are signed out; this one stays.
+        for (const sess of auth.listSessions(user.id)) if (sess.sid !== authResult.sid) auth.revoke(sess.sid);
+        closeStreams((m) => m.uid === String(user.id) && m.sid !== authResult.sid);
+        return sendJson(res, 200, { ok: true });
       }
 
       // SSE Live Stream (per-user isolated)
@@ -3288,14 +3529,16 @@ export function startWebAppServer(deps) {
           connections: enrichedConnections(user),
           servers: (prof.servers || []).map(vault.sanitizeServerForClient),
           orchestrator: prof.orchestrator,
-          presets: PROVIDER_PRESETS,
-          localPresets: LOCAL_MODEL_PRESETS,
+          presets: HOSTED ? PROVIDER_PRESETS.filter((p) => !hostedConnectionProblem({ ...p, baseUrl: p.provider === 'custom' ? '' : p.baseUrl })) : PROVIDER_PRESETS,
+          localPresets: HOSTED ? [] : LOCAL_MODEL_PRESETS,
           modelTiers: MODEL_TIERS,
+          hosted: HOSTED,
         });
       }
 
       // Live model discovery & local runtime auto-scan (Ollama / LM Studio / vLLM / llama.cpp / OpenAI-compat)
       if (req.method === 'GET' && pathname === '/api/models/local-scan') {
+        if (HOSTED) throw hostedRefusal('Local model discovery');
         // Loopback/LAN are the hub's own network: the owner only (or members
         // when the operator allows local models for them).
         if (!allowPrivateFor(user, { provider: 'local_custom', category: 'local' })) {
@@ -3317,7 +3560,7 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, scan);
       }
       if (req.method === 'POST' && pathname === '/api/models/discover') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         let apiKey = String(body.apiKey || '').trim();
         let baseUrl = String(body.baseUrl || '').trim();
         let provider = String(body.provider || '').trim();
@@ -3340,6 +3583,10 @@ export function startWebAppServer(deps) {
             if (body.privateNetwork === undefined) privateNetwork = Boolean(existing.privateNetwork);
           }
         }
+        if (HOSTED) {
+          const problem = hostedConnectionProblem({ provider, kind, cliAgent, category, baseUrl, privateNetwork });
+          if (problem) throw hostedProblemError(problem);
+        }
         const resModels = await discoverModels({
           baseUrl,
           apiKey,
@@ -3361,7 +3608,8 @@ export function startWebAppServer(deps) {
 
       // Quick Git Stage & Commit (supports both Local & Remote SSH servers)
       if (req.method === 'POST' && pathname === '/api/git/commit') {
-        const body = await readJsonBody(req);
+        if (HOSTED) throw hostedRefusal('Git');
+        const body = await readJson(req);
         const msg = String(body.message || '').trim().slice(0, 200);
         if (!msg) return sendJson(res, 400, { error: 'Commit message is required' });
         const targetServer = resolveServerForUser(user, body.serverId || 'local');
@@ -3381,11 +3629,13 @@ export function startWebAppServer(deps) {
 
       // Servers / Execution Nodes CRUD + Probe + Bootstrap
       if (req.method === 'GET' && pathname === '/api/servers') {
+        if (HOSTED) return sendJson(res, 200, { servers: [vault.sanitizeServerForClient(hostedServer(user))], hosted: true });
         const prof = vault.getUserProfile(user.id);
         return sendJson(res, 200, { servers: (prof.servers || []).map(vault.sanitizeServerForClient) });
       }
+      if (HOSTED && pathname.startsWith('/api/servers') && !['GET', 'DELETE'].includes(req.method)) throw hostedRefusal('SSH servers');
       if (req.method === 'POST' && pathname === '/api/servers') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         if (!body.host?.trim()) return sendJson(res, 400, { error: 'Server host / IP is required' });
         const { server: srv, profile: prof } = vault.upsertServer(user.id, body);
         const safe = vault.sanitizeServerForClient(srv);
@@ -3402,7 +3652,7 @@ export function startWebAppServer(deps) {
       if (srvMatch) {
         const srvId = srvMatch[1];
         if (req.method === 'PATCH') {
-          const body = await readJsonBody(req);
+          const body = await readJson(req);
           const { server: srv, profile: prof } = vault.upsertServer(user.id, { ...body, id: srvId });
           return sendJson(res, 200, {
             server: vault.sanitizeServerForClient(srv),
@@ -3435,9 +3685,18 @@ export function startWebAppServer(deps) {
         }
       }
 
+      // Hosted: refused before anything is saved unless it is a public API-key connection.
+      const connValidate = HOSTED
+        ? {
+            validate: (next) => {
+              const problem = hostedConnectionProblem(next);
+              if (problem) throw hostedProblemError(problem);
+            },
+          }
+        : {};
       if (req.method === 'POST' && pathname === '/api/connections') {
-        const body = await readJsonBody(req);
-        const { connection } = vault.upsertConnection(user.id, body);
+        const body = await readJson(req);
+        const { connection } = vault.upsertConnection(user.id, body, connValidate);
         testAfterSave(user, connection);
         return sendJson(res, 201, {
           connection: vault.sanitizeConnectionForClient(connection),
@@ -3450,8 +3709,8 @@ export function startWebAppServer(deps) {
       if (connMatch) {
         const connId = connMatch[1];
         if (req.method === 'PATCH') {
-          const body = await readJsonBody(req);
-          const { connection } = vault.upsertConnection(user.id, { ...body, id: connId });
+          const body = await readJson(req);
+          const { connection } = vault.upsertConnection(user.id, { ...body, id: connId }, connValidate);
           // A changed key, model or URL deserves a fresh chance in Auto.
           connectionHealth.reset(String(user.id), connId);
           lastCalls.delete(`${user.id}:${connId}`);
@@ -3476,6 +3735,12 @@ export function startWebAppServer(deps) {
       const connActionMatch = pathname.match(/^\/api\/connections\/([a-zA-Z0-9_-]+)\/(test|login|logout)$/);
       if (connActionMatch) {
         const [, connId, action] = connActionMatch;
+        if (HOSTED) {
+          if (action !== 'test') throw hostedRefusal('Subscription sign-in');
+          const raw = vault.getUserProfile(user.id).connections.find((c) => c.id === connId);
+          const problem = raw ? hostedConnectionProblem(raw) : '';
+          if (problem) throw hostedProblemError(problem);
+        }
         const profile = runtimeProfile(user);
         const conn = profile.connections.find((c) => c.id === connId);
         if (!conn) return sendJson(res, 404, { error: 'Connection not found' });
@@ -3514,7 +3779,15 @@ export function startWebAppServer(deps) {
         });
       }
       if (req.method === 'PUT' && pathname === '/api/orchestrator') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
+        if (HOSTED) {
+          // No local-model scan hosts; SearXNG only on a public https URL.
+          delete body.localHosts;
+          if (typeof body.searxngUrl === 'string' && body.searxngUrl.trim()) {
+            const problem = hostedUrlProblem(body.searxngUrl.trim());
+            if (problem) return sendJson(res, 400, { error: `SearXNG: ${problem}`, errorKind: HOSTED_DISABLED });
+          }
+        }
         const orchestrator = vault.updateOrchestrator(user.id, body);
         return sendJson(res, 200, { ok: true, orchestrator });
       }
@@ -3531,7 +3804,7 @@ export function startWebAppServer(deps) {
       if (req.method === 'POST' && pathname === '/api/update/dismiss') {
         const problem = crossSiteProblem(req);
         if (problem) return sendJson(res, 403, { error: problem });
-        const body = await readJsonBody(req, 4096);
+        const body = await readJson(req, 4096);
         return sendJson(res, 200, { ok: true, dismissals: updater.dismiss(user.id, body) });
       }
       if (pathname.startsWith('/api/update/') && req.method !== 'GET') {
@@ -3539,7 +3812,7 @@ export function startWebAppServer(deps) {
         const problem = crossSiteProblem(req);
         if (problem) return sendJson(res, 403, { error: problem });
         if (req.method === 'PUT' && pathname === '/api/update/settings') {
-          const body = await readJsonBody(req, 4096);
+          const body = await readJson(req, 4096);
           return sendJson(res, 200, { ok: true, settings: updater.setSettings({ enabled: body.enabled, intervalHours: body.intervalHours }) });
         }
         if (req.method === 'POST' && pathname === '/api/update/check') {
@@ -3549,9 +3822,10 @@ export function startWebAppServer(deps) {
           return sendJson(res, 200, updater.status(user));
         }
         if (req.method === 'POST' && pathname === '/api/update/install') {
+          if (HOSTED) throw hostedRefusal('Installing updates from the app');
           // The target is whatever release the server itself fetched from
           // GitHub; the body only carries the confirmation.
-          const body = await readJsonBody(req, 16 * 1024);
+          const body = await readJson(req, 16 * 1024);
           const ip = `ip:${clientIp(req)}`;
           const keys = [`update:${user.id}`, ip];
           const gate = limiter.check(keys, { global: false });
@@ -3575,15 +3849,45 @@ export function startWebAppServer(deps) {
       if (pathname.startsWith('/api/admin/')) {
         if (user.role !== 'admin') return sendJson(res, 403, { error: 'Admin access required' });
         if (req.method === 'GET' && pathname === '/api/admin/overview') {
-          return sendJson(res, 200, { ...vault.getRegistry(), botUsername });
+          const reg = vault.getRegistry();
+          if (!HOSTED) return sendJson(res, 200, { ...reg, botUsername });
+          return sendJson(res, 200, {
+            ...reg,
+            botUsername: '',
+            users: reg.users.map((u) => ({
+              ...u,
+              ...(credentials.usernameOf(u.id) ? { memberUsername: credentials.usernameOf(u.id) } : {}),
+              storageBytes: storageUsed(u.id),
+              todayTokens: usageLog.todayTokens(u.id),
+            })),
+            hosted: { limits: hostedLimits(), envLimits: hostedSettings.envLimits(), overrides: hostedSettings.overrides(), members: reg.users.filter((u) => u.role !== 'admin').length },
+          });
+        }
+        if (req.method === 'PUT' && pathname === '/api/admin/hosted') {
+          if (!HOSTED) return sendJson(res, 404, { error: 'Not found' });
+          const body = await readJson(req, 4096);
+          const limits = hostedSettings.update(body.limits && typeof body.limits === 'object' ? body.limits : {});
+          storageCache.clear();
+          return sendJson(res, 200, { ok: true, limits, overrides: hostedSettings.overrides() });
         }
         if (req.method === 'PUT' && pathname === '/api/admin/policy') {
-          const body = await readJsonBody(req);
+          const body = await readJson(req);
+          if (HOSTED && body.policy === 'open') return sendJson(res, 403, { error: 'Open sign-up is turned off on this hosted server; invite people with links.', errorKind: HOSTED_DISABLED });
           const policy = vault.setPolicy(body.policy);
           return sendJson(res, 200, { ok: true, policy });
         }
         if (req.method === 'POST' && pathname === '/api/admin/invites') {
-          const body = await readJsonBody(req);
+          const body = await readJson(req);
+          if (HOSTED) {
+            const limits = hostedLimits();
+            const members = vault.getRegistry().users.filter((u) => u.role !== 'admin').length;
+            if (members >= limits.maxMembers) return sendJson(res, 403, { error: `This hosted server already has its maximum of ${limits.maxMembers} members.`, errorKind: 'limit' });
+            // Single use; expiry 1 hour to 30 days; an optional note for the owner.
+            const ttlHours = Math.max(1, Math.min(720, Number(body.ttlHours) || 72));
+            const invite = vault.createInvite({ maxUses: 1, ttlHours, note: typeof body.note === 'string' ? body.note : '' });
+            const baseUrl = String(process.env.WEBAPP_URL || '').replace(/\/+$/, '');
+            return sendJson(res, 201, { ok: true, invite, path: `/#invite=${invite.code}`, ...(/^https?:\/\//.test(baseUrl) ? { link: `${baseUrl}/#invite=${invite.code}` } : {}) });
+          }
           const invite = vault.createInvite(body);
           return sendJson(res, 201, {
             ok: true,
@@ -3598,16 +3902,32 @@ export function startWebAppServer(deps) {
         }
         const patchUserMatch = pathname.match(/^\/api\/admin\/users\/([a-zA-Z0-9_-]+)$/);
         if (req.method === 'PATCH' && patchUserMatch) {
-          const body = await readJsonBody(req);
+          const body = await readJson(req);
+          if (HOSTED && (body.role === 'admin' || body.allowShell === true)) {
+            return sendJson(res, 403, { error: 'Hosted members cannot be made owners or given shell access.', errorKind: HOSTED_DISABLED });
+          }
           const updated = vault.updateUser(patchUserMatch[1], body);
           if (!updated) return sendJson(res, 404, { error: 'User not found' });
           if (updated.status !== 'active') {
             auth.revokeAll(updated.id);
             closeStreams((m) => m.uid === String(updated.id));
+            for (const [k, run] of activeRuns) if (k.startsWith(`${updated.id}:`)) run.abort.abort();
           }
           return sendJson(res, 200, { ok: true, user: updated });
         }
+        // Delete a member and everything kept for them (chats, usage,
+        // uploads, workspace, encrypted keys). The owner cannot be deleted.
+        if (req.method === 'DELETE' && patchUserMatch) {
+          const uid = patchUserMatch[1];
+          const target = vault.getUser(uid);
+          if (!target) return sendJson(res, 404, { error: 'User not found' });
+          if (target.role === 'admin' || uid === effectiveAdminId) return sendJson(res, 400, { error: 'The owner account cannot be deleted.' });
+          deleteMemberData(uid);
+          log.info('member_deleted', { uid });
+          return sendJson(res, 200, { ok: true });
+        }
         if (req.method === 'POST' && pathname === '/api/admin/sandbox-token') {
+          if (HOSTED) return sendJson(res, 403, { error: 'Preview accounts are turned off on this hosted server; invite a member instead.', errorKind: HOSTED_DISABLED });
           const { user: sandboxUser } = vault.registerOrUpdateUser(
             { id: 'sandbox-demo', first_name: 'New User (Preview)', username: 'preview' },
             { forcePending: false },
@@ -3619,7 +3939,7 @@ export function startWebAppServer(deps) {
       }
 
       if (req.method === 'POST' && pathname === '/api/import-chat' && personal(user)) {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         if (!body.id || !Array.isArray(body.turns)) return sendJson(res,400,{error:'Invalid saved chat'});
         const store = getUserStore(user.id);
         const key = String(body.id).slice(0,128);
@@ -3655,7 +3975,9 @@ export function startWebAppServer(deps) {
       }
 
       if (req.method === 'POST' && pathname === '/api/sessions') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
+        const q = quotaProblem(user);
+        if (q) throw quotaError(q);
         const s = createSessionForUser(user, body);
         return sendJson(res, 201, { session: { ...s, kind: inferThreadKind(s) } });
       }
@@ -3669,7 +3991,7 @@ export function startWebAppServer(deps) {
           return sendJson(res, 200, { session: { ...s, kind: inferThreadKind(s), running: activeRuns.has(`${user.id}:${s.id}`) } });
         }
         if (req.method === 'PATCH') {
-          const body = await readJsonBody(req);
+          const body = await readJson(req);
           if (body.kind === 'chat' || body.kind === 'session') s.kind = body.kind;
           if (typeof body.title === 'string' && body.title.trim()) s.title = body.title.trim().slice(0, 80);
           if (typeof body.serverId === 'string' && body.serverId.trim()) {
@@ -3731,7 +4053,7 @@ export function startWebAppServer(deps) {
         const s = getSessionForUser(user.id, msgMatch[1]);
         if (!s) return sendJson(res, 404, { error: 'Session not found' });
         if (activeRuns.has(`${user.id}:${s.id}`)) return sendJson(res, 409, { error: 'Session is already running a turn' });
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const text = String(body.text || '').trim();
         if (!text && !(body.attachments || []).length) return sendJson(res, 400, { error: 'Empty message' });
         const forceTier = ['fast', 'balanced', 'deep'].includes(body.forceTier) ? body.forceTier : null;
@@ -3923,12 +4245,39 @@ export function startWebAppServer(deps) {
 
       // Uploads (per-user folder)
       if (req.method === 'POST' && pathname === '/api/upload') {
-        const userFilesDir = user.role === 'admin' ? filesDir : join(filesDir, String(user.id));
+        let maxUpload = 25 * 1024 * 1024;
+        if (HOSTED) {
+          // Uploads stay in the data directory, within the size limit and the quota.
+          if (!filesInsideData) throw hostedRefusal('Uploads outside the data directory (AGENT_HUB_FILES_DIR)');
+          maxUpload = hostedLimits().maxUploadMb * 1048576;
+          const declared = Number(req.headers['content-length'] || 0);
+          if (declared > maxUpload) {
+            res.setHeader('Connection', 'close');
+            return sendJson(res, 413, { error: `Uploads on this hosted server can be at most ${hostedLimits().maxUploadMb} MB.`, errorKind: 'too_large' });
+          }
+          const q = quotaProblem(user, declared);
+          if (q) {
+            res.setHeader('Connection', 'close');
+            throw quotaError(q);
+          }
+        }
+        const userFilesDir = userFilesRoot(user.id);
         mkdirSync(userFilesDir, { recursive: true, mode: 0o700 });
         const safeName = basename(String(req.headers['x-filename'] || 'upload.bin')).replace(/[^a-zA-Z0-9._-]/g, '_');
-        const buf = await readRawBody(req, 25 * 1024 * 1024);
+        let buf;
+        try {
+          buf = await readRawBody(req, maxUpload);
+        } catch (err) {
+          if (!HOSTED) throw err;
+          return sendJson(res, 413, { error: `Uploads on this hosted server can be at most ${hostedLimits().maxUploadMb} MB.`, errorKind: 'too_large' });
+        }
+        if (HOSTED) {
+          const q = quotaProblem(user, buf.length);
+          if (q) throw quotaError(q);
+        }
         const dest = join(userFilesDir, `${Date.now()}_${safeName}`);
         writeFileSync(dest, buf, { mode: 0o600 });
+        storageCache.delete(String(user.id));
         return sendJson(res, 201, {
           ok: true,
           path: dest,
@@ -3940,6 +4289,7 @@ export function startWebAppServer(deps) {
 
       // Local Whisper voice transcription
       if (req.method === 'POST' && pathname === '/api/transcribe') {
+        if (HOSTED) throw hostedRefusal('Voice transcription (a local Whisper process)');
         mkdirSync(voiceDir, { recursive: true, mode: 0o700 });
         const buf = await readRawBody(req, 15 * 1024 * 1024);
         const ext = String(req.headers['x-audio-ext'] || 'webm').replace(/[^a-z0-9]/gi, '') || 'webm';
@@ -3954,7 +4304,7 @@ export function startWebAppServer(deps) {
       }
 
       if (req.method === 'GET' && pathname === '/api/status') {
-        const agents = await checkStatus(user.cliHome);
+        const agents = HOSTED ? {} : await checkStatus(user.cliHome);
         return sendJson(res, 200, {
           agents,
           connections: enrichedConnections(user),
@@ -3968,6 +4318,7 @@ export function startWebAppServer(deps) {
       }
 
       if (req.method === 'GET' && pathname === '/api/diff') {
+        if (HOSTED) throw hostedRefusal('Git');
         const srvId = urlObj.searchParams.get('serverId') || 'local';
         const targetSrv = resolveServerForUser(user, srvId);
         const isRemote = targetSrv && targetSrv.type === 'ssh';
@@ -4015,8 +4366,9 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, { schedules });
       }
       if (req.method === 'POST' && pathname === '/api/schedules') {
+        if (HOSTED) throw hostedRefusal('Scheduled tasks');
         if (user.role !== 'admin') return sendJson(res, 403, { error: 'Schedules are admin-only for now' });
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const minutes = Math.max(5, Number(body.minutes || 60));
         const task = String(body.task || '').trim();
         if (!task) return sendJson(res, 400, { error: 'Task required' });
@@ -4064,13 +4416,13 @@ export function startWebAppServer(deps) {
           vapidPublicKey,
           devices: vault.listPushSubscriptions(user.id),
           hooks: publicHooks(vault.getNotifyHooks(user.id), notifier.hookStatus(user.id)),
-          canAllowPrivateHooks: user.role === 'admin',
+          canAllowPrivateHooks: user.role === 'admin' && !HOSTED,
         });
       }
       // ntfy topic / webhook URL. Public https only; a private address (and
       // plain http) only for the owner, who must say so per hook.
       if (req.method === 'PUT' && pathname === '/api/notifications/hooks') {
-        const body = await readJsonBody(req, 8 * 1024);
+        const body = await readJson(req, 8 * 1024);
         const patch = {};
         for (const kind of ['ntfy', 'webhook']) {
           if (!(kind in body)) continue;
@@ -4081,6 +4433,7 @@ export function startWebAppServer(deps) {
             continue;
           }
           const allowPrivate = h.allowPrivate === true;
+          if (allowPrivate && HOSTED) throw hostedRefusal('Notifications to private addresses');
           if (allowPrivate && user.role !== 'admin') return sendJson(res, 403, { error: 'Only the owner can send notifications to a private address.' });
           await checkHookUrl(String(h.url).trim(), { allowPrivate, ...(deps.hookLookup ? { lookup: deps.hookLookup } : {}) });
           patch[kind] = { url: String(h.url).trim(), allowPrivate, ...(typeof h.token === 'string' ? { token: h.token } : {}), ...(typeof h.secret === 'string' ? { secret: h.secret } : {}) };
@@ -4091,13 +4444,13 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, { ok: true, hooks: publicHooks(hooks, notifier.hookStatus(user.id)) });
       }
       if (req.method === 'POST' && pathname === '/api/notifications/subscribe') {
-        const body = await readJsonBody(req, 16 * 1024);
+        const body = await readJson(req, 16 * 1024);
         const device = vault.addPushSubscription(user.id, body.subscription, body.label);
         log.info('push_subscribed', { uid: user.id, device: device.id, service: device.service });
         return sendJson(res, 201, { ok: true, device, devices: vault.listPushSubscriptions(user.id) });
       }
       if (req.method === 'POST' && pathname === '/api/notifications/unsubscribe') {
-        const body = await readJsonBody(req, 16 * 1024);
+        const body = await readJson(req, 16 * 1024);
         const removed = vault.removePushSubscription(user.id, { id: String(body.id || ''), endpoint: String(body.endpoint || '') });
         return sendJson(res, 200, { ok: true, removed, devices: vault.listPushSubscriptions(user.id) });
       }
@@ -4114,7 +4467,7 @@ export function startWebAppServer(deps) {
       }
       const apprMatch = pathname.match(/^\/api\/approvals\/([a-f0-9]+)\/(approve|reject)$/);
       if (req.method === 'POST' && apprMatch) {
-        const body = await readJsonBody(req, 64 * 1024).catch(() => ({}));
+        const body = await readJson(req, 64 * 1024).catch(() => ({}));
         const result = await resolveApprovalForUser(user, apprMatch[1], apprMatch[2] === 'approve', body, `ip:${clientIp(req)}`);
         return sendJson(res, result.ok ? 200 : result.status || 404, result);
       }

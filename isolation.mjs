@@ -44,6 +44,9 @@ export function resolveMemberIsolation({ env = process.env, getuid = process.get
   const configured = Boolean(user || rawUid || rawGid);
   const root = resolve(rootRaw || DEFAULT_MEMBER_ROOT);
   const off = (reason) => ({ enabled: false, configured, reason, root });
+  // Hosted mode starts no processes for anyone, so there is nothing to isolate
+  // and member folders stay inside the data directory.
+  if (String(env.VIRELIA_HOSTED || '').trim() === '1') return off('hosted mode runs no programs for members');
   if (!configured) return off('VIRELIA_MEMBER_USER (or VIRELIA_MEMBER_UID and VIRELIA_MEMBER_GID) is not set');
   if (!isAbsolute(rootRaw) || root === '/') return off('VIRELIA_MEMBER_ROOT must be an absolute directory other than /');
   const hubUid = typeof getuid === 'function' ? getuid() : -1;

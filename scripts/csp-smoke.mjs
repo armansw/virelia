@@ -15,6 +15,11 @@
 //
 // Requests to other origins (Telegram's script, Google Fonts) are answered
 // locally with empty bodies, so the check needs no network.
+//
+// A second run starts the hub in hosted mode (VIRELIA_HOSTED=1) and goes
+// through the owner's passphrase sign-in, creating an invite link in
+// Settings > Access, joining with it as a new member, and signing that member
+// in with a username and password.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -139,6 +144,136 @@ function seedUpdate(dataDir) {
   };
   const state = { settings: { enabled: true, intervalHours: 6 }, dismissals: {}, cache: {}, lastCheck: { at: new Date().toISOString(), ok: true, error: null, latest, compare: null, commit: '' } };
   writeFileSync(join(dataDir, 'update-state.json'), JSON.stringify(state), { mode: 0o600 });
+}
+
+let hostedServer = null;
+const HOSTED_PASSPHRASE = 'csp smoke hosted owner passphrase';
+
+// A context that answers other origins locally and reports CSP violations,
+// console errors, page errors and HTTP errors as problems.
+async function watchedPage(browser, base, problems, label) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  await context.route(
+    (url) => url.protocol !== 'file:' && url.origin !== base,
+    (route) => {
+      const type = route.request().resourceType();
+      const contentType = type === 'script' ? 'text/javascript' : type === 'stylesheet' ? 'text/css' : 'text/plain';
+      return route.fulfill({ status: 200, contentType, body: '' });
+    },
+  );
+  await context.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (e) => {
+      console.error(`[csp-violation] ${e.violatedDirective} blocked ${e.blockedURI || '(inline)'} at ${e.sourceFile || location.href}:${e.lineNumber}`);
+    });
+  });
+  const page = await context.newPage();
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' || /Content Security Policy|csp-violation/i.test(msg.text())) problems.push(`console ${msg.type()} (${label}): ${msg.text()}`);
+  });
+  page.on('pageerror', (err) => problems.push(`page error (${label}): ${err.message}`));
+  page.on('response', (res) => {
+    if (res.status() >= 400) problems.push(`HTTP ${res.status()} (${label}) for ${res.url().replace(/[?#].*$/, '')}`);
+  });
+  return { context, page };
+}
+
+async function hostedPhase({ browser, problems, tmp, step }) {
+  const home = join(tmp, 'hosted-home');
+  const dataDir = join(tmp, 'hosted-data');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  const port = await freePort();
+  const base = `http://127.0.0.1:${port}`;
+  const env = {
+    PATH: process.env.PATH,
+    HOME: home,
+    AGENT_HUB_DIR: dataDir,
+    WEBAPP_PORT: String(port),
+    WEBAPP_HOST: '127.0.0.1',
+    WEBAPP_URL: base,
+    VIRELIA_UPDATE_CHECK: '0',
+    VIRELIA_HOSTED: '1',
+    VIRELIA_ADMIN_PASSWORD: HOSTED_PASSPHRASE,
+    // The check itself may run as root (CI containers); the service never should.
+    ...(process.getuid?.() === 0 ? { VIRELIA_HOSTED_ALLOW_ROOT: '1' } : {}),
+  };
+  hostedServer = spawn(process.execPath, [join(root, 'telegram-bot.mjs')], { cwd: tmp, env, stdio: ['ignore', 'ignore', 'ignore'] });
+  await waitForHealth(base, hostedServer);
+
+  const owner = await watchedPage(browser, base, problems, 'hosted owner');
+  let inviteLink = '';
+  const shots = process.env.CSP_SMOKE_SHOTS || '';
+  const shoot = async (page, name) => {
+    if (!shots) return;
+    mkdirSync(shots, { recursive: true });
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate((t) => (document.documentElement.dataset.theme = t), theme);
+      await page.screenshot({ path: join(shots, `${name}-${theme}.png`) });
+    }
+  };
+  await step('hosted: owner signs in with the passphrase; host features hidden', async () => {
+    await owner.page.goto(base);
+    await owner.page.locator('#member-form').waitFor({ state: 'visible', timeout: 15_000 });
+    await shoot(owner.page, 'hosted-sign-in');
+    await owner.page.locator('#auth-password-input').fill(HOSTED_PASSPHRASE);
+    await owner.page.locator('#password-form button[type="submit"]').click();
+    await owner.page.locator('#picker-dialog .first-run').waitFor({ state: 'visible', timeout: 15_000 });
+    const choices = await owner.page.locator('[data-fr-choose]').evaluateAll((els) => els.map((e) => e.dataset.frChoose));
+    if (choices.includes('cli') || choices.includes('local')) problems.push(`hosted first-run offers ${choices.join(', ')}`);
+    await owner.page.locator('[data-fr-skip]').click();
+    if (await owner.page.locator('.side-nav-item[data-view="code"]').isVisible()) problems.push('hosted: the Code view is offered');
+  });
+  await step('hosted: Settings > Access creates an invite link', async () => {
+    await owner.page.locator('.side-nav-item[data-view="settings"]').click();
+    await owner.page.locator('#stab-admin').click();
+    await owner.page.locator('#hosted-access').waitFor({ state: 'visible', timeout: 10_000 });
+    await owner.page.locator('#hosted-limits-form [data-hosted-limit="dailyTokens"]').waitFor();
+    await owner.page.locator('#hosted-invite-note').fill('csp smoke member');
+    await owner.page.locator('#hosted-invite-form button[type="submit"]').click();
+    const linkEl = owner.page.locator('#hosted-invites-list .mono').first();
+    await linkEl.waitFor({ timeout: 10_000 });
+    inviteLink = (await linkEl.textContent()).trim();
+    if (!inviteLink.startsWith(`${base}/#invite=`)) problems.push(`unexpected invite link: ${inviteLink}`);
+    await shoot(owner.page, 'hosted-access');
+  });
+
+  const member = await watchedPage(browser, base, problems, 'hosted member');
+  await step('hosted: the invite link creates a member account', async () => {
+    await member.page.goto(inviteLink);
+    await member.page.locator('#join-form').waitFor({ state: 'visible', timeout: 15_000 });
+    await shoot(member.page, 'hosted-join');
+    await member.page.locator('#join-username-input').fill('smoke-member');
+    await member.page.locator('#join-password-input').fill('member password 123');
+    await member.page.locator('#join-password2-input').fill('member password 123');
+    await member.page.locator('#join-form button[type="submit"]').click();
+    await member.page.locator('#picker-dialog .first-run').waitFor({ state: 'visible', timeout: 15_000 });
+    await member.page.locator('[data-fr-skip]').click();
+  });
+  await step('hosted: the member signs in with username and password', async () => {
+    await member.page.evaluate(() => localStorage.clear());
+    await member.page.reload();
+    await member.page.locator('#member-form').waitFor({ state: 'visible', timeout: 15_000 });
+    await member.page.locator('#member-username-input').fill('smoke-member');
+    await member.page.locator('#member-password-input').fill('member password 123');
+    await member.page.locator('#member-form button[type="submit"]').click();
+    await member.page.locator('#picker-dialog .first-run').waitFor({ state: 'visible', timeout: 15_000 });
+    await member.page.locator('[data-fr-skip]').click();
+    await member.page.locator('.side-nav-item[data-view="settings"]').click();
+    await member.page.locator('.seg-tab[data-stab="account"]').click();
+    await member.page.locator('#account-password-form').waitFor({ state: 'visible', timeout: 10_000 });
+    await member.page.locator('#hosted-usage').filter({ hasText: 'tokens used today' }).waitFor({ timeout: 10_000 });
+  });
+  await step('hosted: the owner sees the member', async () => {
+    await owner.page.locator('.seg-tab[data-stab="account"]').click();
+    await owner.page.locator('#stab-admin').click();
+    await owner.page.locator('#users-list').filter({ hasText: 'smoke-member' }).waitFor({ timeout: 10_000 });
+    await owner.page.locator('#users-list').scrollIntoViewIfNeeded();
+    await shoot(owner.page, 'hosted-members');
+  });
+  await owner.context.close();
+  await member.context.close();
+  hostedServer.kill('SIGTERM');
+  await new Promise((r) => (hostedServer.exitCode !== null ? r() : hostedServer.once('exit', r)));
 }
 
 async function main() {
@@ -368,13 +503,27 @@ async function main() {
     await picker.waitForTimeout(300);
     console.log(`  ${problems.length === before ? 'ok  ' : 'FAIL'} desktop server picker`);
 
+    // ---------------- hosted mode: sign-in, invite link, member account
+    await context.close();
+    server.kill('SIGTERM');
+    await new Promise((r) => (server.exitCode !== null ? r() : server.once('exit', r)));
+    await hostedPhase({ browser, problems, tmp, step: async (name, fn) => {
+      const before = problems.length;
+      await fn();
+      console.log(`  ${problems.length === before ? 'ok  ' : 'FAIL'} ${name}`);
+    } });
+
     if (stubbed.size) console.log(`  (answered locally, not fetched: ${[...stubbed].join(', ')})`);
   } catch (err) {
     problems.push(`check aborted: ${err.message}`);
   } finally {
     if (browser) await browser.close().catch(() => {});
-    server.kill('SIGTERM');
+    if (server.exitCode === null) server.kill('SIGTERM');
     await new Promise((r) => (server.exitCode !== null ? r() : server.once('exit', r)));
+    if (hostedServer && hostedServer.exitCode === null) {
+      hostedServer.kill('SIGTERM');
+      await new Promise((r) => (hostedServer.exitCode !== null ? r() : hostedServer.once('exit', r)));
+    }
     rmSync(tmp, { recursive: true, force: true });
   }
 

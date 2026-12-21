@@ -129,6 +129,11 @@ html[data-theme="light"] {
   display: none !important;
 }
 
+/* Hosted mode (VIRELIA_HOSTED=1): host features are refused by the server and hidden here. */
+body.is-hosted [data-hosted-hide] {
+  display: none !important;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -1927,6 +1932,9 @@ details[open] > summary .chevron { transform: rotate(90deg); }
 .policy-row { display: flex; gap: 10px; flex-wrap: wrap; }
 .policy-row .is-selected { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
 .schedule-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+.hosted-limits-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); gap: 12px; align-items: end; }
+.hosted-limits-grid .form-actions { grid-column: 1 / -1; }
+.invite-meta { overflow-wrap: anywhere; }
 .empty-inline { color: var(--muted); font-size: 0.90rem; padding: 12px 2px; }
 
 /* Diff inside modal */
