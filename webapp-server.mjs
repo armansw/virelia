@@ -14,6 +14,8 @@ import {
   renameSync,
   rmSync,
   statSync,
+  statfsSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -61,6 +63,7 @@ import { resolveSearchProvider, searchDecision, webSearch as runWebSearch } from
 import { ensureMemberDirs, ensureMemberRoot, isIsolatedHome, memberIsolation, privateDirProblems, setMemberIsolation } from './isolation.mjs';
 import { log } from './log.mjs';
 import { createNotifier } from './notify.mjs';
+import { checkHookUrl, publicHooks } from './notify-hooks.mjs';
 import {
   createVaultManager,
   loadOrCreateHubKeys,
@@ -968,6 +971,7 @@ export function startWebAppServer(deps) {
     telegram: onNotifyTelegram,
     ...(deps.pushFetch ? { fetchImpl: deps.pushFetch } : {}),
     ...(deps.pushExtraHosts ? { pushExtraHosts: deps.pushExtraHosts } : {}),
+    ...(deps.hookSender ? { hookSender: deps.hookSender } : {}),
   });
   function notifyUser(user, ev) {
     let profile = null;
@@ -1586,6 +1590,69 @@ export function startWebAppServer(deps) {
       };
     });
     return { day: today, version: updater.version || '', connections };
+  }
+
+  // ---- deep health (/healthz?deep=1): owner session or VIRELIA_HEALTH_TOKEN.
+  // Local checks only (data dir writable, keys file, vault canary, disk), plus
+  // each of the owner's connections as last seen (health panel data). Live
+  // provider calls only with ?probe=1 from the owner, at most once a minute.
+  const HEALTH_MIN_FREE_MB = Math.max(0, Number(process.env.VIRELIA_HEALTH_MIN_FREE_MB ?? 200) || 0);
+  const PROBE_INTERVAL_MS = Math.max(0, Number(deps.healthProbeIntervalMs ?? 60_000));
+  let lastProbeAt = 0;
+  function deepHealthChecks() {
+    const checks = {};
+    try {
+      const f = join(hubDir, `.healthz-${process.pid}-${randomBytes(3).toString('hex')}`);
+      writeFileSync(f, 'ok', { mode: 0o600 });
+      unlinkSync(f);
+      checks.dataDir = { ok: true };
+    } catch (err) {
+      checks.dataDir = { ok: false, error: err.code || 'not writable' };
+    }
+    try {
+      Object.assign(checks, vault.selfCheck());
+    } catch (err) {
+      checks.vault = { ok: false, error: String(err.message || 'failed').slice(0, 200) };
+    }
+    try {
+      const st = statfsSync(hubDir);
+      const freeMB = Math.floor((Number(st.bavail) * Number(st.bsize)) / 1048576);
+      const totalMB = Math.floor((Number(st.blocks) * Number(st.bsize)) / 1048576);
+      checks.disk = { ok: freeMB >= HEALTH_MIN_FREE_MB, freeMB, totalMB, minFreeMB: HEALTH_MIN_FREE_MB };
+    } catch (err) {
+      checks.disk = { ok: false, error: err.code || 'statfs failed' };
+    }
+    return checks;
+  }
+  async function deepHealth(user, { probe = false } = {}) {
+    const checks = deepHealthChecks();
+    const ok = Object.values(checks).every((c) => c.ok);
+    let connections = [];
+    try {
+      connections = providerHealth(user).connections.map((c) => ({
+        id: c.id,
+        label: c.label,
+        provider: c.provider,
+        kind: c.kind,
+        enabled: c.enabled,
+        status: c.status,
+        breaker: c.breaker?.state || 'closed',
+        lastErrorKind: c.lastErrorKind || '',
+        lastAt: c.lastAt || '',
+      }));
+    } catch (err) {
+      checks.connections = { ok: false, error: err.code === 'VAULT_LOCKED' ? 'vault locked' : 'unavailable' };
+    }
+    const out = { ok, version: updater.version || '', checks, connections, degraded: connections.some((c) => c.enabled && c.breaker === 'open') };
+    if (probe) {
+      const targets = runtimeProfile(user).connections.filter((c) => c.enabled && c.kind !== 'cli' && c.baseUrl && c.model).slice(0, 12);
+      out.probe = [];
+      for (const c of targets) {
+        const r = await testAndRecord(user, c.id).catch((err) => ({ ok: false, errorKind: 'unknown', error: err.message }));
+        out.probe.push({ id: c.id, ok: Boolean(r?.ok), ...(r?.ok ? { latencyMs: r.latencyMs || 0 } : { errorKind: r?.errorKind || 'unknown' }) });
+      }
+    }
+    return out;
   }
 
   function enrichedConnections(user) {
@@ -2921,7 +2988,28 @@ export function startWebAppServer(deps) {
           return res.end();
         }
         // Unauthenticated and minimal on purpose: liveness and version only.
-        return sendJson(res, 200, { ok: true, version: updater.version || '' });
+        if (urlObj.searchParams.get('deep') !== '1') return sendJson(res, 200, { ok: true, version: updater.version || '' });
+        // Deep check: the owner's session, or the monitoring token (no probes).
+        res.setHeader('Cache-Control', 'no-store');
+        const healthToken = String(process.env.VIRELIA_HEALTH_TOKEN || '');
+        const given = String(req.headers['x-virelia-health-token'] || '');
+        const byToken = healthToken.length >= 16 && given !== '' && safeEqual(given, healthToken);
+        const a = byToken ? null : authenticate(req, urlObj);
+        if (!byToken && !a?.ok) return sendJson(res, 401, { error: 'Sign in as the owner, or send X-Virelia-Health-Token.' });
+        if (!byToken && a.user.role !== 'admin') return sendJson(res, 403, { error: 'Owner only' });
+        const probe = urlObj.searchParams.get('probe') === '1';
+        if (probe) {
+          if (byToken) return sendJson(res, 403, { error: 'Live provider probes need the owner\'s session.' });
+          const wait = lastProbeAt + PROBE_INTERVAL_MS - Date.now();
+          if (wait > 0) {
+            res.setHeader('Retry-After', String(Math.ceil(wait / 1000)));
+            return sendJson(res, 429, { error: 'A probe ran less than a minute ago.', retryAfterSec: Math.ceil(wait / 1000) });
+          }
+          lastProbeAt = Date.now();
+        }
+        const owner = byToken ? vault.getUser(effectiveAdminId) : a.user;
+        const report = await deepHealth(owner, { probe });
+        return sendJson(res, report.ok ? 200 : 503, report);
       }
 
       if ((req.method === 'GET' || req.method === 'HEAD') && !pathname.startsWith('/api/')) {
@@ -3975,7 +4063,32 @@ export function startWebAppServer(deps) {
           telegram: Boolean(onNotifyTelegram) && /^\d+$/.test(String(user.id)) && o.notifyTelegramLongJobs !== false,
           vapidPublicKey,
           devices: vault.listPushSubscriptions(user.id),
+          hooks: publicHooks(vault.getNotifyHooks(user.id), notifier.hookStatus(user.id)),
+          canAllowPrivateHooks: user.role === 'admin',
         });
+      }
+      // ntfy topic / webhook URL. Public https only; a private address (and
+      // plain http) only for the owner, who must say so per hook.
+      if (req.method === 'PUT' && pathname === '/api/notifications/hooks') {
+        const body = await readJsonBody(req, 8 * 1024);
+        const patch = {};
+        for (const kind of ['ntfy', 'webhook']) {
+          if (!(kind in body)) continue;
+          const h = body[kind];
+          if (!h || !String(h.url || '').trim()) {
+            patch[kind] = null;
+            notifier.resetHook(user.id, kind);
+            continue;
+          }
+          const allowPrivate = h.allowPrivate === true;
+          if (allowPrivate && user.role !== 'admin') return sendJson(res, 403, { error: 'Only the owner can send notifications to a private address.' });
+          await checkHookUrl(String(h.url).trim(), { allowPrivate, ...(deps.hookLookup ? { lookup: deps.hookLookup } : {}) });
+          patch[kind] = { url: String(h.url).trim(), allowPrivate, ...(typeof h.token === 'string' ? { token: h.token } : {}), ...(typeof h.secret === 'string' ? { secret: h.secret } : {}) };
+          notifier.resetHook(user.id, kind);
+        }
+        const hooks = vault.setNotifyHooks(user.id, patch);
+        log.info('notify_hooks_saved', { uid: user.id, ntfy: Boolean(hooks.ntfy), webhook: Boolean(hooks.webhook) });
+        return sendJson(res, 200, { ok: true, hooks: publicHooks(hooks, notifier.hookStatus(user.id)) });
       }
       if (req.method === 'POST' && pathname === '/api/notifications/subscribe') {
         const body = await readJsonBody(req, 16 * 1024);
@@ -3989,9 +4102,11 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, { ok: true, removed, devices: vault.listPushSubscriptions(user.id) });
       }
       if (req.method === 'POST' && pathname === '/api/notifications/test') {
-        const r = await notifier.pushToDevices(user, { type: 'test', sessionTitle: 'Test notification' });
+        const testEv = { type: 'test', sessionTitle: 'Test notification' };
+        const [r, hooks] = await Promise.all([notifier.pushToDevices(user, testEv), notifier.sendHooks(user, testEv, { force: true })]);
         broadcast(user.id, 'notify', { type: 'test', title: 'Notifications are on', body: 'Test notification', sessionId: '', tag: 'virelia-test' });
-        return sendJson(res, 200, { ok: true, ...r });
+        const hookResults = Object.fromEntries(Object.entries(hooks).map(([k, v]) => [k, { ok: Boolean(v.ok), ...(v.ok ? {} : { error: v.status ? `HTTP ${v.status}` : v.error || 'failed' }) }]));
+        return sendJson(res, 200, { ok: true, ...r, hooks: hookResults });
       }
 
       if (req.method === 'GET' && pathname === '/api/approvals') {

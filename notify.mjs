@@ -7,6 +7,8 @@
 //   web push   every device the user subscribed (Settings > Notifications),
 //              encrypted to that device (webpush.mjs)
 //   telegram   the existing bot message, for Telegram accounts (numeric ids)
+//   ntfy       a topic URL the user set (notify-hooks.mjs)
+//   webhook    a JSON POST to a URL the user set (notify-hooks.mjs)
 //
 // Settings (orchestrator.notify): which events notify, and how long a turn
 // must take before "finished"/"failed" is worth a push (approvals always are).
@@ -15,10 +17,12 @@
 //
 // Push payloads carry an event type, a fixed headline ("Reply ready"), the
 // chat's title (cut to 60 characters) and the chat id: never the prompt, the
-// answer or a command. Telegram keeps its existing message text (it is the
+// answer or a command. ntfy and webhooks get the same fields. Telegram
+// keeps its existing message text (it is the
 // user's own bot chat).
 import { notifySettings } from './vault.mjs';
 import { sendPush } from './webpush.mjs';
+import { createHookSender } from './notify-hooks.mjs';
 import { log as defaultLog } from './log.mjs';
 
 export const HEADLINES = {
@@ -54,7 +58,7 @@ export function pushPayload(ev) {
   };
 }
 
-export function createNotifier({ vault, getVapid, broadcast = () => {}, telegram = null, fetchImpl = fetch, log = defaultLog, pushExtraHosts = [] }) {
+export function createNotifier({ vault, getVapid, broadcast = () => {}, telegram = null, fetchImpl = fetch, log = defaultLog, pushExtraHosts = [], hookSender = createHookSender() }) {
   async function pushToDevices(user, ev) {
     let vapid;
     try {
@@ -99,20 +103,35 @@ export function createNotifier({ vault, getVapid, broadcast = () => {}, telegram
     return { sent, failed };
   }
 
+  async function sendHooks(user, ev, opts = {}) {
+    let hooks = {};
+    try {
+      hooks = vault.getNotifyHooks ? vault.getNotifyHooks(user.id) : {};
+    } catch {
+      return {};
+    }
+    if (!hooks.ntfy?.url && !hooks.webhook?.url) return {};
+    const out = await hookSender.send(user.id, hooks, pushPayload(ev), opts);
+    for (const [kind, r] of Object.entries(out)) {
+      if (!r.ok && !r.skipped) log.warn('hook_failed', { uid: user.id, hook: kind, status: r.status || 0, error: r.error || '' });
+    }
+    return out;
+  }
+
   /**
    * ev: {type: done|failed|approval|approval_expired|test, sessionId,
    *      sessionTitle, elapsedSec, origin, telegramText}
    */
   async function notify(user, profile, ev) {
     const settings = profile?.orchestrator?.notify;
-    const out = { inapp: false, push: { sent: 0, failed: 0 }, telegram: false };
+    const out = { inapp: false, push: { sent: 0, failed: 0 }, telegram: false, hooks: {} };
     if (shouldNotify(settings, ev, 'inapp')) {
       // The page also gets the duration, to pick a good moment to offer notifications.
       broadcast(user.id, 'notify', { ...pushPayload(ev), elapsedSec: Math.round(Number(ev.elapsedSec || 0)) });
       out.inapp = true;
     }
     if (shouldNotify(settings, ev, 'push')) {
-      out.push = await pushToDevices(user, ev).catch(() => ({ sent: 0, failed: 1 }));
+      [out.push, out.hooks] = await Promise.all([pushToDevices(user, ev).catch(() => ({ sent: 0, failed: 1 })), sendHooks(user, ev).catch(() => ({}))]);
       if (
         telegram &&
         ev.telegramText &&
@@ -127,5 +146,5 @@ export function createNotifier({ vault, getVapid, broadcast = () => {}, telegram
     return out;
   }
 
-  return { notify, pushToDevices };
+  return { notify, pushToDevices, sendHooks, hookStatus: (uid) => hookSender.status(uid), resetHook: (uid, kind) => hookSender.reset(uid, kind) };
 }

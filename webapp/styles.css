@@ -3142,3 +3142,7 @@ select.v-select-native {
 .first-run .err-msg { color: var(--err); }
 #notify-panel { display: flex; flex-direction: column; gap: 20px; }
 #notify-panel .panel-section > .worker-check + .worker-check { margin-top: 8px; }
+
+/* ntfy / webhook forms (Settings > Notifications) */
+.hook-form-main { flex: 1; min-width: 0; }
+.hook-form-main .field { margin-top: 8px; }

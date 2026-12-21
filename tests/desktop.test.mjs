@@ -58,3 +58,40 @@ test('GTK shell compares the exact origin, not a prefix', (t) => {
   const out = execFileSync('python3', ['-I', '-c', script, 'http://127.0.0.1:8788/', 'http://127.0.0.1:8788.evil/', 'http://127.0.0.1:8788@evil.com/', 'https://127.0.0.1:8788/'], { encoding: 'utf8' }).trim();
   assert.equal(out, 'True,False,False,False');
 });
+
+test('GTK shell notifications: origin follows the server URL, text is one short line, approvals are urgent', (t) => {
+  try {
+    execFileSync('python3', ['--version']);
+  } catch {
+    t.skip('python3 not available');
+    return;
+  }
+  const src = readFileSync(new URL('../virelia-desktop.py', import.meta.url), 'utf8');
+  assert.match(src, /"show-notification"/);
+  assert.match(src, /NotificationPermissionRequest/);
+  const fn = src.slice(src.indexOf('APP_ORIGIN ='), src.indexOf('def main()'));
+  const script = `import json\nfrom urllib.parse import urlsplit\n${fn}
+out = {}
+out['default'] = is_app_origin('http://127.0.0.1:8788/')
+set_app_origin('http://127.0.0.1:9123/#login=abc')
+out['moved'] = [is_app_origin('http://127.0.0.1:9123/x'), is_app_origin('http://127.0.0.1:8788/'), app_origin_uri()]
+set_app_origin('not a url')
+out['kept'] = app_origin_uri()
+out['grant'] = [should_grant_notifications('http://127.0.0.1:9123/'), should_grant_notifications('https://evil.example/')]
+out['clean'] = clean_notification_text('Line one\\nline\\ttwo \\x1b[31m', 80)
+out['cut'] = clean_notification_text('x' * 200, 20)
+out['urg'] = [urgency_for_tag('virelia-s1-approval'), urgency_for_tag('virelia-s1-done')]
+out['argv'] = notify_send_argv('Reply ready', '-rf title', 'virelia-s1-done', '/i.png')
+print(json.dumps(out))`;
+  const out = JSON.parse(execFileSync('python3', ['-I', '-c', script], { encoding: 'utf8' }));
+  assert.equal(out.default, true);
+  assert.deepEqual(out.moved, [true, false, 'http://127.0.0.1:9123']);
+  assert.equal(out.kept, 'http://127.0.0.1:9123');
+  assert.deepEqual(out.grant, [true, false]);
+  assert.equal(out.clean, 'Line one line two [31m');
+  assert.equal(out.cut.length, 20);
+  assert.ok(out.cut.endsWith('\u2026'));
+  assert.deepEqual(out.urg, ['critical', 'normal']);
+  assert.equal(out.argv[0], 'notify-send');
+  assert.deepEqual(out.argv.slice(-3), ['--', 'Reply ready', '-rf title'], 'title and body after --, never parsed as options');
+});
