@@ -3035,7 +3035,8 @@ async function authenticateAndBoot(inviteCode = '', password = '', notice = '') 
 // a system notification when its tab is hidden (desktop app: when the window
 // is not focused). Devices that turned on push also get Web Push through the
 // service worker (sw.js), which reaches them with the app closed.
-const IS_DESKTOP = /VireliaDesktop\//.test(navigator.userAgent);
+// Electron adds VireliaDesktop/ to its user agent; the GTK shell sets __VIRELIA_DESKTOP__.
+const IS_DESKTOP = /VireliaDesktop\//.test(navigator.userAgent) || window.__VIRELIA_DESKTOP__ === true;
 const notifState = { loaded: false, settings: null, devices: [], vapidPublicKey: '', telegram: false };
 const NOTIFY_NUDGE_KEY = 'virelia_notify_nudge';
 const PUSH_DEVICE_KEY = 'virelia_push_device';

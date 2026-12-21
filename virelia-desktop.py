@@ -5,12 +5,20 @@ Eliminates Chrome's external titlebar/three-dot chrome so Virelia renders
 edge-to-edge like Claude Desktop with integrated deep-purple window controls,
 Wayland/X11 native window drag & edge resizing, persistent storage, and the
 official Virelia dock/Alt+Tab icon.
+
+Notifications: the web app shows a Notification for a finished, failed or
+approval-needed turn while the window is not focused. WebKit hands each one
+to `show-notification`, which this shell turns into a desktop notification
+(libnotify through GObject introspection, else `notify-send`, else WebKit's
+own handler); clicking it focuses the window and opens the chat. Only the
+server's own origin is granted the notifications permission.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -99,6 +107,12 @@ class VireliaWindow(Gtk.Window):
             base_cache_directory=str(wk_dir / "cache"),
         )
         context = WebKit2.WebContext.new_with_website_data_manager(data_mgr)
+        # Notifications: granted up front for the server's origin only.
+        context.connect(
+            "initialize-notification-permissions", self._on_init_notification_permissions
+        )
+        self.icon_path = icon_path
+        self._shown = {}  # tag -> live desktop notification (replaced by the same tag)
         cookie_mgr = context.get_cookie_manager()
         cookie_mgr.set_persistent_storage(
             str(wk_dir / "cookies.sqlite"), WebKit2.CookiePersistentStorage.SQLITE
@@ -137,6 +151,8 @@ class VireliaWindow(Gtk.Window):
         self.webview.set_background_color(bg)
 
         self.webview.connect("decide-policy", self._on_decide_policy)
+        self.webview.connect("permission-request", self._on_permission_request)
+        self.webview.connect("show-notification", self._on_show_notification)
         self.webview.connect("create", self._on_create_popup)
         self.webview.connect("button-press-event", self._on_button_press)
         self.webview.connect("motion-notify-event", self._on_motion_notify)
@@ -150,6 +166,80 @@ class VireliaWindow(Gtk.Window):
         self.add(self.frame)
 
         self.webview.load_uri(url)
+
+    # ---- notifications
+    def _on_init_notification_permissions(self, context):
+        origin = app_origin_uri()
+        try:
+            context.initialize_notification_permissions(
+                [WebKit2.SecurityOrigin.new_for_uri(origin)], []
+            )
+        except Exception:
+            pass
+
+    def _on_permission_request(self, webview, request):
+        if isinstance(request, WebKit2.NotificationPermissionRequest):
+            if should_grant_notifications(webview.get_uri() or ""):
+                request.allow()
+            else:
+                request.deny()
+            return True
+        return False
+
+    def _on_show_notification(self, webview, notification):
+        if not is_app_origin(webview.get_uri() or ""):
+            return True  # swallowed: only the app's own page may notify
+        title = clean_notification_text(notification.get_title(), NOTIFY_TITLE_MAX) or "Virelia"
+        body = clean_notification_text(notification.get_body(), NOTIFY_BODY_MAX)
+        try:
+            tag = notification.get_tag() or ""
+        except Exception:
+            tag = ""
+
+        def on_click(*_args):
+            try:
+                notification.clicked()
+            except Exception:
+                pass
+            self.present()
+
+        return self._desktop_notify(title, body, tag, on_click)
+
+    def _desktop_notify(self, title: str, body: str, tag: str, on_click) -> bool:
+        notify = _libnotify()
+        if notify is not None:
+            try:
+                old = self._shown.pop(tag, None) if tag else None
+                if old is not None:
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
+                n = notify.Notification.new(title, body, str(self.icon_path))
+                n.set_urgency(
+                    notify.Urgency.CRITICAL
+                    if urgency_for_tag(tag) == "critical"
+                    else notify.Urgency.NORMAL
+                )
+                n.add_action("default", "Open", on_click)
+                n.show()
+                if tag:
+                    self._shown[tag] = n
+                return True
+            except Exception:
+                pass
+        if shutil.which("notify-send"):
+            try:
+                subprocess.Popen(
+                    notify_send_argv(title, body, tag, str(self.icon_path)),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+            except OSError:
+                pass
+        return False  # WebKit's own handler shows it
 
     def _on_js_message(self, _ucm, js_result):
         try:
@@ -303,6 +393,31 @@ class VireliaWindow(Gtk.Window):
 APP_ORIGIN = ("http", "127.0.0.1", 8788)
 
 
+def origin_of(uri: str):
+    """(scheme, host, port) of an http(s) URL, or None."""
+    try:
+        u = urlsplit(uri)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return None
+        return (u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80))
+    except ValueError:
+        return None
+
+
+def set_app_origin(uri: str) -> None:
+    """The app origin is the server the window was opened on."""
+    global APP_ORIGIN
+    o = origin_of(uri)
+    if o is not None:
+        APP_ORIGIN = o
+
+
+def app_origin_uri() -> str:
+    scheme, host, port = APP_ORIGIN
+    h = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{h}:{port}"
+
+
 def is_app_origin(uri: str) -> bool:
     """Exact scheme/host/port match (a prefix check let http://127.0.0.1:8788.evil through)."""
     try:
@@ -313,12 +428,60 @@ def is_app_origin(uri: str) -> bool:
         return False
 
 
+NOTIFY_TITLE_MAX = 80
+NOTIFY_BODY_MAX = 160
+
+
+def clean_notification_text(text, limit: int) -> str:
+    """One line of printable text, cut to `limit` characters."""
+    s = "".join(ch if ch.isprintable() else " " for ch in str(text or ""))
+    s = " ".join(s.split())
+    return s if len(s) <= limit else s[: limit - 1].rstrip() + "\u2026"
+
+
+def urgency_for_tag(tag: str) -> str:
+    """Approvals wait for the user; everything else is a normal notification."""
+    return "critical" if str(tag or "").endswith("-approval") else "normal"
+
+
+def should_grant_notifications(page_uri: str) -> bool:
+    return is_app_origin(page_uri)
+
+
+def notify_send_argv(title: str, body: str, tag: str, icon: str) -> list:
+    argv = [
+        "notify-send",
+        "--app-name=Virelia",
+        f"--icon={icon}",
+        f"--urgency={urgency_for_tag(tag)}",
+    ]
+    if tag:
+        # Replaces the previous notification for the same chat/event on
+        # servers that support it (GNOME, dunst, mako ignore unknown hints).
+        argv.append(f"--hint=string:x-canonical-private-synchronous:{clean_notification_text(tag, 80)}")
+    argv += ["--", title, body]
+    return argv
+
+
+def _libnotify():
+    try:
+        gi.require_version("Notify", "0.7")
+        from gi.repository import Notify  # noqa: E402
+
+        if not Notify.is_initted():
+            Notify.init("Virelia")
+        return Notify
+    except (ImportError, ValueError, AttributeError):
+        return None
+
+
 def main() -> int:
     if len(sys.argv) < 3:
         print("Usage: virelia-desktop.py <url|-> <data_dir>", file=sys.stderr)
         return 2
     # "-" reads the one-time sign-in link from stdin so it stays out of argv.
     url = sys.stdin.readline().strip() if sys.argv[1] == "-" else sys.argv[1]
+    set_app_origin(url)
     data_dir = Path(sys.argv[2]).expanduser()
     here = Path(__file__).resolve().parent
     icon_path = here / "webapp" / "icon-512.png"
