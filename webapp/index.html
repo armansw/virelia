@@ -17,7 +17,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=unified23" />
+  <link rel="stylesheet" href="/styles.css?v=unified24" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -44,7 +44,7 @@
             </span>
             <span>New chat</span>
           </button>
-          <button id="btn-new-workspace-session" class="icon-btn new-sess-btn" type="button" data-hosted-hide title="New Code session" aria-label="New code session">
+          <button id="btn-new-workspace-session" class="icon-btn new-sess-btn" type="button" data-hosted-hide data-code-level title="New Code session" aria-label="New code session">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.2 6.8 8 2.8 11.8M8.2 11.8h5"/></svg>
           </button>
         </div>
@@ -54,17 +54,21 @@
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v7.5H6.2L3 13.5V11H2.5V3.5Z"/></svg>
             <span>Chat</span>
           </button>
-          <button class="side-nav-item" data-view="code" type="button" data-hosted-hide>
+          <button class="side-nav-item" data-view="code" type="button" data-hosted-hide data-code-level>
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M5 6.5 7.5 8.5 5 10.5M9 10.5h2.5"/></svg>
             <span>Code</span>
             <span id="nav-sessions-badge" class="nav-count">0</span>
           </button>
-          <button class="side-nav-item" data-view="connections" type="button">
+          <button class="side-nav-item" data-view="devices" type="button" data-hosted-only>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="13" height="9.5" rx="2"/><path d="M7 18h5M9.5 14v4"/><rect x="16.5" y="9.5" width="5" height="9.5" rx="1.4" fill="var(--bg)"/></svg>
+            <span>My devices</span>
+          </button>
+          <button class="side-nav-item" data-view="connections" type="button" data-remote-hide>
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="4" cy="8" r="2"/><circle cx="12" cy="4.2" r="2"/><circle cx="12" cy="11.8" r="2"/><path d="M5.8 7.1 10.2 5M5.8 8.9 10.2 11"/></svg>
             <span>Connections</span>
             <span id="nav-conns-badge" class="nav-count">0</span>
           </button>
-          <button class="side-nav-item" data-view="settings" type="button">
+          <button class="side-nav-item" data-view="settings" type="button" data-remote-hide>
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 4.5h10M3 8h10M3 11.5h10"/><circle cx="6" cy="4.5" r="1.5" fill="var(--surface)"/><circle cx="10.5" cy="8" r="1.5" fill="var(--surface)"/><circle cx="5.5" cy="11.5" r="1.5" fill="var(--surface)"/></svg>
             <span>Settings</span>
           </button>
@@ -85,7 +89,8 @@
       </div>
 
       <div class="sidebar-footer">
-        <div class="sidebar-server-switch" data-hosted-hide title="Choose which device/server commands and sessions run on">
+        <button class="remote-active" type="button" hidden><span class="pulse-dot"></span><span></span></button>
+        <div class="sidebar-server-switch" data-hosted-hide data-remote-hide title="Choose which device/server commands and sessions run on">
           <span class="sidebar-server-label">
             <span id="sidebar-server-dot" class="sidebar-server-dot" aria-hidden="true"></span>
             <span>Server</span>
@@ -125,17 +130,18 @@
             <span>Code</span>
           </button>
           <input id="session-title-input" class="session-title-input" type="text" value="Virelia" aria-label="Thread title" />
-          <button id="btn-server" class="dir-chip server-chip session-only-el" data-hosted-hide type="button" title="Select target execution server">
+          <button id="btn-server" class="dir-chip server-chip session-only-el" data-hosted-hide data-remote-hide type="button" title="Select target execution server">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg>
             <span id="server-label">This computer</span>
           </button>
-          <button id="btn-dir" class="dir-chip mono session-only-el" type="button" title="Change working directory">
+          <button id="btn-dir" class="dir-chip mono session-only-el" data-remote-hide type="button" title="Change working directory">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5Z"/></svg>
             <span id="dir-label">/root</span>
           </button>
         </div>
 
         <div class="topbar-right">
+          <button class="remote-active mobile-only" type="button" hidden><span class="pulse-dot"></span><span></span></button>
           <span id="session-meta-sub" class="token-summary mono"></span>
           <button id="btn-artifacts" class="icon-btn" type="button" title="Toggle Artifacts &amp; Code preview panel" aria-label="Toggle Artifacts panel">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M15 3v18"/></svg>
@@ -169,6 +175,10 @@
 
       <!-- Update notice (filled by app.js with text-only DOM) -->
       <div id="update-banner" class="update-banner" role="region" aria-label="Update available" hidden></div>
+
+      <!-- A computer opened through the hub: where it runs, and its lock screen (remote-ui.js) -->
+      <div id="remote-bar" class="remote-bar" role="status" hidden></div>
+      <div id="remote-gate" class="auth-gate remote-gate" hidden></div>
 
       <!-- Auth / Invite Gate -->
       <div id="auth-gate" class="auth-gate" hidden>
@@ -246,7 +256,7 @@
 
                 <div class="composer-foot">
                   <div class="composer-foot-left">
-                    <button id="btn-attach" class="composer-circle-btn" type="button" title="Attach image, video, or file" aria-label="Attach file">
+                    <button id="btn-attach" class="composer-circle-btn" data-remote-hide type="button" title="Attach image, video, or file" aria-label="Attach file">
                       <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 4.5v11M4.5 10h11"/></svg>
                     </button>
                     <input id="file-input" type="file" hidden />
@@ -263,7 +273,7 @@
                       <svg class="pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
                     </button>
 
-                    <button id="btn-shell-toggle" class="composer-circle-btn session-only-el" data-hosted-hide type="button" title="Run a direct bash command on the active server" aria-label="Toggle Shell mode">
+                    <button id="btn-shell-toggle" class="composer-circle-btn session-only-el" data-hosted-hide data-remote-hide type="button" title="Run a direct bash command on the active server" aria-label="Toggle Shell mode">
                       <code class="mono" style="font-size:0.84rem;font-weight:600">$_</code>
                     </button>
 
@@ -281,7 +291,7 @@
                       <svg class="pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
                     </button>
 
-                    <button id="btn-voice" class="composer-circle-btn" data-hosted-hide type="button" title="Record voice note (local Whisper)" aria-label="Voice input">
+                    <button id="btn-voice" class="composer-circle-btn" data-hosted-hide data-remote-hide type="button" title="Record voice note (local Whisper)" aria-label="Voice input">
                       <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="7" y="2.8" width="6" height="9.2" rx="3"/><path d="M4.3 9.8a5.7 5.7 0 0 0 11.4 0M10 15.5v2.2"/></svg>
                       <span id="voice-label" class="sr-only">Voice</span>
                     </button>
@@ -356,7 +366,7 @@
                 <h2>Code</h2>
               </div>
               <div class="code-target-pills">
-                <button id="btn-code-server" class="dir-chip server-chip" data-hosted-hide type="button" title="Select target server for new Code session">
+                <button id="btn-code-server" class="dir-chip server-chip" data-hosted-hide data-remote-hide type="button" title="Select target server for new Code session">
                   <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg>
                   <span id="code-server-label">This computer</span>
                 </button>
@@ -652,6 +662,18 @@
       </section>
 
       <!-- View 3: Unified Settings (Orchestrator · Schedules · Access) -->
+      <section id="view-devices" class="stage panel-stage" hidden>
+        <div class="panel-container">
+          <div class="panel-header">
+            <div>
+              <h2>My devices</h2>
+              <p class="panel-sub">Use Virelia on your own computers from here.</p>
+            </div>
+          </div>
+          <div id="devices-panel" class="settings-panel"></div>
+        </div>
+      </section>
+
       <section id="view-settings" class="stage panel-stage" hidden>
         <div class="panel-container">
           <div class="panel-header">
@@ -663,6 +685,7 @@
               <button class="seg-tab is-active" data-stab="orchestrator" type="button" role="tab">Orchestrator</button>
               <button class="seg-tab" data-stab="schedules" type="button" role="tab">Schedules</button>
               <button class="seg-tab" data-stab="notifications" type="button" role="tab">Notifications</button>
+              <button class="seg-tab" data-stab="remote" type="button" role="tab" data-hosted-hide data-admin-only>Remote control</button>
               <button id="stab-admin" class="seg-tab" data-stab="admin" type="button" role="tab" hidden>Access</button>
               <button class="seg-tab" data-stab="account" type="button" role="tab">Account</button>
               <button class="seg-tab" data-stab="about" type="button" role="tab">About</button>
@@ -840,6 +863,11 @@
             <div id="notify-panel"></div>
           </div>
 
+          <!-- Sub-tab: Remote control (remote-ui.js) -->
+          <div id="spanel-remote" class="settings-panel" hidden>
+            <div id="remote-panel" class="settings-panel"></div>
+          </div>
+
           <!-- Sub-tab: Schedules & Approvals -->
           <div id="spanel-schedules" class="settings-panel" hidden>
             <div class="panel-section">
@@ -1008,14 +1036,17 @@
         <button class="dock-btn is-active" data-view="chat" type="button" aria-label="Chat">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5H5l-2 2.5V6.5A2.5 2.5 0 0 1 5.5 4h9A2.5 2.5 0 0 1 17 6.5v5.5a2.5 2.5 0 0 1-2.5 2.5H8.5Z"/><path d="M17 9h1.5A2.5 2.5 0 0 1 21 11.5v7l-2-2h-5.5a2.5 2.5 0 0 1-2.5-2"/></svg>
         </button>
-        <button class="dock-btn" data-view="code" type="button" aria-label="Code" data-hosted-hide>
+        <button class="dock-btn" data-view="devices" type="button" aria-label="My devices" data-hosted-only>
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="13" height="9.5" rx="2"/><path d="M7 18h5M9.5 14v4"/><rect x="16.5" y="9.5" width="5" height="9.5" rx="1.4" fill="var(--bg)"/></svg>
+        </button>
+        <button class="dock-btn" data-view="code" type="button" aria-label="Code" data-hosted-hide data-code-level>
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="m9.2 9.5-2.5 2.5 2.5 2.5M14.8 9.5l2.5 2.5-2.5 2.5M12.8 8.8l-1.6 6.4"/></svg>
           <span id="dock-sessions-dot" class="dock-dot" hidden></span>
         </button>
-        <button class="dock-btn" data-view="connections" type="button" aria-label="Connections">
+        <button class="dock-btn" data-view="connections" type="button" aria-label="Connections" data-remote-hide>
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9" rx="2.5"/><path d="M6.5 10.5V8a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v2.5M9.5 6V4.8a1.3 1.3 0 0 1 1.3-1.3h2.4a1.3 1.3 0 0 1 1.3 1.3V6"/></svg>
         </button>
-        <button class="dock-btn" data-view="settings" type="button" aria-label="Settings">
+        <button class="dock-btn" data-view="settings" type="button" aria-label="Settings" data-remote-hide>
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="6.5" width="10.5" height="12.5" rx="2.2"/><path d="M9.5 6.5V5.2A2.2 2.2 0 0 1 11.7 3h5.6a2.2 2.2 0 0 1 2.2 2.2v9.6a2.2 2.2 0 0 1-2.2 2.2H15"/></svg>
         </button>
       </nav>
@@ -1062,6 +1093,6 @@
     <div id="web-popover-list"></div>
   </div>
 
-  <script type="module" src="/app.js?v=unified23"></script>
+  <script type="module" src="/app.js?v=unified24"></script>
 </body>
 </html>
