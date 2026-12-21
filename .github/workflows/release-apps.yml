@@ -134,7 +134,10 @@ jobs:
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$APKSIGNER" verify --verbose "$APK_OUT"
-          got=$("$APKSIGNER" verify --print-certs "$APK_OUT" | awk -F': ' '/certificate SHA-256 digest/ {print tolower($2); exit}')
+          # apksigner prints e.g. "Signer #1 certificate SHA-256 digest: <hex>" (the
+          # prefix varies by version and scheme), so take the 64 hex digits that
+          # follow the label instead of splitting on ': '.
+          got=$("$APKSIGNER" verify --print-certs "$APK_OUT" | grep -oiE 'certificate SHA-256 digest: *[0-9a-f]{64}' | head -n 1 | grep -oiE '[0-9a-f]{64}$' | tr 'A-F' 'a-f')
           want=$(keytool -list -v -keystore "$RUNNER_TEMP/release.keystore" -storepass:env STORE_PASS -alias "$KEY_ALIAS" \
             | awk -F': ' '/SHA256:/ {gsub(":", "", $2); print tolower($2); exit}')
           echo "APK signer SHA-256:      $got"
