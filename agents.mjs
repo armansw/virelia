@@ -1545,7 +1545,15 @@ function fileSignIn(cliAgent, cliHome) {
 
 // Each CLI's own status command. `parse(code, out)` returns true / false, or
 // null when the answer is not recognisable (old CLI, unknown command, a fake
-// in tests): then the file check decides.
+// in tests): then the file check decides. Checked against the real tools
+// (tests/fixtures/cli-auth/):
+//   claude 2.1  `auth status --json` prints JSON with a boolean `loggedIn`
+//               (exit 1 when signed out); `--text` says "Not logged in. ..."
+//   codex 0.179 `login status`: "Logged in using ChatGPT|an API key|..." on
+//               success, "Not logged in" on stderr with exit 1 otherwise
+//   grok 1.0    (`@xai-official/grok`, Grok Build) `whoami`: "Signed in as
+//               ...", "Signed in with API key" or "Signed in (user_id: ...)";
+//               "Error: Not signed in. ..." with exit 1 otherwise
 const AUTH_STATUS = {
   claude: {
     args: ['auth', 'status', '--json'],
@@ -1558,6 +1566,8 @@ const AUTH_STATUS = {
         } catch {}
       }
       if (/not logged in|not signed in/i.test(out)) return false;
+      // The text form (`--text`, or an older CLI without --json).
+      if (code === 0 && /^\s*login method:/im.test(out)) return true;
       return null;
     },
   },
@@ -1573,11 +1583,16 @@ const AUTH_STATUS = {
     args: ['whoami'],
     parse(code, out) {
       if (/not (logged|signed) in|please (log|sign) in|run [`'"]?grok login/i.test(out)) return false;
-      if (code === 0 && /(logged|signed) in as|email:|account:/i.test(out)) return true;
+      if (code === 0 && (/^\s*signed in\b/im.test(out) || /(logged|signed) in as|email:|account:/i.test(out))) return true;
       return null;
     },
   },
 };
+/** The parser for one CLI's status output (true / false / null = unknown). */
+export function parseCliAuthOutput(cliAgent, code, out) {
+  const spec = AUTH_STATUS[cliAgent];
+  return spec ? spec.parse(code, stripAnsi(String(out || '')).slice(0, 8000)) : null;
+}
 const authCache = new Map(); // `${agent}|${home}` -> { at, signedIn, via }
 const AUTH_TTL_MS = envMs('VIRELIA_CLI_AUTH_TTL_MS', 60_000);
 const authInflight = new Map();

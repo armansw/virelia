@@ -1,0 +1,4 @@
+Login method: <redacted> account
+Organization: <redacted>
+Email: <redacted>
+Sign-in ends: between <redacted> and <redacted>
