@@ -628,6 +628,95 @@ test('the settings are out of reach: remote sessions, members, other sites, bad 
   appendFileSync(CLI_LOG, '');
 });
 
+test('only a request made directly at the computer can give access', async (t) => {
+  const env = await bootPair(t);
+  const phone = await new TestController(env).pair();
+  const st = await env.remote('/pair', 'POST');
+  assert.ok(st.pairing.code && st.local);
+  const call = (path, method, json, headers = {}) => env.pc.call(`/api/remote${path}`, { method, token: env.pcToken, ...(json ? { json } : {}), headers });
+  const one = `/controllers/${phone.identity.id}`;
+  const gives = [
+    ['', 'PUT', { enabled: true }], ['', 'PUT', { enabled: false, folders: ['/'] }], ['', 'PUT', { chatScope: 'all' }], ['', 'PUT', { hubUrl: 'https://evil.example' }], ['', 'PUT', {}],
+    ['/pair', 'POST', {}], ['/pair/confirm', 'POST', { level: 'chat' }], [one, 'PATCH', { level: 'code', acknowledgeRisk: true }], [one, 'PATCH', { name: 'x' }], [one, 'PATCH', { level: 'chat', name: 'x' }],
+    ['/share', 'POST', { sessionId: 'a', shared: true }], ['/share', 'POST', { sessionId: 'a' }],
+  ];
+  const proxied = ['X-Forwarded-For', 'X-Forwarded-Host', 'X-Forwarded-Proto', 'X-Real-IP', 'Forwarded', 'Via', 'CF-Connecting-IP', 'CF-Ray', 'True-Client-IP', 'Tailscale-User-Login'];
+  for (const h of proxied) {
+    for (const [p, m, b] of gives) {
+      const r = await call(p, m, b, { [h]: '127.0.0.1' });
+      assert.equal(r.status, 403, `${h}: ${m} ${p}`);
+      assert.equal(r.data.code, 'LOCAL_ONLY');
+    }
+    const seen = await call('', 'GET', null, { [h]: '127.0.0.1' });
+    assert.equal(seen.status, 200);
+    assert.equal(seen.data.local, false);
+    assert.deepEqual(Object.keys(seen.data.pairing).sort(), ['expiresAt', 'state']);
+    assert.ok(!JSON.stringify(seen.data).includes(st.pairing.code), 'no code in the status');
+  }
+  // fetch() does not let Host be set, so these go out by hand.
+  const { request, get } = await import('node:http');
+  const raw = (headers, { host = '127.0.0.1', method = 'POST', path = '/api/remote/pair', body = '{}', port = new URL(env.pc.base).port } = {}) =>
+    new Promise((ok, no) => {
+      const r = request({ host, port, path, method, headers: { Authorization: `Bearer ${env.pcToken}`, 'Content-Type': 'application/json', 'Content-Length': body.length, ...headers } }, (res) => {
+        let d = '';
+        res.on('data', (c) => (d += c));
+        res.on('end', () => ok({ status: res.statusCode, data: JSON.parse(d) }));
+      });
+      r.on('error', no);
+      r.end(body);
+    });
+  const port = new URL(env.pc.base).port;
+  for (const Host of ['virelia.example.com', `rebind.example:${port}`, '192.168.1.5:8788', '127.0.0.1.evil.example', 'localhost.evil.example']) assert.equal((await raw({ Host })).status, 403, Host);
+  // A proxy that hides itself still passes the browser's own Origin.
+  for (const Origin of ['https://virelia.example.com', 'null', 'https://localhost']) assert.equal((await raw({ Origin })).status, 403, Origin);
+  for (const Host of [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]) assert.equal((await raw({ Host, Origin: `http://${Host}` })).status, 200, Host);
+  // Watching live updates from elsewhere does not show the code either.
+  const { ticket } = (await env.pc.call('/api/tickets', { method: 'POST', token: env.pcToken, json: { purpose: 'events' } })).data;
+  let stream = '';
+  const es = get(`${env.pc.base}/api/events?ticket=${encodeURIComponent(ticket)}`, (res) => res.on('data', (c) => (stream += c)));
+  await until(() => stream.includes('connected'));
+  const again = await env.remote('/pair', 'POST');
+  await until(() => stream.includes('remote_updated'));
+  assert.ok(!stream.includes(again.pairing.code));
+  es.destroy();
+  // Taking access away works from anywhere the owner is signed in.
+  const far = { 'X-Forwarded-For': '203.0.113.9' };
+  assert.equal((await call('/pair/cancel', 'POST', {}, far)).status, 200);
+  assert.equal((await call(one, 'PATCH', { level: 'chat' }, far)).status, 200);
+  assert.equal((await call('/controllers', 'DELETE', {}, far)).status, 200);
+  const off = await call('', 'PUT', { enabled: false }, far);
+  assert.equal(off.data.enabled, false);
+  assert.equal(off.data.controllers.length, 0);
+});
+
+test('a socket that is not loopback is not local, whatever the headers say', async (t) => {
+  const { isDirectLocalRequest } = await import('../auth.mjs');
+  const req = (remoteAddress, headers = {}, httpVersion = '1.1') => ({ socket: { remoteAddress }, httpVersion, headers: { host: '127.0.0.1:8788', ...headers } });
+  for (const ip of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) assert.equal(isDirectLocalRequest(req(ip)), true, ip);
+  for (const ip of ['192.168.1.4', '::ffff:10.0.0.2', '172.17.0.1', '203.0.113.9', '', '127.0.0.1.evil']) assert.equal(isDirectLocalRequest(req(ip)), false, ip);
+  assert.equal(isDirectLocalRequest(req('127.0.0.1', {}, '1.0')), false, 'nginx towards a backend');
+  assert.equal(isDirectLocalRequest(req('127.0.0.1', { host: undefined })), false);
+  // And over a real one, where the machine has another address.
+  const { networkInterfaces } = await import('node:os');
+  const ip = Object.values(networkInterfaces()).flat().find((a) => a.family === 'IPv4' && !a.internal)?.address;
+  if (!ip) return t.diagnostic('no other address on this machine');
+  const { bootServer } = await import('./_server.mjs');
+  const srv = await bootServer({ host: '0.0.0.0' });
+  t.after(() => srv.close());
+  const token = await srv.login();
+  const { request } = await import('node:http');
+  const port = srv.handle.server.address().port;
+  const status = await new Promise((ok, no) => {
+    const r = request({ host: ip, port, path: '/api/remote', method: 'PUT', headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } }, (res) => {
+      res.resume();
+      ok(res.statusCode);
+    });
+    r.on('error', no);
+    r.end('{"enabled":true,"hubUrl":"https://hub.example.com"}');
+  });
+  assert.equal(status, 403);
+});
+
 test('hub limits: size, rate, devices, and streams end with the session', async (t) => {
   const env = await bootPair(t, { hub: { relayLimits: { requestBurst: 30, requestsPerSec: 5, devicesPerAccount: 2 } } });
   const phone = await (await new TestController(env).pair()).open();

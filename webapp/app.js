@@ -2169,8 +2169,8 @@ const SERVER_EVENTS = {
     }
     if (appState.view === 'connections') renderConnectionsView();
   },
-  remote_updated(ev) {
-    remoteUi.setStatus(JSON.parse(ev.data));
+  remote_updated() {
+    remoteUi.loadStatus();
   },
   approvals_updated(ev) {
     appState.approvals = JSON.parse(ev.data);

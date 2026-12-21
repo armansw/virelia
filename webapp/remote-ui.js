@@ -54,6 +54,7 @@ export function createRemoteUi(h) {
     a.append(...els.filter(Boolean));
     return a;
   };
+  const HERE = 'Do this at the computer: open Virelia there, or from another machine through an SSH tunnel (ssh -L).';
   const pill = (text, ok) => node('span', `conn-status-pill ${ok ? 'is-ok' : 'is-off'}`, text);
 
   // ================================================================ computer
@@ -86,6 +87,7 @@ export function createRemoteUi(h) {
     const root = $('remote-panel');
     if (!root || !st) return;
     drawn = st;
+    if (!st.local) return root.replaceChildren(...awaySections());
     const main = section('Remote control', 'Use this computer from your phone or another browser through a Virelia hub. This computer only makes outgoing connections; nothing is opened on your network.');
     const hub = input(st.hubUrl, { type: 'url', placeholder: 'https://hub.example.com', autocomplete: 'off', spellcheck: false, id: 'remote-hub-url' });
     const name = input(st.name, { maxLength: 60, autocomplete: 'off', id: 'remote-name' });
@@ -118,6 +120,20 @@ export function createRemoteUi(h) {
     const parts = [main];
     if (st.enabled) parts.push(pairingSection(), devicesSection(), chatsSection(), foldersSection());
     root.replaceChildren(...parts);
+  }
+
+  // Seen from elsewhere (a public address, another machine): look, and take
+  // access away. Everything else happens at the computer.
+  function awaySections() {
+    const main = section('Remote control', st.enabled ? 'On. Paired devices can reach this computer through its hub.' : 'Off. Nobody can reach this computer through a hub.');
+    const [label, ok] = STATUS[st.status] || STATUS.off;
+    main.append(node('p', 'remote-away', `Turning it on, pairing, access levels, folders and sharing are not available from here. ${HERE}`));
+    main.append(actions(st.enabled ? button('Turn off remote control', 'btn-danger', run(async () => {
+      if (!confirm('Turn off remote control? It can only be turned on again at the computer.')) return;
+      await put({ enabled: false });
+      renderPanel();
+    })) : null, node('span', 'remote-spacer'), pill(label, ok)));
+    return st.controllers.length ? [main, devicesSection()] : [main];
   }
 
   function pairingSection() {
@@ -221,7 +237,7 @@ export function createRemoteUi(h) {
       const title = node('div', 'remote-device-name', c.name);
       if (c.active) title.append(pill('Connected', true));
       info.append(title, node('div', 'picker-option-sub', `${c.level === 'code' ? 'Chat and code' : 'Chat only'} · ${c.passkey ? 'checks who is using it' : 'no device check'} · last used ${ago(c.lastSeenAt)}`));
-      const change = c.passkey
+      const change = c.passkey && (st.local || c.level === 'code')
         ? button(c.level === 'code' ? 'Limit to chat' : 'Allow code…', 'btn-secondary', run(async () => {
             const code = c.level !== 'code';
             if (code && !st.folders.length) throw new Error('List at least one folder under "Folders for code" first.');
@@ -245,6 +261,7 @@ export function createRemoteUi(h) {
         renderPanel();
       }))));
     }
+    if (!st.local) return s;
     const grid = node('div', 'form-grid');
     const hours = document.createElement('select');
     for (const [v, t] of [[12, '12 hours'], [168, '7 days'], [720, '30 days']]) hours.append(new Option(t, v, false, v === st.unlockHours));
@@ -296,6 +313,10 @@ export function createRemoteUi(h) {
     if (!st?.enabled || appState.remote || !session || (session.serverId || 'local') !== 'local') return null;
     const shared = Boolean(session.remote?.shared);
     const box = node('div', 'remote-share');
+    if (!st.local && !shared) {
+      box.append(node('div', 'picker-option-title', 'Continue remotely'), node('p', 'panel-sub', HERE));
+      return box;
+    }
     box.append(node('div', 'picker-option-title', shared ? 'Shared with your paired devices' : 'Continue remotely'));
     box.append(node('p', 'panel-sub', shared
       ? 'Both sides see this chat live and can write in it.'

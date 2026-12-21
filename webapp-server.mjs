@@ -53,7 +53,7 @@ import {
   startCliDeviceLogin,
   testConnection,
 } from './agents.mjs';
-import { clientIp, createAuthStore, createRateLimiter, readSignedToken, signToken } from './auth.mjs';
+import { clientIp, createAuthStore, createRateLimiter, isDirectLocalRequest, readSignedToken, signToken } from './auth.mjs';
 import { connAllowsPrivate, urlOrigin } from './netguard.mjs';
 import { createUpdater } from './updater.mjs';
 import { contextWindowFor, eligibleHistory, foldIntoSummary, historyBudget, historyTokens, planFold } from './context.mjs';
@@ -3263,8 +3263,10 @@ export function startWebAppServer(deps) {
       keys: remoteKeyStore(hubDir),
       ops: remoteOps,
       log,
-      notifyLocal: (st) => {
-        if (!closed) broadcast(effectiveAdminId, 'remote_updated', st);
+      // Only a nudge: the owner may be watching from elsewhere, and the status
+      // can hold a pairing code. The page asks for what it may see.
+      notifyLocal: () => {
+        if (!closed) broadcast(effectiveAdminId, 'remote_updated', {});
       },
       ...(deps.remoteTiming ? { timing: deps.remoteTiming } : {}),
     });
@@ -3630,7 +3632,10 @@ export function startWebAppServer(deps) {
       const { user } = authResult;
 
       if (remoteHub && (await devicesRoute(req, res, urlObj, user, authResult.sid || '')) !== false) return;
-      // Remote control settings: the owner's own session at this computer.
+      // Remote control settings: the owner's session, and for everything that
+      // could give access, one opened directly at this computer: a session that
+      // arrives through a proxy or from another machine can only look (without
+      // the pairing code) and take access away.
       // Requests that arrive through the hub never pass here (they go to
       // remote-policy.mjs, which has no route to these).
       if (remoteComputer && (pathname === '/api/remote' || pathname.startsWith('/api/remote/'))) {
@@ -3641,9 +3646,21 @@ export function startWebAppServer(deps) {
           if (cross) return sendJson(res, 403, { error: cross });
           body = await readJson(req, 64 * 1024);
         }
+        const local = isDirectLocalRequest(req);
+        const keys = Object.keys(body || {});
+        const onlyLess =
+          req.method === 'GET' ||
+          (req.method === 'DELETE' && /^\/api\/remote\/controllers(\/|$)/.test(pathname)) ||
+          (req.method === 'PUT' && pathname === '/api/remote' && keys.length === 1 && body.enabled === false) ||
+          (req.method === 'PATCH' && keys.length === 1 && body.level === 'chat') ||
+          (req.method === 'POST' && (pathname === '/api/remote/pair/cancel' || (pathname === '/api/remote/share' && body.shared === false)));
+        if (!local && !onlyLess) {
+          return sendJson(res, 403, { error: 'Do this at the computer itself: open Virelia there, or through an SSH tunnel (ssh -L) to it.', code: 'LOCAL_ONLY' });
+        }
+        const view = (st) => ({ ...st, local, ...(local || !st.pairing ? {} : { pairing: { state: st.pairing.state, expiresAt: st.pairing.expiresAt } }) });
         if (req.method === 'POST' && pathname === '/api/remote/share') return sendJson(res, 200, { ok: true, session: shareSession(body.sessionId, body.shared === true) });
         if (req.method === 'GET' && pathname === '/api/remote/connections') return sendJson(res, 200, { connections: await remoteConnections({ toolless: true, all: true }) });
-        return sendJson(res, 200, await remoteComputer.localApi(req.method, pathname.slice('/api/remote'.length), body));
+        return sendJson(res, 200, view(await remoteComputer.localApi(req.method, pathname.slice('/api/remote'.length), body)));
       }
 
       if (req.method === 'POST' && pathname === '/api/auth/logout') {

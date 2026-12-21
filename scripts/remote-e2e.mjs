@@ -177,7 +177,7 @@ async function main() {
     const noSideScroll = async (page, where) => {
       const over = await page.evaluate(() => {
         const w = document.documentElement.clientWidth;
-        return [...document.querySelectorAll('#devices-panel *, #remote-panel *, #remote-bar, #remote-bar *, #remote-gate *, .remote-approve *')].filter((e) => e.getClientRects().length && e.getBoundingClientRect().right > w + 1).map((e) => `${e.tagName}.${e.className}`).slice(0, 3);
+        return [...document.querySelectorAll('.panel-header, .seg-tabs, #devices-panel *, #remote-panel *, #remote-bar, #remote-bar *, #remote-gate *, .remote-approve *')].filter((e) => e.getClientRects().length && e.getBoundingClientRect().right > w + 1).map((e) => `${e.tagName}.${e.className}`).slice(0, 3);
       });
       if (over.length) problems.push(`${where}: wider than the screen: ${over.join(', ')}`);
     };
@@ -293,6 +293,25 @@ async function main() {
       await desk.page.locator('.remote-share').waitFor();
       await shoot(desk.page, 'computer-5-continue-remotely');
       await desk.page.locator('#picker-close').click();
+    });
+    await step('the same settings through a proxy: look and take away, nothing else', async () => {
+      const away = await openContext('elsewhere', pcUrl, { viewport: { width: 390, height: 844 }, extraHTTPHeaders: { 'X-Forwarded-For': '203.0.113.7' } });
+      await away.page.goto(pcUrl);
+      await away.page.fill('#auth-password-input', PASS);
+      await away.page.click('#password-form button[type=submit]');
+      await away.page.locator('#auth-gate').waitFor({ state: 'hidden' });
+      await sleep(1000);
+      const skip = away.page.locator('[data-fr-skip]'); // the fake model answers no health checks
+      if (await skip.isVisible()) await skip.click();
+      await away.page.locator('.dock-btn[data-view=settings]').click();
+      await away.page.locator('.seg-tab[data-stab=remote]').click();
+      await away.page.locator('.remote-away', { hasText: 'Do this at the computer' }).waitFor();
+      if (await away.page.locator('#remote-panel').getByRole('button', { name: /Pair a device|Save|Allow code/ }).count()) problems.push('a proxied session is offered more than removal');
+      if (!(await away.page.locator('#remote-panel').getByRole('button', { name: 'Remove' }).count())) problems.push('a proxied session cannot remove a device');
+      await away.page.locator('.remote-away').scrollIntoViewIfNeeded();
+      await shoot(away.page, 'computer-7-from-elsewhere');
+      await noSideScroll(away.page, 'settings from elsewhere');
+      await away.context.close();
     });
     await step('with code access, a command waits for a device check on the phone', async () => {
       await pcApi('/api/remote', 'PUT', { folders: [project] });

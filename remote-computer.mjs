@@ -160,7 +160,7 @@ export function createRemoteComputer({ hubDir, keys, ops, log, notifyLocal = () 
   let changeTimer = null;
   function changed() {
     clearTimeout(changeTimer);
-    changeTimer = setTimeout(() => notifyLocal(publicStatus()), 30);
+    changeTimer = setTimeout(notifyLocal, 30);
     changeTimer.unref?.();
   }
   const activeIds = () => new Set([...channels.values()].filter((c) => c.ready && isUnlocked(c.controller)).map((c) => c.controller.id));
@@ -739,7 +739,8 @@ export function createRemoteComputer({ hubDir, keys, ops, log, notifyLocal = () 
   }
 
   // ---------------------------------------------------------------- local API
-  // Only for the owner's own session at this computer (webapp-server.mjs
+  // Only for the owner's session, and what gives access only for one opened
+  // directly at this computer (webapp-server.mjs
   // checks that); there is no path from a channel to these functions.
   async function localApi(method, path, body = {}) {
     if (method === 'GET' && path === '') return publicStatus();

@@ -274,3 +274,27 @@ export function clientIp(req, { trustProxy = process.env.VIRELIA_TRUST_PROXY !==
   }
   return remote || 'unknown';
 }
+
+// What a reverse proxy or CDN adds on the way: any of these means the request
+// did not start on this machine.
+const FORWARDED = /^(x-forwarded(-.+)?|x-real-ip|x-client-ip|x-cluster-client-ip|x-original-.+|true-client-ip|forwarded|via|cf-.+|cdn-loop|fly-.+|fastly-.+|tailscale-.+|x-envoy-.+|x-amzn-.+|x-tunnel-.+)$/i;
+
+/**
+ * True for a request made directly on this machine: a loopback socket, a
+ * loopback Host (which also stops DNS rebinding), a loopback Origin when the
+ * browser sends one, and no trace of a proxy. The desktop shells open
+ * http://127.0.0.1:<port>, and so does `ssh -L`, which is therefore as good as
+ * sitting at the computer. A proxy on this machine that rewrites Host and
+ * Origin and adds no header cannot be told apart.
+ */
+export function isDirectLocalRequest(req) {
+  const remote = String(req.socket?.remoteAddress || '');
+  if (!/^(::1|(::ffff:)?127(\.\d{1,3}){3})$/.test(remote)) return false;
+  // Browsers speak HTTP/1.1 here; HTTP/1.0 is what nginx uses towards a backend.
+  if (req.httpVersion !== '1.1') return false;
+  if (Object.keys(req.headers || {}).some((h) => FORWARDED.test(h))) return false;
+  const loopbackHost = (h) => /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i.test(h);
+  if (!loopbackHost(String(req.headers?.host || ''))) return false;
+  const origin = req.headers?.origin;
+  return origin === undefined || (/^http:\/\//i.test(origin) && loopbackHost(origin.slice(7)));
+}
