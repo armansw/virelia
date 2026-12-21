@@ -1,6 +1,6 @@
 {
   "name": "virelia",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Mobile-first multi-AI orchestrator & multi-server coding workspace (Telegram Mini App, PWA, and Bot) for Claude Code, Codex, Grok, Antigravity, and BYOK APIs.",
   "type": "module",
   "license": "MIT",
