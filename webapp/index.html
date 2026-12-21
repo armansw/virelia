@@ -44,7 +44,7 @@
             </span>
             <span>New chat</span>
           </button>
-          <button id="btn-new-workspace-session" class="icon-btn new-sess-btn" type="button" title="New Code session" aria-label="New code session">
+          <button id="btn-new-workspace-session" class="icon-btn new-sess-btn" type="button" data-hosted-hide title="New Code session" aria-label="New code session">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.2 6.8 8 2.8 11.8M8.2 11.8h5"/></svg>
           </button>
         </div>
@@ -54,7 +54,7 @@
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v7.5H6.2L3 13.5V11H2.5V3.5Z"/></svg>
             <span>Chat</span>
           </button>
-          <button class="side-nav-item" data-view="code" type="button">
+          <button class="side-nav-item" data-view="code" type="button" data-hosted-hide>
             <svg width="18" height="18" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M5 6.5 7.5 8.5 5 10.5M9 10.5h2.5"/></svg>
             <span>Code</span>
             <span id="nav-sessions-badge" class="nav-count">0</span>
@@ -85,7 +85,7 @@
       </div>
 
       <div class="sidebar-footer">
-        <div class="sidebar-server-switch" title="Choose which device/server commands and sessions run on">
+        <div class="sidebar-server-switch" data-hosted-hide title="Choose which device/server commands and sessions run on">
           <span class="sidebar-server-label">
             <span id="sidebar-server-dot" class="sidebar-server-dot" aria-hidden="true"></span>
             <span>Server</span>
@@ -125,7 +125,7 @@
             <span>Code</span>
           </button>
           <input id="session-title-input" class="session-title-input" type="text" value="Virelia" aria-label="Thread title" />
-          <button id="btn-server" class="dir-chip server-chip session-only-el" type="button" title="Select target execution server">
+          <button id="btn-server" class="dir-chip server-chip session-only-el" data-hosted-hide type="button" title="Select target execution server">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg>
             <span id="server-label">This computer</span>
           </button>
@@ -178,12 +178,40 @@
             <h2 id="auth-title">Welcome to Virelia</h2>
           </div>
           <p id="auth-message">Open Virelia from your configured Telegram bot, or sign in with your admin passphrase.</p>
+          <!-- Hosted mode: members sign in with a username and password -->
+          <form id="member-form" class="invite-form" hidden>
+            <label class="field">
+              <span>Username</span>
+              <input id="member-username-input" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" />
+            </label>
+            <label class="field">
+              <span>Password</span>
+              <input id="member-password-input" type="password" autocomplete="current-password" maxlength="256" />
+            </label>
+            <button class="btn btn-primary btn-full" type="submit">Sign in</button>
+          </form>
           <form id="password-form" class="invite-form" hidden>
             <label class="field">
-              <span>Admin passphrase</span>
+              <span id="auth-password-label">Admin passphrase</span>
               <input id="auth-password-input" class="mono" type="password" placeholder="Enter VIRELIA_ADMIN_PASSWORD" autocomplete="current-password" />
             </label>
             <button class="btn btn-primary btn-full" type="submit">Sign in</button>
+          </form>
+          <!-- Hosted mode: create an account from an invite link -->
+          <form id="join-form" class="invite-form" hidden>
+            <label class="field">
+              <span>Choose a username</span>
+              <input id="join-username-input" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="3-32 letters, digits, . _ -" />
+            </label>
+            <label class="field">
+              <span>Choose a password</span>
+              <input id="join-password-input" type="password" autocomplete="new-password" maxlength="256" placeholder="At least 10 characters" />
+            </label>
+            <label class="field">
+              <span>Repeat the password</span>
+              <input id="join-password2-input" type="password" autocomplete="new-password" maxlength="256" />
+            </label>
+            <button class="btn btn-primary btn-full" type="submit">Create account</button>
           </form>
           <form id="invite-form" class="invite-form" hidden>
             <label class="field">
@@ -192,7 +220,7 @@
             </label>
             <button class="btn btn-primary btn-full" type="submit">Join with invite code</button>
           </form>
-          <button id="btn-retry-auth" class="btn btn-secondary btn-full" type="button">Check access status</button>
+          <button id="btn-retry-auth" class="btn btn-secondary btn-full" type="button" data-hosted-hide>Check access status</button>
         </div>
       </div>
 
@@ -235,7 +263,7 @@
                       <svg class="pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
                     </button>
 
-                    <button id="btn-shell-toggle" class="composer-circle-btn session-only-el" type="button" title="Run a direct bash command on the active server" aria-label="Toggle Shell mode">
+                    <button id="btn-shell-toggle" class="composer-circle-btn session-only-el" data-hosted-hide type="button" title="Run a direct bash command on the active server" aria-label="Toggle Shell mode">
                       <code class="mono" style="font-size:0.84rem;font-weight:600">$_</code>
                     </button>
 
@@ -253,7 +281,7 @@
                       <svg class="pill-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M6 9l6 6 6-6"/></svg>
                     </button>
 
-                    <button id="btn-voice" class="composer-circle-btn" type="button" title="Record voice note (local Whisper)" aria-label="Voice input">
+                    <button id="btn-voice" class="composer-circle-btn" data-hosted-hide type="button" title="Record voice note (local Whisper)" aria-label="Voice input">
                       <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="7" y="2.8" width="6" height="9.2" rx="3"/><path d="M4.3 9.8a5.7 5.7 0 0 0 11.4 0M10 15.5v2.2"/></svg>
                       <span id="voice-label" class="sr-only">Voice</span>
                     </button>
@@ -328,7 +356,7 @@
                 <h2>Code</h2>
               </div>
               <div class="code-target-pills">
-                <button id="btn-code-server" class="dir-chip server-chip" type="button" title="Select target server for new Code session">
+                <button id="btn-code-server" class="dir-chip server-chip" data-hosted-hide type="button" title="Select target server for new Code session">
                   <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/><circle cx="4.5" cy="4.75" r="0.6" fill="currentColor"/><circle cx="4.5" cy="11.25" r="0.6" fill="currentColor"/></svg>
                   <span id="code-server-label">This computer</span>
                 </button>
@@ -414,7 +442,7 @@
             <div id="provider-health"></div>
           </div>
 
-          <div class="panel-section">
+          <div class="panel-section" data-hosted-hide>
             <div class="section-head-row">
               <div>
                 <h3>AI Subscriptions</h3>
@@ -424,7 +452,7 @@
             <div id="cli-conns-list" class="stack-list"></div>
           </div>
 
-          <div class="panel-section">
+          <div class="panel-section" data-hosted-hide>
             <div class="section-head-row">
               <div>
                 <h3>Local models</h3>
@@ -488,7 +516,7 @@
             <div id="local-conns-list" class="stack-list"></div>
           </div>
 
-          <div class="panel-section">
+          <div class="panel-section" data-hosted-hide>
             <div class="section-head-row">
               <div>
                 <h3>Servers &amp; Execution Nodes</h3>
@@ -608,7 +636,7 @@
                   <span>API key (encrypted at rest; leave blank when editing to keep existing)</span>
                   <input id="conn-apikey" class="mono" type="password" placeholder="sk-..." autocomplete="new-password" />
                 </label>
-                <label class="field field-span-2 check-field" data-owner-only>
+                <label class="field field-span-2 check-field" data-owner-only data-hosted-hide>
                   <span><input id="conn-private" type="checkbox" /> Private network: this server is on this machine or my LAN (LiteLLM, one-api, a company gateway). Owner only.</span>
                 </label>
               </div>
@@ -742,7 +770,7 @@
                   <span>Search provider: SearXNG URL (or VIRELIA_BRAVE_API_KEY on the server)</span>
                   <input id="orch-searxng" class="mono" type="url" placeholder="http://127.0.0.1:8888" />
                 </label>
-                <label class="field field-span-2" data-owner-only>
+                <label class="field field-span-2" data-owner-only data-hosted-hide>
                   <span>Extra hosts for the local model scan (LAN or Tailscale; "host" or "host:port", one per line)</span>
                   <textarea id="orch-local-hosts" rows="2" spellcheck="false" class="mono" placeholder="gpu-box&#10;192.168.1.20:11434"></textarea>
                 </label>
@@ -818,7 +846,7 @@
               <h3>Pending command approvals</h3>
               <div id="approvals-list" class="stack-list"></div>
             </div>
-            <div class="panel-section">
+            <div class="panel-section" data-hosted-hide>
               <h3>Recurring tasks</h3>
               <form id="schedule-form" class="schedule-form">
                 <label class="field">
@@ -845,11 +873,26 @@
                 </div>
               </div>
               <div id="account-sessions" class="stack-list"></div>
+              <div id="hosted-usage" class="panel-sub" hidden></div>
               <div class="form-actions" style="flex-wrap:wrap">
                 <button id="btn-sign-out" class="btn btn-secondary" type="button">Sign out</button>
                 <button id="btn-sign-out-all" class="btn btn-danger" type="button">Sign out everywhere</button>
               </div>
             </div>
+            <!-- Hosted members: change password -->
+            <form id="account-password-form" class="panel-section" hidden>
+              <h3>Password</h3>
+              <p class="panel-sub">Changing it signs your other devices out.</p>
+              <label class="field">
+                <span>Current password</span>
+                <input id="account-pw-current" type="password" autocomplete="current-password" maxlength="256" />
+              </label>
+              <label class="field">
+                <span>New password</span>
+                <input id="account-pw-next" type="password" autocomplete="new-password" maxlength="256" placeholder="At least 10 characters" />
+              </label>
+              <div class="form-actions"><button class="btn btn-primary" type="submit">Change password</button></div>
+            </form>
           </div>
 
           <!-- Sub-tab: About & updates -->
@@ -894,7 +937,7 @@
 
           <!-- Sub-tab: Users & Access (Admin only) -->
           <div id="spanel-admin" class="settings-panel" hidden>
-            <div class="panel-section">
+            <div class="panel-section" data-hosted-hide>
               <div class="section-head-row">
                 <div>
                   <h3>Registration policy</h3>
@@ -908,7 +951,39 @@
               </div>
             </div>
 
-            <div class="panel-section">
+            <div id="hosted-access" class="panel-section" hidden>
+              <div class="section-head-row">
+                <div>
+                  <h3>Invite links</h3>
+                  <p class="panel-sub">Each link creates one account (username and password) with its own workspace, chats and encrypted API keys. Links work once and expire.</p>
+                </div>
+              </div>
+              <form id="hosted-invite-form" class="schedule-form">
+                <label class="field field-grow">
+                  <span>Note (only you see it)</span>
+                  <input id="hosted-invite-note" type="text" maxlength="80" placeholder="Who is it for?" />
+                </label>
+                <label class="field">
+                  <span>Expires after</span>
+                  <select id="hosted-invite-ttl">
+                    <option value="24">1 day</option>
+                    <option value="72" selected>3 days</option>
+                    <option value="168">7 days</option>
+                    <option value="720">30 days</option>
+                  </select>
+                </label>
+                <button class="btn btn-primary" type="submit">Create invite link</button>
+              </form>
+              <div id="hosted-invites-list" class="stack-list"></div>
+            </div>
+
+            <div id="hosted-limits" class="panel-section" hidden>
+              <h3>Limits per account</h3>
+              <p class="panel-sub">Apply to every account on this hosted server, yours included. Empty means the server default (shown).</p>
+              <form id="hosted-limits-form" class="hosted-limits-grid"></form>
+            </div>
+
+            <div class="panel-section" data-hosted-hide>
               <div class="section-head-row">
                 <div>
                   <h3>Invite links</h3>
@@ -933,7 +1008,7 @@
         <button class="dock-btn is-active" data-view="chat" type="button" aria-label="Chat">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5H5l-2 2.5V6.5A2.5 2.5 0 0 1 5.5 4h9A2.5 2.5 0 0 1 17 6.5v5.5a2.5 2.5 0 0 1-2.5 2.5H8.5Z"/><path d="M17 9h1.5A2.5 2.5 0 0 1 21 11.5v7l-2-2h-5.5a2.5 2.5 0 0 1-2.5-2"/></svg>
         </button>
-        <button class="dock-btn" data-view="code" type="button" aria-label="Code">
+        <button class="dock-btn" data-view="code" type="button" aria-label="Code" data-hosted-hide>
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="m9.2 9.5-2.5 2.5 2.5 2.5M14.8 9.5l2.5 2.5-2.5 2.5M12.8 8.8l-1.6 6.4"/></svg>
           <span id="dock-sessions-dot" class="dock-dot" hidden></span>
         </button>
