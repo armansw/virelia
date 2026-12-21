@@ -12,7 +12,9 @@ useJsonConsole();
 
 const execFileAsync = promisify(execFile);
 
-const TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+// Hosted mode (VIRELIA_HOSTED=1, see hosted.mjs) never starts the Telegram bot.
+const HOSTED = String(process.env.VIRELIA_HOSTED || '').trim() === '1';
+const TOKEN = HOSTED ? '' : process.env.TELEGRAM_BOT_TOKEN || '';
 const ALLOWED_ID = Number(process.env.TELEGRAM_ALLOWED_USER_ID || 0);
 const WEBAPP_URL = process.env.WEBAPP_URL || `http://127.0.0.1:${process.env.WEBAPP_PORT || 8788}`;
 const HUB_DIR =
@@ -1245,6 +1247,15 @@ function loadOrCreateStandaloneSecrets() {
 }
 
 async function poll() {
+  if (HOSTED) {
+    // A shared server: run as a dedicated unprivileged account (see
+    // deploy/virelia-hosted.service), never as root.
+    if (process.getuid?.() === 0 && process.env.VIRELIA_HOSTED_ALLOW_ROOT !== '1') {
+      console.error('Hosted mode refuses to run as root. Run it as a dedicated unprivileged user (deploy/virelia-hosted.service).');
+      process.exit(78);
+    }
+    if (process.env.TELEGRAM_BOT_TOKEN) console.warn('Hosted mode: TELEGRAM_BOT_TOKEN is ignored; the Telegram bot is not started.');
+  }
   const hasTelegram = Boolean(TOKEN && ALLOWED_ID);
   const standalone = hasTelegram ? null : loadOrCreateStandaloneSecrets();
   const authSecret = TOKEN || process.env.HUB_VAULT_SECRET || standalone.authSecret;
@@ -1289,7 +1300,7 @@ async function poll() {
     const baseUrl = process.env.WEBAPP_URL || `http://127.0.0.1:${port}`;
     console.log('');
     console.log('============================================================');
-    console.log('  Virelia — Standalone Web/PWA Mode (No Telegram required)');
+    console.log(HOSTED ? '  Virelia — Hosted mode (owner + invited members, API keys only)' : '  Virelia — Standalone Web/PWA Mode (No Telegram required)');
     console.log(`  App URL:        ${baseUrl}`);
     if (process.env.VIRELIA_VIOLET === '1') return;
     // Secrets never go to stdout: it ends up in journald / docker logs.

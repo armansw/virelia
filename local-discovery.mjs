@@ -510,6 +510,7 @@ let inflight = null;
  *   cacheMs     reuse a recent result (default 20 s); force: true rescans
  */
 export async function scanLocal({ extraHosts = [], targets, totalMs = envInt('VIRELIA_LOCAL_SCAN_MS', 2800), cacheMs = 20_000, force = false, fetchImpl, lookupImpl } = {}) {
+  if (process.env.VIRELIA_HOSTED === '1') throw Object.assign(new Error('Local model discovery is turned off on this hosted server.'), { status: 403, errorKind: 'hosted_disabled' });
   const key = JSON.stringify({ extraHosts, targets: targets || null });
   if (!force && cache && cache.key === key && Date.now() - cache.at < cacheMs) return { ...cache.result, cached: true };
   if (inflight?.key === key) return inflight.promise;
@@ -560,6 +561,8 @@ export function clearScanCache() {
  * model list (with metadata) when it answered. Cheap: one fingerprint.
  */
 export async function checkLocalRuntime(baseUrl, { timeoutMs = 2500, fetchImpl, lookupImpl, light = false } = {}) {
+  // Hosted mode never probes private addresses (see hosted.mjs).
+  if (process.env.VIRELIA_HOSTED === '1') return { status: 'offline', error: 'Local models are turned off on this hosted server.', checkedAt: new Date().toISOString() };
   let u;
   try {
     u = new URL(String(baseUrl || ''));

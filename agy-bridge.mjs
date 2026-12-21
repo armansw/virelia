@@ -370,6 +370,11 @@ const server = createServer(async (req, res) => {
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain && String(process.env.VIRELIA_HOSTED || '').trim() === '1') {
+  // Hosted mode has no Antigravity (it would run the agy CLI on this machine).
+  console.error('The Antigravity bridge is not available in hosted mode (VIRELIA_HOSTED=1).');
+  process.exit(78);
+}
 if (isMain) {
   const PORT = Number(process.env.AGY_BRIDGE_PORT || 11435);
   const HOST = process.env.AGY_BRIDGE_HOST || '127.0.0.1';

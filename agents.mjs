@@ -1,5 +1,6 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
 import { assertOutboundAllowed, connAllowsPrivate, guardedLookup } from './netguard.mjs';
+import { hostedRefusal, isHosted } from './hosted.mjs';
 import {
   ProviderError,
   RETRY_DEFAULTS,
@@ -106,6 +107,9 @@ function trackGroup(child) {
  * with an Error carrying stdout, stderr, code and killed like execFile does.
  */
 export function runProcess(bin, args, { cwd, env, uid, gid, timeoutMs = 120_000, maxBuffer = 4 * 1024 * 1024, signal, graceMs = KILL_GRACE_MS } = {}) {
+  // Hosted mode starts no processes at all (shell, SSH, CLIs, git); the
+  // server refuses those features earlier, this is the last line.
+  if (isHosted()) return Promise.reject(hostedRefusal('Running programs on this server'));
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       const err = new Error('The operation was aborted');
@@ -868,6 +872,7 @@ export function buildSshArgs(server, keyPath) {
 // requesting user's cliHome for every local command, so a member's command
 // runs with the member environment and, with isolation, as the member account.
 export async function execOnServer(server, bashCmd, cwd = DEFAULT_CWD, { timeoutMs = 120_000, signal, cliHome } = {}) {
+  if (isHosted()) throw hostedRefusal('Running commands on a server');
   const isRemote = server && server.type === 'ssh' && server.host;
   if (!isRemote) {
     const run = spawnOptionsForCliHome(cliHome);
@@ -1064,6 +1069,10 @@ export function extractBlockedActions(res) {
 function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess } = {}) {
   const runner = RUNNERS[name];
   if (!runner) return Promise.reject(new Error(`Unknown agent: ${name}`));
+  if (isHosted()) {
+    const output = hostedRefusal('CLI agents').message;
+    return Promise.resolve({ ok: false, agent: name, model: name, cwd, output, error: output, errorKind: 'hosted_disabled', trace: output, blocks: [], tokens: { input: 0, output: 0, cached: 0 }, elapsedSec: '0.0', sessionId: null, denials: [] });
+  }
   const isRemote = server && server.type === 'ssh' && server.host;
   let run = null;
   if (!isRemote) {
@@ -1682,6 +1691,7 @@ function stripAnsi(s) {
 }
 
 export function startCliDeviceLogin(userId, cliAgent, cliHome) {
+  if (isHosted()) throw hostedRefusal('Subscription sign-in');
   const key = `${userId}:${cliAgent}`;
   const prev = activeLogins.get(key);
   if (prev?.child && prev.status === 'pending') {
@@ -3019,6 +3029,7 @@ async function discoverAnthropicModels(raw, apiKey, t0) {
  * (provider, label, baseUrl, models) for existing callers.
  */
 export async function scanLocalRuntimes(opts = {}) {
+  if (isHosted()) throw hostedRefusal('Local model discovery');
   return scanLocal(opts);
 }
 

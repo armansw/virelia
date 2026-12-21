@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { bootServer } from './_server.mjs';
 
-const PUBLIC = new Set(['/api/auth', '/api/auth/mode']);
+const PUBLIC = new Set(['/api/auth', '/api/auth/mode', '/api/auth/invite']);
 
 test('every API route except sign-in rejects unauthenticated requests', async () => {
   const src = readFileSync(new URL('../webapp-server.mjs', import.meta.url), 'utf8');
