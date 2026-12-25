@@ -19,6 +19,9 @@ const appState = {
   localPresets: [],
   modelTiers: null,
   usageStats: null,
+  limitsData: null,
+  skills: [],
+  sessionSubagents: [],
   tierOverride: null, // null = Eco auto, 'fast', or 'deep'
   connections: [],
   servers: [],
@@ -519,6 +522,46 @@ function renderBlockHtml(msgId, idx, b) {
         `<div class="tool-detail">` +
           (inputText ? `<div class="tool-detail-section"><div class="tool-detail-label"><span>Input</span></div><pre class="tool-pre">${esc(inputText)}</pre></div>` : '') +
           (b.output ? `<div class="tool-detail-section"><div class="tool-detail-label"><span>Output</span></div><pre class="tool-pre">${esc(b.output)}</pre></div>` : '') +
+        `</div>` +
+      `</details>`
+    );
+  }
+  if (b.type === 'compaction') {
+    const beforeK = b.beforeTokens ? `${(b.beforeTokens / 1000).toFixed(1)}k` : '';
+    const afterK = b.afterTokens ? `${(b.afterTokens / 1000).toFixed(1)}k` : '';
+    const saved = beforeK && afterK ? ` · ${beforeK} → ${afterK} tok` : '';
+    const label = b.reason === 'manual' ? 'Compacted context' : 'Auto-compacted context';
+    return (
+      `<details class="compaction-banner" data-detail-key="${esc(detailKey)}"${isOpen}>` +
+        `<summary>` +
+          `<svg class="chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 4l4 4-4 4"/></svg>` +
+          `<span>${esc(label)} · ${esc(b.droppedCount || 0)} messages summarized${esc(saved)}</span>` +
+        `</summary>` +
+        (b.summary ? `<div class="prose" style="margin-top:8px">${renderMarkdown(b.summary)}</div>` : '') +
+      `</details>`
+    );
+  }
+  if (b.type === 'subagent') {
+    const isRunning = b.status === 'running';
+    const isErr = b.status === 'error';
+    const statusCls = isRunning ? ' is-running' : isErr ? ' is-error' : '';
+    const tok = fmtTokens(b.tokens);
+    const meta = [b.model || b.agent || '', b.elapsedSec ? `${b.elapsedSec}s` : '', tok].filter(Boolean).join(' · ');
+    return (
+      `<details class="subagent-block${statusCls}" data-detail-key="${esc(detailKey)}"${isRunning ? ' open' : isOpen}>` +
+        `<summary class="subagent-summary">` +
+          `<svg class="chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 4l4 4-4 4"/></svg>` +
+          (isRunning ? '<span class="spin-ring"></span>' : '') +
+          `<span class="subagent-role-badge">${esc(b.role || 'subagent')}</span>` +
+          `<span class="truncate" style="font-weight:500">${esc(b.agent || 'Subagent')}</span>` +
+          `<span class="subagent-meta">` +
+            (meta ? `<span class="mono">${esc(meta)}</span>` : '') +
+            (isRunning && b.subagentId ? `<button class="btn btn-secondary btn-sm" type="button" data-cancel-subagent="${esc(b.subagentId)}">Stop</button>` : '') +
+          `</span>` +
+        `</summary>` +
+        `<div class="subagent-body">` +
+          (b.task ? `<div class="subagent-task-line"><strong>Task:</strong> ${esc(b.task)}</div>` : '') +
+          (b.output ? `<div class="prose">${renderMarkdown(b.output)}</div>` : isRunning ? `<div class="picker-option-sub">Running subagent…</div>` : '') +
         `</div>` +
       `</details>`
     );
@@ -1550,8 +1593,46 @@ function renderOrchestratorView() {
   if ($('orch-local-hosts') && document.activeElement !== $('orch-local-hosts')) $('orch-local-hosts').value = (orch.localHosts || []).join('\n');
   const isOwner = appState.user?.role === 'admin';
   for (const el of document.querySelectorAll('[data-owner-only]')) el.hidden = !isOwner;
+  if ($('orch-local-approval')) $('orch-local-approval').value = orch.localApprovalMode || 'safe_auto';
+  if ($('orch-local-max-tokens')) $('orch-local-max-tokens').value = String(orch.localMaxTokens || 32768);
+  if ($('orch-local-max-steps')) $('orch-local-max-steps').value = String(orch.localMaxSteps || 40);
+  if ($('orch-sub-routing')) $('orch-sub-routing').checked = orch.subscriptionAwareRouting !== false;
+  if ($('orch-subagents-enabled')) $('orch-subagents-enabled').checked = orch.subagentsEnabled !== false;
   if ($('orch-skip-planner')) $('orch-skip-planner').checked = orch.skipPlannerOnSimple !== false;
   if ($('orch-notify-tg')) $('orch-notify-tg').checked = orch.notifyTelegramLongJobs !== false;
+
+  const limitsEl = $('orch-limits-list');
+  if (limitsEl) {
+    const workers = appState.limitsData?.workers || [];
+    if (!workers.length) {
+      limitsEl.innerHTML = `<div class="empty-inline">Click Refresh limits to inspect live subscription quotas and headroom.</div>`;
+    } else {
+      const fmtTok = (n) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n || 0));
+      limitsEl.innerHTML =
+        workers
+          .filter((w) => w.enabled)
+          .map((w) => {
+            const wins = w.quota?.windows || [];
+            const maxPct = w.quota?.maxPct ?? w.usage?.pct ?? null;
+            const barCls = maxPct >= 85 ? ' is-crit' : maxPct >= 65 ? ' is-warn' : '';
+            const cool = w.usage?.cooldown ? `<span class="step-chip" style="color:var(--danger)">Cooldown ${w.usage.cooldown.remainingSec}s</span>` : '';
+            const winLine = wins.length
+              ? wins.map((x) => `${esc(x.label)}: <strong>${esc(x.pct)}%</strong>${x.resets ? ` (resets ${esc(x.resets)})` : ''}`).join(' · ')
+              : esc(w.quota?.note || `5h: ${fmtTok(w.usage?.used5h)} · 7d: ${fmtTok(w.usage?.used7d)} tok`);
+            return (
+              `<div class="list-card" style="flex-direction:column;align-items:stretch;gap:6px">` +
+                `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">` +
+                  `<div><span style="font-weight:600">${esc(w.label)}</span> <span class="picker-option-sub">(${esc(w.role)})</span></div>` +
+                  `<div class="conn-card-meta">${cool}<span class="step-chip">Headroom ${esc(w.headroom)}/100</span></div>` +
+                `</div>` +
+                `<div class="picker-option-sub">${winLine}</div>` +
+                (maxPct != null ? `<div class="quota-bar-wrap"><div class="quota-bar-fill${barCls}" style="width:${Math.min(100, Math.max(0, maxPct))}%"></div></div>` : '') +
+              `</div>`
+            );
+          })
+          .join('') || `<div class="empty-inline">No enabled connections.</div>`;
+    }
+  }
 
   const usageEl = $('orch-usage-stats');
   if (usageEl) {
@@ -1841,17 +1922,158 @@ function renderSchedulesAndApprovals() {
         .join('');
 }
 
+async function refreshLimits(force = false) {
+  try {
+    appState.limitsData = await api(`/api/limits${force ? '?refresh=1' : ''}`);
+  } catch {}
+}
+
+async function refreshSkills() {
+  try {
+    const data = await api('/api/skills');
+    appState.skills = data.skills || [];
+    renderSkillsView();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function renderSkillsView() {
+  const localEl = $('local-skills-list');
+  const globalEl = $('global-skills-list');
+  if (!localEl || !globalEl) return;
+
+  const modelSel = $('skill-model-bind');
+  if (modelSel) {
+    const prevVal = modelSel.value;
+    const localConns = (appState.connections || []).filter(
+      (c) => c.category === 'local' || ['violet', 'ollama', 'lmstudio', 'vllm', 'llamacpp', 'local_custom'].includes(c.provider),
+    );
+    modelSel.innerHTML =
+      `<option value="">All models in selected scope</option>` +
+      localConns.map((c) => `<option value="${esc(c.id)}">${esc(c.label)} (${esc(c.model || c.id)})</option>`).join('');
+    if (prevVal) modelSel.value = prevVal;
+  }
+
+  const renderCard = (s) => {
+    const kb = s.bytes >= 1024 ? `${(s.bytes / 1024).toFixed(1)} KB` : `${s.bytes || 0} B`;
+    const scopeLabel = s.scope === 'local' ? 'Local only' : s.scope === 'subscription' ? 'Subscriptions' : 'All models';
+    const trig = (s.triggers || []).length ? ` · triggers: ${s.triggers.join(', ')}` : '';
+    const bound = (s.modelIds || []).length ? ` · bound: ${s.modelIds.join(', ')}` : '';
+    return (
+      `<div class="list-card" style="flex-direction:column;align-items:stretch;gap:8px">` +
+        `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">` +
+          `<div>` +
+            `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">` +
+              `<span style="font-weight:600">${esc(s.name)}</span>` +
+              `<span class="skill-scope-pill${s.scope === 'local' ? ' is-local' : ''}">${esc(scopeLabel)}</span>` +
+              (s.alwaysOn ? `<span class="step-chip">Always on</span>` : `<span class="step-chip">On-demand</span>`) +
+              `<span class="mono picker-option-sub">${esc(kb)}</span>` +
+            `</div>` +
+            `<div class="picker-option-sub" style="margin-top:3px">${esc(s.description || s.filename || '')}${esc(trig)}${esc(bound)}</div>` +
+          `</div>` +
+          `<div class="conn-card-actions">` +
+            `<button class="btn btn-secondary btn-sm" type="button" data-toggle-skill="${esc(s.id)}">${s.enabled ? 'Disable' : 'Enable'}</button>` +
+            `<button class="btn btn-secondary btn-sm" type="button" data-edit-skill="${esc(s.id)}">Edit</button>` +
+            `<button class="btn btn-secondary btn-sm" type="button" data-del-skill="${esc(s.id)}">Delete</button>` +
+          `</div>` +
+        `</div>` +
+      `</div>`
+    );
+  };
+
+  const localSkills = appState.skills.filter((s) => s.scope === 'local');
+  const globalSkills = appState.skills.filter((s) => s.scope !== 'local');
+  localEl.innerHTML = localSkills.length
+    ? localSkills.map(renderCard).join('')
+    : `<div class="empty-inline">No Local Model skills uploaded yet. Upload a <code>SKILL.md</code> / <code>.md</code> file or click <strong>+ New local skill</strong>.</div>`;
+  globalEl.innerHTML = globalSkills.length
+    ? globalSkills.map(renderCard).join('')
+    : `<div class="empty-inline">No Subscription or Shared skills yet.</div>`;
+}
+
+function openSkillEditor(skill = null, defaultScope = 'local') {
+  const form = $('skill-editor-form');
+  if (!form) return;
+  form.hidden = false;
+  $('skill-form-title').textContent = skill ? `Edit skill: ${skill.name}` : defaultScope === 'local' ? 'New Local Model skill' : 'New Subscription / Shared skill';
+  $('skill-edit-id').value = skill?.id || '';
+  $('skill-name').value = skill?.name || '';
+  $('skill-scope').value = skill?.scope || defaultScope;
+  $('skill-desc').value = skill?.description || '';
+  $('skill-triggers').value = (skill?.triggers || []).join(', ');
+  $('skill-always-on').checked = Boolean(skill?.alwaysOn);
+  $('skill-content').value = skill?.content || '';
+  if ($('skill-model-bind')) $('skill-model-bind').value = skill?.modelIds?.[0] || '';
+  form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  $('skill-name').focus();
+}
+
+async function openSubagentsModal() {
+  if (!appState.activeSession) return;
+  try {
+    const data = await api(`/api/sessions/${appState.activeSession.id}/subagents`);
+    appState.sessionSubagents = data.subagents || [];
+  } catch {
+    appState.sessionSubagents = [];
+  }
+  const conns = (appState.connections || []).filter((c) => c.enabled);
+  const connOpts =
+    `<option value="">Auto (best subscription/local for role)</option>` +
+    conns.map((c) => `<option value="${esc(c.id)}">${esc(c.label)} (${esc(c.role)})</option>`).join('');
+  const listHtml = appState.sessionSubagents.length
+    ? appState.sessionSubagents
+        .slice()
+        .reverse()
+        .map(
+          (s) =>
+            `<div class="list-card" style="flex-direction:column;align-items:stretch;gap:6px">` +
+              `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">` +
+                `<div><span class="subagent-role-badge">${esc(s.role)}</span> <strong>${esc(s.agent)}</strong> <span class="picker-option-sub">${esc(s.status)} · ${esc(s.elapsedSec)}s</span></div>` +
+                (s.status === 'running' ? `<button class="btn btn-danger btn-sm" type="button" data-cancel-subagent="${esc(s.id)}">Stop</button>` : '') +
+              `</div>` +
+              `<div class="picker-option-sub">${esc(s.task)}</div>` +
+              (s.output ? `<pre class="tool-pre" style="max-height:140px">${esc(s.output.slice(0, 1200))}</pre>` : '') +
+            `</div>`,
+        )
+        .join('')
+    : `<div class="empty-inline">No subagents launched in this session yet. Spawn one below or type <code>/subagent reviewer check auth.mjs</code> in chat.</div>`;
+  const body =
+    `<form id="spawn-subagent-form" class="conn-form" style="margin-bottom:14px">` +
+      `<div class="form-grid">` +
+        `<label class="field"><span>Role</span>` +
+          `<select id="sub-role">` +
+            `<option value="researcher">Researcher (read-only)</option>` +
+            `<option value="coder">Coder</option>` +
+            `<option value="reviewer">Reviewer (read-only)</option>` +
+            `<option value="tester">Tester / Verifier</option>` +
+            `<option value="architect">Architect (read-only)</option>` +
+            `<option value="general">General</option>` +
+          `</select>` +
+        `</label>` +
+        `<label class="field"><span>Worker / Model</span><select id="sub-model">${connOpts}</select></label>` +
+        `<label class="field field-span-2"><span>Subagent task</span>` +
+          `<textarea id="sub-task" class="text-area-field" rows="3" placeholder="e.g. Inspect auth.mjs and list any edge cases or missing tests" required></textarea>` +
+        `</label>` +
+      `</div>` +
+      `<div class="form-actions"><button class="btn btn-primary" type="submit">Launch subagent</button></div>` +
+    `</form>` +
+    `<div class="stack-list">${listHtml}</div>`;
+  openPicker('Subagents', body);
+}
+
 function switchSettingsTab(tab) {
   appState.settingsTab = tab;
   document.querySelectorAll('.seg-tab').forEach((btn) => btn.classList.toggle('is-active', btn.dataset.stab === tab));
-  for (const t of ['orchestrator', 'schedules', 'notifications', 'admin', 'account', 'about']) {
+  for (const t of ['orchestrator', 'skills', 'schedules', 'notifications', 'admin', 'account', 'about']) {
     const el = $(`spanel-${t}`);
     if (el) el.hidden = t !== tab;
   }
   if (tab === 'account') refreshAccountSessions();
   if (tab === 'notifications') refreshNotificationsPanel();
   if (tab === 'about') refreshUpdateStatus();
-  if (tab === 'orchestrator') Promise.all([refreshConnections(), refreshUsage()]).then(renderOrchestratorView);
+  if (tab === 'orchestrator') Promise.all([refreshConnections(), refreshUsage(), refreshLimits()]).then(renderOrchestratorView);
+  if (tab === 'skills') Promise.all([refreshConnections(), refreshSkills()]).then(renderSkillsView);
   if (tab === 'schedules') refreshSchedulesAndApprovals();
   if (tab === 'admin') refreshAdmin();
 }
@@ -2194,6 +2416,13 @@ async function connectSSE() {
     appState.approvals = JSON.parse(ev.data);
     if (appState.view === 'settings' && appState.settingsTab === 'schedules') renderSchedulesAndApprovals();
   });
+  es.addEventListener('subagent_updated', (ev) => {
+    const rec = JSON.parse(ev.data);
+    if (!appState.activeSession || rec.sessionId !== appState.activeSession.id) return;
+    const idx = appState.sessionSubagents.findIndex((x) => x.id === rec.id);
+    if (idx >= 0) appState.sessionSubagents[idx] = rec;
+    else appState.sessionSubagents.push(rec);
+  });
 }
 
 // ---------- Actions ----------
@@ -2201,12 +2430,27 @@ function handleCommand(input, target) {
   const actions = new Map([
     ['/model', () => openModePicker(target)],
     ['/agents', () => switchView('connections')],
+    ['/skills', () => { appState.settingsTab = 'skills'; return switchView('settings'); }],
+    ['/limits', () => { appState.settingsTab = 'orchestrator'; return switchView('settings'); }],
+    ['/subagents', () => openSubagentsModal()],
+    ['/compact', async () => {
+      if (!appState.activeSession) return;
+      const res = await api(`/api/sessions/${appState.activeSession.id}/compact`, { method: 'POST' });
+      appState.activeSession = res.session;
+      renderTopbar();
+      renderMessages(true);
+      showToast('Session compacted');
+    }],
     ['/settings', () => {appState.settingsTab = 'orchestrator'; return switchView('settings');}],
     ['/code', () => switchView('code')],
     ['/project', () => openDirPicker(target)],
     ['/diff', () => target === 'code' ? openGitDiffModal(appState.codeCwd,appState.codeServerId) : openGitDiffModal()],
     ['/new', async () => {await createNewSession('chat'); await switchView('chat',{keepActiveThread:true});}],
-    ['/help', () => openPicker('Virelia commands',Array.from(actions.keys()).map(x => `<div class="list-card"><code>${x}</code></div>`).join(''))]
+    ['/help', () => openPicker('Virelia commands', [
+      ...Array.from(actions.keys()),
+      '/subagent <role> <task> — Run a specialist subagent (researcher|coder|reviewer|tester|architect)',
+      '/team <goal> — Run a multi-agent subscription team (Research -> Build -> Review)',
+    ].map((x) => `<div class="list-card"><code>${esc(x)}</code></div>`).join(''))],
   ]);
   const action = actions.get(input.value.trim());
   if (!action) return false;
@@ -4258,6 +4502,21 @@ function bindEvents() {
 
   $('picker-body').addEventListener('submit', async (e) => {
     if (await handleFirstRunSubmit(e)) return;
+    if (e.target.id === 'spawn-subagent-form' && appState.activeSession) {
+      e.preventDefault();
+      const role = $('sub-role')?.value || 'general';
+      const model = $('sub-model')?.value || '';
+      const task = $('sub-task')?.value.trim();
+      if (!task) return;
+      try {
+        await api(`/api/sessions/${appState.activeSession.id}/subagents`, { method: 'POST', json: { role, model, task } });
+        showToast(`Launched ${role} subagent`);
+        await openSubagentsModal();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
     if (e.target.id === 'agy-bridge-form') {
       e.preventDefault();
       const id = e.target.dataset.agyId || 'antigravity-local';
@@ -5129,6 +5388,11 @@ function bindEvents() {
           maxDailyTokens,
           historyTokenBudget,
           summaryConnId,
+          localApprovalMode: $('orch-local-approval')?.value || 'safe_auto',
+          localMaxTokens: Number($('orch-local-max-tokens')?.value || 32768),
+          localMaxSteps: Number($('orch-local-max-steps')?.value || 40),
+          subscriptionAwareRouting: Boolean($('orch-sub-routing')?.checked),
+          subagentsEnabled: Boolean($('orch-subagents-enabled')?.checked),
           prices,
           webSearch: $('orch-web-search')?.value || 'ask',
           ...(appState.user?.role === 'admin'
@@ -5149,6 +5413,110 @@ function bindEvents() {
     } catch (err) {
       showToast(err.message);
     }
+  });
+
+  $('btn-refresh-limits')?.addEventListener('click', async () => {
+    showToast('Checking subscription limits...');
+    await refreshLimits(true);
+    renderOrchestratorView();
+  });
+
+  $('btn-context-compact')?.addEventListener('click', async () => {
+    if (!appState.activeSession || appState.activeSession.running) return;
+    try {
+      showToast('Smart-compacting session context...');
+      const res = await api(`/api/sessions/${appState.activeSession.id}/compact`, { method: 'POST' });
+      appState.activeSession = res.session;
+      renderTopbar();
+      renderMessages(true);
+      showToast('Session compacted cleanly');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $('btn-subagents')?.addEventListener('click', () => openSubagentsModal());
+
+  async function uploadSkillFiles(files, scope) {
+    let okCount = 0;
+    for (const file of Array.from(files || [])) {
+      const text = await file.text();
+      await api('/api/skills/upload', { method: 'POST', json: { filename: file.name, content: text, scope } });
+      okCount++;
+    }
+    if (okCount) {
+      await refreshSkills();
+      showToast(`Uploaded ${okCount} ${scope === 'local' ? 'local model' : 'shared'} skill${okCount === 1 ? '' : 's'}`);
+    }
+  }
+  $('btn-upload-local-skill')?.addEventListener('click', () => $('skill-upload-local-input')?.click());
+  $('btn-upload-global-skill')?.addEventListener('click', () => $('skill-upload-global-input')?.click());
+  $('skill-upload-local-input')?.addEventListener('change', async (e) => {
+    try { await uploadSkillFiles(e.target.files, 'local'); } catch (err) { showToast(err.message); } finally { e.target.value = ''; }
+  });
+  $('skill-upload-global-input')?.addEventListener('change', async (e) => {
+    try { await uploadSkillFiles(e.target.files, 'all'); } catch (err) { showToast(err.message); } finally { e.target.value = ''; }
+  });
+  $('btn-new-local-skill')?.addEventListener('click', () => openSkillEditor(null, 'local'));
+  $('btn-new-global-skill')?.addEventListener('click', () => openSkillEditor(null, 'all'));
+  $('btn-cancel-skill')?.addEventListener('click', () => { if ($('skill-editor-form')) $('skill-editor-form').hidden = true; });
+  $('skill-editor-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const id = $('skill-edit-id').value.trim();
+    const bound = $('skill-model-bind')?.value || '';
+    const payload = {
+      name: $('skill-name').value.trim(),
+      scope: $('skill-scope').value,
+      description: $('skill-desc').value.trim(),
+      triggers: $('skill-triggers').value,
+      modelIds: bound ? [bound] : [],
+      alwaysOn: Boolean($('skill-always-on').checked),
+      content: $('skill-content').value,
+    };
+    try {
+      const res = id
+        ? await api(`/api/skills/${encodeURIComponent(id)}`, { method: 'PATCH', json: payload })
+        : await api('/api/skills', { method: 'POST', json: payload });
+      appState.skills = res.skills || appState.skills;
+      $('skill-editor-form').hidden = true;
+      renderSkillsView();
+      showToast(id ? 'Skill updated' : 'Skill saved');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $('spanel-skills')?.addEventListener('click', async (e) => {
+    const tog = e.target.closest('[data-toggle-skill]');
+    if (tog) {
+      const sk = appState.skills.find((x) => x.id === tog.dataset.toggleSkill);
+      if (!sk) return;
+      const res = await api(`/api/skills/${encodeURIComponent(sk.id)}`, { method: 'PATCH', json: { enabled: !sk.enabled } });
+      appState.skills = res.skills || appState.skills;
+      renderSkillsView();
+      showToast(sk.enabled ? 'Skill disabled' : 'Skill enabled');
+      return;
+    }
+    const ed = e.target.closest('[data-edit-skill]');
+    if (ed) {
+      const sk = appState.skills.find((x) => x.id === ed.dataset.editSkill);
+      if (sk) openSkillEditor(sk, sk.scope);
+      return;
+    }
+    const del = e.target.closest('[data-del-skill]');
+    if (del) {
+      const res = await api(`/api/skills/${encodeURIComponent(del.dataset.delSkill)}`, { method: 'DELETE' });
+      appState.skills = res.skills || appState.skills;
+      renderSkillsView();
+      showToast('Skill deleted');
+    }
+  });
+  document.addEventListener('click', async (e) => {
+    const cancelSub = e.target.closest('[data-cancel-subagent]');
+    if (!cancelSub) return;
+    e.preventDefault();
+    e.stopPropagation();
+    await api(`/api/subagents/${encodeURIComponent(cancelSub.dataset.cancelSubagent)}/cancel`, { method: 'POST' }).catch(() => {});
+    showToast('Stopping subagent...');
   });
 
   // Hosted mode: invite links and limits.

@@ -477,6 +477,14 @@ export function defaultOrchestratorConfig(connections) {
     strategy: 'auto',
     budgetProfile: 'eco',
     skipPlannerOnSimple: true,
+    autoCompactEnabled: true,
+    autoCompactRatio: 0.78,
+    autoCompactTokens: 0,
+    localApprovalMode: 'safe_auto',
+    localMaxTokens: 32768,
+    localMaxSteps: 40,
+    subscriptionAwareRouting: true,
+    subagentsEnabled: true,
     // Most steps (workers) one Auto plan may use, 1-6; cheaper budget
     // profiles lower it further (eco 3, always fast 2).
     maxSteps: 4,
@@ -1239,9 +1247,25 @@ export function createVaultManager({ hubDir, adminUserId, vaultKey = null, secre
     const validIds = new Set(profile.connections.map((c) => c.id));
     const o = profile.orchestrator;
     if (typeof patch.plannerId === 'string' && validIds.has(patch.plannerId)) o.plannerId = patch.plannerId;
-    if (['auto', 'parallel', 'pipeline'].includes(patch.strategy)) o.strategy = patch.strategy;
+    if (['auto', 'parallel', 'pipeline', 'team'].includes(patch.strategy)) o.strategy = patch.strategy;
     if (['eco', 'always_fast', 'balanced', 'deep'].includes(patch.budgetProfile)) o.budgetProfile = patch.budgetProfile;
     if (typeof patch.skipPlannerOnSimple === 'boolean') o.skipPlannerOnSimple = patch.skipPlannerOnSimple;
+    if (typeof patch.autoCompactEnabled === 'boolean') o.autoCompactEnabled = patch.autoCompactEnabled;
+    if (typeof patch.autoCompactRatio === 'number' && Number.isFinite(patch.autoCompactRatio)) {
+      o.autoCompactRatio = Math.min(0.95, Math.max(0.4, patch.autoCompactRatio));
+    }
+    if (typeof patch.autoCompactTokens === 'number' && Number.isFinite(patch.autoCompactTokens)) {
+      o.autoCompactTokens = Math.max(0, Math.min(1_000_000, Math.floor(patch.autoCompactTokens)));
+    }
+    if (['safe_auto', 'strict', 'workspace_auto'].includes(patch.localApprovalMode)) o.localApprovalMode = patch.localApprovalMode;
+    if (typeof patch.localMaxTokens === 'number' && Number.isFinite(patch.localMaxTokens)) {
+      o.localMaxTokens = Math.max(2048, Math.min(131072, Math.floor(patch.localMaxTokens)));
+    }
+    if (typeof patch.localMaxSteps === 'number' && Number.isFinite(patch.localMaxSteps)) {
+      o.localMaxSteps = Math.max(4, Math.min(80, Math.floor(patch.localMaxSteps)));
+    }
+    if (typeof patch.subscriptionAwareRouting === 'boolean') o.subscriptionAwareRouting = patch.subscriptionAwareRouting;
+    if (typeof patch.subagentsEnabled === 'boolean') o.subagentsEnabled = patch.subagentsEnabled;
     if (typeof patch.maxSteps === 'number' && Number.isFinite(patch.maxSteps)) o.maxSteps = Math.max(1, Math.min(6, Math.round(patch.maxSteps)));
     if (Array.isArray(patch.pipelineTiers)) {
       o.pipelineTiers = patch.pipelineTiers.slice(0, 6).map((t) => (['fast', 'balanced', 'deep'].includes(t) ? t : ''));
