@@ -114,6 +114,23 @@ The existing history caps (`VIRELIA_MAX_SESSIONS`, `VIRELIA_MAX_SESSION_MESSAGES
 
 **Backups.** Everything is in the data directory: back up `/var/lib/private/virelia` (with `DynamicUser`; `/var/lib/virelia` otherwise) as a whole, for example with the service stopped or from a filesystem snapshot. It must include `.virelia-keys.json`: without it the encrypted API keys of every account cannot be opened. `member-credentials.json` holds the members' password hashes, `users.json` the accounts and invites, `users/<id>/` each account's vault, chats and usage. Keep the backup as private as the server.
 
+## Remote control
+
+Use the Virelia on your own computer from your phone or any browser, without an SSH tunnel, an open port or router setup. The computer connects out to a hub (a Virelia server in [hosted mode](#hosted-mode)); your chats, keys and agents stay on the computer.
+
+1. At the computer: **Settings > Remote control**, enter the hub's address, switch it on, choose **Pair a device**.
+2. On the phone: sign in to the hub, scan the QR code (or type the code under **My devices > Add a computer**) and confirm with Face ID, fingerprint or screen lock.
+3. At the computer: allow the device as **Chat only** (reads and continues your ordinary chats, with every tool off) or **Chat and code** (also code sessions and approvals, in folders you list).
+
+- **At the computer** means just that: turning it on, pairing and changing access work only in Virelia opened on that machine (the desktop app or `http://127.0.0.1:8788`), not through a public address. On a server without a screen, run `ssh -L 8788:127.0.0.1:8788 your-server` and open that address. Turning it off and removing devices works from anywhere you are signed in as the owner.
+- **Models.** Chat only offers API and local models, and your Claude Code and Codex (ChatGPT) subscriptions with every tool off; Codex needs its usual sign-in file (`~/.codex/auth.json`). Grok Build and Antigravity can still read files that way, so they need code access; the model menu gives the reason.
+- **Continue remotely** in a chat's details shares that chat with your devices, including one that used tools. Both sides see it live and can write. At chat level it runs without tools.
+- **Checks.** A device checks that it is you every 7 days (12 hours and 30 days are the other choices). One check allows routine approvals for 15 minutes; dangerous commands and anything that may reach outside the listed folders always need their own, and **Ask every time** asks for each one. Actions outside an agent's sandbox can only be allowed at the computer.
+- **Offline.** The hub only passes encrypted messages along and keeps no copy, unlike services that store transcripts on their servers. While the computer is off, asleep or offline, its chats are not available remotely. After a lost connection the page reconnects and shows the computer's saved state.
+- **Ending access.** Remove one device or sign out all of them, at the computer or under **My devices** on the hub. Unused devices are removed after 30 days.
+
+The hub needs `https` and a domain name (passkeys do not work on an IP address); behind a reverse proxy, streaming must not be buffered (Caddy: `flush_interval -1`). What encryption does and does not protect here is in [SECURITY.md](SECURITY.md#remote-control): in short, the page on your phone comes from the hub, so give code access only through a hub you trust.
+
 ## Updating
 
 Virelia asks GitHub for the latest release when it starts and every 6 hours. When a newer version exists, admins see a notice at the top of the app with the release notes and **Update now** (or **How to update**), **Later** (hides it for a day) and **Skip this version**. Members don't see it. **Settings → About** shows your version, the last check and the last update, and lets an admin check now, change the interval or turn checks off (`VIRELIA_UPDATE_CHECK=0` turns them off for good, `VIRELIA_UPDATE_INTERVAL_HOURS` changes the default). What the check sends is described in [SECURITY.md](SECURITY.md).
@@ -226,6 +243,9 @@ When to search is per account (**Settings → Web search**): **Ask** (default) o
 - [`agents.mjs`](agents.mjs) — CLI runners (`claude`, `codex`, `grok`), OpenAI/Anthropic/Local streaming, model discovery (`discoverModels`, `scanLocalRuntimes`), complexity router, and SSH wrapper.
 - [`vault.mjs`](vault.mjs) — AES-256-GCM per-user encrypted vault, invite registry, and `ed25519` SSH keypair generator.
 - [`hosted.mjs`](hosted.mjs) — Hosted mode policy (which connections are allowed, per-account limits) and the members' scrypt password store.
+- [`remote-computer.mjs`](remote-computer.mjs) / [`remote-policy.mjs`](remote-policy.mjs) / [`remote-webauthn.mjs`](remote-webauthn.mjs) — Remote control at the computer: the link to a hub, pairing, encrypted channels, the per-level allowlist and device checks.
+- [`codex-chat.mjs`](codex-chat.mjs) — Codex with every tool off for chat-only turns, and the self-test an installed version has to pass first.
+- [`remote-hub.mjs`](remote-hub.mjs) — Remote control at the hub: the device list and the blind relay.
 - [`setup.mjs`](setup.mjs) — Interactive CLI setup wizard (`npm run setup`).
 - [`webapp/`](webapp/) — Vanilla ES module PWA & Telegram Mini App (`index.html`, `styles.css`, `app.js`).
 

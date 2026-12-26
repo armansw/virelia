@@ -12,7 +12,7 @@ node --test "$DIR"/tests/*.test.mjs
 echo "2/5 Uploading files to $HOST:/opt/agent-hub/..."
 ssh -o BatchMode=yes "$HOST" 'mkdir -p /opt/agent-hub/webapp'
 scp "$DIR"/*.mjs "$DIR/package.json" "$DIR/transcribe.py" "$HOST:/opt/agent-hub/"
-scp "$DIR/webapp/index.html" "$DIR/webapp/styles.css" "$DIR/webapp/app.js" "$DIR/webapp/sw.js" "$DIR/webapp/manifest.webmanifest" "$DIR/webapp/artifact-frame.html" "$DIR/webapp/icon-192.png" "$DIR/webapp/icon-512.png" "$HOST:/opt/agent-hub/webapp/"
+scp -r "$DIR"/webapp/* "$HOST:/opt/agent-hub/webapp/"
 
 echo "3/5 Ensuring Caddy HTTPS vhost for $WEBAPP_DOMAIN..."
 ssh -o BatchMode=yes "$HOST" "WEBAPP_DOMAIN='$WEBAPP_DOMAIN' bash -s" <<'REMOTE'

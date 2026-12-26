@@ -66,6 +66,33 @@ const SAFE_PM_VERSION_BINS = new Set(['node', 'npm', 'npx', 'pnpm', 'yarn', 'bun
 // Unquoted metacharacters that can redirect, substitute, background, or run arbitrary code.
 const UNSAFE_SHELL_META_RE = /[<>`]|(?:\$\()|\$\{|\n|\r|(?:^|[^&])&(?:[^&]|$)|\|\|/;
 
+function hasUnquotedVarExpansion(cmd) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (quote === '"' && ch === '$' && /[A-Za-z_@*#?$!0-9{(]/.test(cmd[i + 1] || '')) return true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '$' && /[A-Za-z_@*#?$!0-9{(]/.test(cmd[i + 1] || '')) return true;
+  }
+  return false;
+}
+
 function splitShellSegments(cmd) {
   const segments = [];
   let cur = '';
@@ -253,6 +280,7 @@ export function isSafeReadOnlyCommand(rawCmd) {
   const cmd = String(rawCmd || '').trim();
   if (!cmd || cmd.length > 1000) return false;
   if (UNSAFE_SHELL_META_RE.test(cmd)) return false;
+  if (hasUnquotedVarExpansion(cmd)) return false;
   const segments = splitShellSegments(cmd);
   if (!segments || !segments.length || segments.length > 8) return false;
   return segments.every(isSafeSegment);

@@ -1,3 +1,5 @@
+import { createRemoteUi } from './remote-ui.js';
+
 const tg = window.Telegram?.WebApp || null;
 
 const AGENT_META = {
@@ -189,6 +191,9 @@ async function exportSession(id) {
 }
 
 async function api(path, opts = {}) {
+  // A computer opened through the hub answers the app's calls itself; only
+  // the hub's own account and device calls still go to this server.
+  if (appState.remote && !/^\/api\/(auth|devices|relay)(\/|$)/.test(path)) return remoteUi.remoteApi(path, opts);
   const headers = { ...(opts.headers || {}) };
   if (appState.token) headers.Authorization = `Bearer ${appState.token}`;
   if (opts.json !== undefined) {
@@ -446,6 +451,7 @@ function renderBlockHtml(msgId, idx, b) {
     const range = b.fromTurn && b.toTurn ? `Turns ${b.fromTurn}–${b.toTurn}` : 'Earlier turns';
     return `<div class="step-divider" title="Models get a summary of these turns instead of the full messages."><span>${range} summarised ${how} · ${b.verbatimTurns || 0} recent turn${b.verbatimTurns === 1 ? '' : 's'} sent in full</span></div>`;
   }
+  if (b.type === 'note') return `<div class="step-divider"><span>${esc(b.text)}</span></div>`;
   if (b.type === 'step') {
     // Auto: a member that failed or was left out, with the reason.
     if (b.skipped) {
@@ -674,6 +680,7 @@ function renderMessageHtml(msg) {
           (msg.isShell ? '<span class="shell-prefix">$</span>' : '') +
           `${esc(msg.text)}${attachHtml}` +
         `</div>` +
+        (msg.remoteFrom ? `<div class="turn-origin">From ${esc(msg.remoteFrom)}${msg.toolless ? ' · without tools' : ''}</div>` : '') +
       `</article>`
     );
   }
@@ -781,10 +788,12 @@ function renderUserFooter() {
   const avatar = $('user-avatar');
   if (avatar) avatar.textContent = (u.firstName || 'U').slice(0, 1).toUpperCase();
   if ($('stab-admin')) $('stab-admin').hidden = u.role !== 'admin';
+  document.querySelectorAll('[data-admin-only]').forEach((el) => (el.hidden = u.role !== 'admin'));
   $('btn-exit-sandbox').hidden = !appState.adminSavedToken;
   // Bash quick-toggle button removed from composer bar to keep layout spacious (use !cmd or ask AI directly)
   if ($('btn-shell-toggle')) $('btn-shell-toggle').hidden = true;
 
+  if (appState.remote) $('user-badge').textContent = appState.remote.name;
   const footerSrv = getServerById(currentServerId());
   const activeConns = appState.connections.filter((c) => isConnAvailableOnServer(c, footerSrv));
   const badge = $('nav-conns-badge');
@@ -793,6 +802,7 @@ function renderUserFooter() {
   $('agent-health-row').textContent = activeConns.length
     ? `${activeConns.length} active · ${remoteCount + 1} server${remoteCount ? 's' : ''}`
     : 'No providers connected';
+  if (appState.remote) $('agent-health-row').textContent = `${activeConns.length} model${activeConns.length === 1 ? '' : 's'} available here`;
   renderSidebarServerSwitcher();
 }
 
@@ -2065,19 +2075,21 @@ async function openSubagentsModal() {
 function switchSettingsTab(tab) {
   appState.settingsTab = tab;
   document.querySelectorAll('.seg-tab').forEach((btn) => btn.classList.toggle('is-active', btn.dataset.stab === tab));
-  for (const t of ['orchestrator', 'skills', 'schedules', 'notifications', 'admin', 'account', 'about']) {
+  for (const t of ['orchestrator', 'skills', 'schedules', 'notifications', 'remote', 'admin', 'account', 'about']) {
     const el = $(`spanel-${t}`);
     if (el) el.hidden = t !== tab;
   }
   if (tab === 'account') refreshAccountSessions();
   if (tab === 'notifications') refreshNotificationsPanel();
   if (tab === 'about') refreshUpdateStatus();
+  if (tab === 'remote') remoteUi.refreshPanel().catch((err) => showToast(err.message));
   if (tab === 'orchestrator') Promise.all([refreshConnections(), refreshUsage(), refreshLimits()]).then(renderOrchestratorView);
   if (tab === 'skills') Promise.all([refreshConnections(), refreshSkills()]).then(renderSkillsView);
   if (tab === 'schedules') refreshSchedulesAndApprovals();
   if (tab === 'admin') refreshAdmin();
 }
 
+const VIEWS = ['chat', 'code', 'connections', 'settings', 'devices'];
 async function switchView(view, opts = {}) {
   // Backward-compatible mapping
   if (view === 'sessions') view = 'code';
@@ -2085,8 +2097,10 @@ async function switchView(view, opts = {}) {
     appState.settingsTab = view;
     view = 'settings';
   }
+  // An open computer has chats (and code), not this server's settings.
+  if (appState.remote && !['chat', 'code'].includes(view)) view = 'chat';
   appState.view = view;
-  for (const v of ['chat', 'code', 'connections', 'settings']) {
+  for (const v of VIEWS) {
     const el = $(`view-${v}`);
     if (el) el.hidden = v !== view;
   }
@@ -2110,6 +2124,7 @@ async function switchView(view, opts = {}) {
     refreshConnections();
     refreshProviderHealth();
   }
+  if (view === 'devices') remoteUi.refreshDevices().catch((err) => showToast(err.message));
   if (view === 'settings') switchSettingsTab(appState.settingsTab || 'orchestrator');
   syncNavAndKind();
   renderSidebar();
@@ -2218,7 +2233,7 @@ async function selectSession(id, { openView = true } = {}) {
   renderMessages(true);
   if (openView) {
     appState.view = 'chat';
-    for (const v of ['chat', 'code', 'connections', 'settings']) {
+    for (const v of VIEWS) {
       const el = $(`view-${v}`);
       if (el) el.hidden = v !== 'chat';
     }
@@ -2240,6 +2255,7 @@ function elevationFieldHtml(id) {
 }
 
 async function resolveApproval(id, approve, scope = document) {
+  if (appState.remote && approve) return remoteUi.approve(id).catch((err) => showToast(err.message));
   const body = {};
   if (approve) {
     const pass = scope.querySelector(`[data-approval-pass="${CSS.escape(id)}"]`);
@@ -2307,6 +2323,90 @@ async function refreshSchedulesAndApprovals() {
   renderSchedulesAndApprovals();
 }
 
+// Live updates, from this server's event stream or from a computer opened
+// through the hub (same names and data).
+const SERVER_EVENTS = {
+  session_updated(ev) {
+    const summary = JSON.parse(ev.data);
+    const idx = appState.sessions.findIndex((s) => s.id === summary.id);
+    if (idx >= 0) appState.sessions[idx] = summary;
+    else appState.sessions.unshift(summary);
+    appState.sessions.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+    if (appState.activeSession && appState.activeSession.id === summary.id) {
+      Object.assign(appState.activeSession, {
+        kind: summary.kind || appState.activeSession.kind,
+        title: summary.title,
+        serverId: summary.serverId || 'local',
+        cwd: summary.cwd,
+        mode: summary.mode,
+        readOnly: summary.readOnly,
+        agentSessions: summary.agentSessions,
+        running: summary.running,
+        remote: summary.remote,
+        ...(summary.tools !== undefined ? { tools: summary.tools } : {}),
+      });
+      renderTopbar();
+    }
+    renderSidebar();
+    if (appState.view === 'code') renderCodeView();
+  },
+  session_deleted(ev) {
+    const { id } = JSON.parse(ev.data);
+    appState.sessions = appState.sessions.filter((s) => s.id !== id);
+    renderSidebar();
+    if (appState.view === 'code') renderCodeView();
+    if (appState.activeSessionId === id && appState.sessions.length) selectSession(appState.sessions[0].id);
+  },
+  notify(ev) {
+    let p = {};
+    try {
+      p = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    showLocalNotification(p);
+    if (!appHidden()) maybeNudgeNotifications(p);
+  },
+  message_delta(ev) {
+    const { sessionId, message } = JSON.parse(ev.data);
+    if (!appState.activeSession || appState.activeSession.id !== sessionId) return;
+    const msgs = appState.activeSession.messages || [];
+    const idx = msgs.findIndex((m) => m.id === message.id);
+    if (idx >= 0) msgs[idx] = message;
+    else msgs.push(message);
+    appState.activeSession.messages = msgs;
+    renderTopbar();
+    renderMessages(false);
+  },
+  schedules_updated(ev) {
+    appState.schedules = JSON.parse(ev.data);
+    if (appState.view === 'settings' && appState.settingsTab === 'schedules') renderSchedulesAndApprovals();
+  },
+  // Test-after-save results and local runtimes going online/offline.
+  connections_updated(ev) {
+    try {
+      appState.connections = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (appState.view === 'connections') renderConnectionsView();
+  },
+  remote_updated() {
+    remoteUi.loadStatus();
+  },
+  approvals_updated(ev) {
+    appState.approvals = JSON.parse(ev.data);
+    if (appState.view === 'settings' && appState.settingsTab === 'schedules') renderSchedulesAndApprovals();
+  },
+  subagent_updated(ev) {
+    const rec = JSON.parse(ev.data);
+    if (!appState.activeSession || rec.sessionId !== appState.activeSession.id) return;
+    const idx = appState.sessionSubagents.findIndex((x) => x.id === rec.id);
+    if (idx >= 0) appState.sessionSubagents[idx] = rec;
+    else appState.sessionSubagents.push(rec);
+  },
+};
+
 // EventSource cannot send headers, so each (re)connect fetches a fresh
 // single-use ticket that is only valid for /api/events for 60 seconds.
 let sseRetryTimer = null;
@@ -2323,7 +2423,7 @@ async function connectSSE() {
     sseRetryTimer = setTimeout(() => connectSSE(), sseBackoff);
     sseBackoff = Math.min(sseBackoff * 1.6, 15_000);
   };
-  if (!appState.token) return;
+  if (!appState.token || appState.remote) return;
   let ticket;
   try {
     ({ ticket } = await api('/api/tickets', { method: 'POST', json: { purpose: 'events' } }));
@@ -2349,80 +2449,7 @@ async function connectSSE() {
     es.close();
     if (appState.eventSource === es) retry();
   };
-  es.addEventListener('session_updated', (ev) => {
-    const summary = JSON.parse(ev.data);
-    const idx = appState.sessions.findIndex((s) => s.id === summary.id);
-    if (idx >= 0) appState.sessions[idx] = summary;
-    else appState.sessions.unshift(summary);
-    appState.sessions.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-    if (appState.activeSession && appState.activeSession.id === summary.id) {
-      Object.assign(appState.activeSession, {
-        kind: summary.kind || appState.activeSession.kind,
-        title: summary.title,
-        serverId: summary.serverId || 'local',
-        cwd: summary.cwd,
-        mode: summary.mode,
-        readOnly: summary.readOnly,
-        agentSessions: summary.agentSessions,
-        running: summary.running,
-      });
-      renderTopbar();
-    }
-    renderSidebar();
-    if (appState.view === 'code') renderCodeView();
-  });
-  es.addEventListener('session_deleted', (ev) => {
-    const { id } = JSON.parse(ev.data);
-    appState.sessions = appState.sessions.filter((s) => s.id !== id);
-    renderSidebar();
-    if (appState.view === 'code') renderCodeView();
-    if (appState.activeSessionId === id && appState.sessions.length) selectSession(appState.sessions[0].id);
-  });
-  es.addEventListener('notify', (ev) => {
-    let p = {};
-    try {
-      p = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
-    showLocalNotification(p);
-    if (!appHidden()) maybeNudgeNotifications(p);
-  });
-  es.addEventListener('message_delta', (ev) => {
-    const { sessionId, message } = JSON.parse(ev.data);
-    if (!appState.activeSession || appState.activeSession.id !== sessionId) return;
-    const msgs = appState.activeSession.messages || [];
-    const idx = msgs.findIndex((m) => m.id === message.id);
-    if (idx >= 0) msgs[idx] = message;
-    else msgs.push(message);
-    appState.activeSession.messages = msgs;
-    renderTopbar();
-    renderMessages(false);
-  });
-  es.addEventListener('schedules_updated', (ev) => {
-    appState.schedules = JSON.parse(ev.data);
-    if (appState.view === 'settings' && appState.settingsTab === 'schedules') renderSchedulesAndApprovals();
-  });
-  // Test-after-save results and local runtimes going online/offline.
-  es.addEventListener('connections_updated', (ev) => {
-    try {
-      appState.connections = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
-    if (appState.view === 'connections') renderConnectionsView();
-  });
-  es.addEventListener('approvals_updated', (ev) => {
-    appState.approvals = JSON.parse(ev.data);
-    if (appState.view === 'settings' && appState.settingsTab === 'schedules') renderSchedulesAndApprovals();
-  });
-  es.addEventListener('subagent_updated', (ev) => {
-    const rec = JSON.parse(ev.data);
-    if (!appState.activeSession || rec.sessionId !== appState.activeSession.id) return;
-    const idx = appState.sessionSubagents.findIndex((x) => x.id === rec.id);
-    if (idx >= 0) appState.sessionSubagents[idx] = rec;
-    else appState.sessionSubagents.push(rec);
-  });
+  for (const [name, handler] of Object.entries(SERVER_EVENTS)) es.addEventListener(name, handler);
 }
 
 // ---------- Actions ----------
@@ -2568,7 +2595,7 @@ async function createNewSession(kind = 'chat', customOpts = {}) {
       (active.serverId || 'local') === serverId &&
       (!isSess || active.cwd === cwd);
     if (activeIsEmpty) {
-      if (appState.view !== 'chat') setView('chat');
+      if (appState.view !== 'chat') await switchView('chat', { keepActiveThread: true });
       $('prompt-input').focus();
       return active;
     }
@@ -2727,6 +2754,10 @@ function openAntigravityBridgeModal(conn) {
 function openSessionInfo() {
   const s = appState.activeSession;
   if (!s) return;
+  if (appState.remote) {
+    openPicker('Chat details', `<p class="panel-sub">Runs on ${esc(appState.remote.name)}. ${s.tools ? `Tools work in <code class="mono">${esc(s.cwd)}</code>.` : 'Without tools here: no files, no commands.'}</p>`);
+    return;
+  }
   const isSess = threadKind(s) === 'session';
   const entries = Object.entries(s.agentSessions || {}).filter(([, v]) => Boolean(v));
   const listHtml = entries.length
@@ -2755,6 +2786,8 @@ function openSessionInfo() {
       ? `<button class="btn btn-secondary btn-full" type="button" id="btn-reset-native">Reset native CLI context</button>`
       : `<button class="btn btn-primary btn-full" type="button" id="btn-promote-session">Promote to Workspace Session (enable Server, Shell &amp; Git)</button>`);
   openPicker(isSess ? 'Session details & actions' : 'Chat details & actions', html);
+  const share = remoteUi.shareRow(s);
+  if (share) $('picker-body').prepend(share);
 }
 
 function openQuickPalette() {
@@ -3254,6 +3287,7 @@ function applyTheme(theme) {
 
 async function bootAuthorizedSession() {
   $('auth-gate').hidden = true;
+  appState.remote = null;
   const [me, dirsData] = await Promise.all([api('/api/me'), api('/api/dirs')]);
   if (me.vaultError) {
     // Encrypted settings are locked (wrong or missing vault key). Nothing was
@@ -3284,8 +3318,13 @@ async function bootAuthorizedSession() {
   startUpdatePolling();
 
   resumePushRegistration();
+  if (!appState.hosted && appState.user?.role === 'admin') remoteUi.loadStatus();
   const hasActive = appState.connections.some((c) => c.enabled && c.connected);
-  if (!hasActive) {
+  if (appState.hosted && (remoteUi.hasCode() || (!hasActive && (await remoteUi.hasComputers())))) {
+    // Opened from a computer's pairing QR code, or an account that is only
+    // used to reach its own computers.
+    await switchView('devices');
+  } else if (!hasActive) {
     // First run: the guided picker. Once skipped, later visits land on
     // Connections with a hint instead (the picker stays one click away).
     switchView('connections');
@@ -3303,6 +3342,8 @@ async function bootAuthorizedSession() {
 }
 
 function handleSessionEnded(message = 'Your session has ended. Sign in again.') {
+  remoteUi.closeRemote();
+  appState.remote = null;
   clearInterval(updateTimer);
   appState.update = null;
   if ($('update-banner')) $('update-banner').hidden = true;
@@ -3354,6 +3395,12 @@ async function authenticateAndBoot(inviteCode = '', password = '', notice = '', 
   const hashLogin = window.location.hash.match(/login=([^&]+)/);
   const loginTicket = hashLogin ? decodeURIComponent(hashLogin[1]) : '';
   const hashInvite = window.location.hash.match(/invite=([^&]+)/);
+  // A pairing code from a computer's QR. It stays in memory until sign-in.
+  const hashPair = window.location.hash.match(/pair=([^&]+)/);
+  if (hashPair) {
+    history.replaceState(null, '', window.location.pathname);
+    remoteUi.takeCode(decodeURIComponent(hashPair[1]));
+  }
   if (hashLogin) history.replaceState(null, '', window.location.pathname);
   if (hashInvite && !inviteCode) {
     inviteCode = decodeURIComponent(hashInvite[1]);
@@ -4063,6 +4110,10 @@ async function handleFirstRunSubmit(e) {
 
 function bindEvents() {
   bindNotificationEvents();
+  document.querySelectorAll('.remote-active').forEach((el) => el.addEventListener('click', () => {
+    appState.settingsTab = 'remote';
+    switchView('settings');
+  }));
   $('btn-refresh-health')?.addEventListener('click', refreshProviderHealth);
   $('btn-first-run')?.addEventListener('click', openFirstRun);
   $('btn-sidebar').addEventListener('click', openDrawer);
@@ -5761,13 +5812,13 @@ function bindEvents() {
         }],
       },
       {
-        title: 'Local Models · RTX 4050',
+        title: appState.remote ? 'Local models' : 'Local Models · RTX 4050',
         items: available.filter((c) => isLocalConn(c)).map((c) => ({
           id: c.id,
           theme: providerThemeForConn(c),
           label: c.label,
-          badge: c.model?.startsWith('deepseek') ? '1M ctx' : '500K ctx',
-          sub: c.model?.startsWith('deepseek') ? '749B MoE + Engram · Uncensored' : c.model?.startsWith('qwen') ? '35B MoE + MTP · Coding & math' : '26.4B · Fastest local chat',
+          badge: appState.remote ? 'Local' : c.model?.startsWith('deepseek') ? '1M ctx' : '500K ctx',
+          sub: appState.remote ? c.model : c.model?.startsWith('deepseek') ? '749B MoE + Engram · Uncensored' : c.model?.startsWith('qwen') ? '35B MoE + MTP · Coding & math' : '26.4B · Fastest local chat',
         })),
       },
       {
@@ -5779,7 +5830,7 @@ function bindEvents() {
           label: c.label.replace(' (Subscription)', ''),
           badge: c.category === 'api' ? 'API' : 'Sub',
           sub: overrides[c.id] || c.model || 'Default subscription model',
-          hasModelPicker: true,
+          hasModelPicker: !appState.remote,
         })),
       },
     ];
@@ -5814,7 +5865,10 @@ function bindEvents() {
           `</div>`;
       }
     }
-    html += `<div class="claude-pop-foot"><button class="claude-pop-item" type="button" id="pop-manage-conns"><div><div class="claude-pop-title">Manage connections &amp; API keys…</div><div class="claude-pop-sub">Configure local models, subscriptions, and Write/Read-Only</div></div></button></div>`;
+    if (appState.remote) {
+      const off = appState.connections.filter((c) => c.reason);
+      if (off.length) html += `<div class="claude-pop-group">Not available here</div>${off.map((c) => `<div class="claude-pop-off"><div class="claude-pop-title">${esc(c.label)}</div><div class="claude-pop-sub">${esc(c.reason)}</div></div>`).join('')}`;
+    } else html += `<div class="claude-pop-foot"><button class="claude-pop-item" type="button" id="pop-manage-conns"><div><div class="claude-pop-title">Manage connections &amp; API keys…</div><div class="claude-pop-sub">Configure local models, subscriptions, and Write/Read-Only</div></div></button></div>`;
     list.innerHTML = html;
 
     list.querySelectorAll('[data-quick-mode]').forEach((btn) => {
@@ -5855,7 +5909,7 @@ function bindEvents() {
     });
 
     // Live-fetch available models per connected subscription/API key in background
-    for (const c of subConns) {
+    for (const c of appState.remote ? [] : subConns) {
       if (modelCache[c.id]) continue;
       api('/api/models/discover', {
         method: 'POST',
@@ -6395,6 +6449,20 @@ if (tg) {
 
   scan(document);
 })();
+
+const remoteUi = createRemoteUi({
+  api, appState, $, node, button, showToast, relTime, openPicker, switchView, refreshConnections, refreshSessions, selectSession, createNewSession, renderCodeView,
+  boot: bootAuthorizedSession,
+  sessionEnded: handleSessionEnded,
+  onServerEvent: (name, data) => Object.hasOwn(SERVER_EVENTS, name) && SERVER_EVENTS[name]({ data: JSON.stringify(data) }),
+  disconnect() {
+    clearTimeout(sseRetryTimer);
+    clearInterval(updateTimer);
+    appState.eventSource?.close();
+    appState.eventSource = null;
+    if ($('update-banner')) $('update-banner').hidden = true;
+  },
+});
 
 const savedTheme = localStorage.getItem('agent_hub_theme') || 'dark';
 applyTheme(savedTheme);

@@ -130,7 +130,10 @@ html[data-theme="light"] {
 }
 
 /* Hosted mode (VIRELIA_HOSTED=1): host features are refused by the server and hidden here. */
-body.is-hosted [data-hosted-hide] {
+body.is-hosted [data-hosted-hide],
+body:not(.is-hosted) [data-hosted-only],
+body.is-remote [data-remote-hide],
+body.is-remote:not(.is-remote-code) [data-code-level] {
   display: none !important;
 }
 
@@ -3154,6 +3157,87 @@ select.v-select-native {
 /* ntfy / webhook forms (Settings > Notifications) */
 .hook-form-main { flex: 1; min-width: 0; }
 .hook-form-main .field { margin-top: 8px; }
+
+/* ---------- Remote control ---------- */
+.remote-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 11px;
+  border: 1px solid var(--ok);
+  border-radius: var(--r-pill);
+  background: var(--ok-tint);
+  color: var(--ok);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.remote-active:not(.mobile-only) { width: 100%; }
+.remote-active > span:first-child { flex: none; }
+.remote-active > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.remote-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px 9px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.84rem;
+}
+.remote-bar-text { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 0 8px; line-height: 1.4; }
+.remote-bar-text strong { font-weight: 600; overflow-wrap: anywhere; }
+.remote-bar-text span { color: var(--muted); }
+.remote-dot { flex: none; width: 8px; height: 8px; border-radius: var(--r-pill); background: var(--accent); }
+.remote-bar[data-state="ready"] .remote-dot { background: var(--ok); }
+.remote-bar[data-state="removed"] .remote-dot,
+.remote-bar[data-state="expired"] .remote-dot { background: var(--err); }
+.remote-gate { z-index: var(--z-sticky); background: var(--sheet); }
+.remote-gate .auth-box { border: none; background: transparent; }
+
+.remote-actions { flex-wrap: wrap; }
+.remote-spacer { flex: 1; }
+.remote-device { min-width: 0; flex: 1 1 200px; }
+.remote-device-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-weight: 600; font-size: 0.95rem; overflow-wrap: anywhere; }
+.remote-pair { display: flex; gap: 22px; align-items: center; flex-wrap: wrap; }
+.remote-qr { flex: none; width: 208px; max-width: 100%; border-radius: var(--r-sm); overflow: hidden; border: 1px solid var(--border); }
+.remote-qr svg { display: block; width: 100%; height: auto; }
+.remote-pair-text { flex: 1 1 220px; min-width: 0; }
+.remote-code { font-size: 1.12rem; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; user-select: all; }
+.remote-ask { margin: 0; font-size: 1.02rem; font-weight: 600; overflow-wrap: anywhere; }
+.remote-away { margin: 0; font-size: 0.90rem; line-height: 1.55; color: var(--ink-soft); }
+.remote-warn { margin: 0; font-size: 0.88rem; color: var(--err); }
+.remote-risk { display: flex; gap: 10px; align-items: flex-start; font-size: 0.86rem; line-height: 1.5; color: var(--ink-soft); cursor: pointer; }
+.remote-risk input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--primary); }
+.remote-code-more { display: flex; flex-direction: column; gap: 12px; }
+.remote-form { display: flex; flex-direction: column; gap: 14px; }
+.remote-form #device-code { font-size: 1rem; text-transform: uppercase; }
+.remote-form #device-code::placeholder { font-size: 0.86rem; }
+.remote-share { display: flex; flex-direction: column; gap: 8px; padding-bottom: 14px; margin-bottom: 4px; border-bottom: 1px solid var(--border-subtle); }
+.remote-approve { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.remote-approve pre { margin: 0; max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.turn-origin { margin-top: 4px; font-size: 0.74rem; color: var(--muted); text-align: right; }
+.claude-pop-off { padding: 8px 12px; }
+.claude-pop-off .claude-pop-sub { white-space: normal; }
+
+@media (min-width: 861px) {
+  .remote-active.mobile-only { display: none; }
+}
+@media (max-width: 860px) {
+  .remote-active.mobile-only { max-width: 124px; }
+  .remote-pair { justify-content: center; }
+}
+
+/* The settings tabs scroll inside their own bar instead of widening the page. */
+.panel-header > * { min-width: 0; max-width: 100%; }
+.panel-header .seg-tabs { overflow-x: auto; scrollbar-width: none; }
+.panel-header .seg-tabs::-webkit-scrollbar { display: none; }
+.panel-header .seg-tab { flex: none; white-space: nowrap; }
 
 /* ---- Subagent Cards, Compaction Banners, Context Meter, Quotas & Skills ---- */
 .context-meter-btn {

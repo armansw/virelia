@@ -5,7 +5,7 @@ import { parseHostEntry, sanitizeModelMeta } from './local-discovery.mjs';
 import { ensureMemberDirs, isIsolatedHome, memberDirs, memberIsolation } from './isolation.mjs';
 import { generateVapidKeys, isValidVapidKeys, subscriptionError } from './webpush.mjs';
 import { execFileSync } from 'node:child_process';
-import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, generateKeyPairSync, randomBytes, scryptSync } from 'node:crypto';
 import {
   closeSync,
   copyFileSync,
@@ -248,6 +248,37 @@ export function loadOrCreateHubKeys(hubDir) {
  * signing keys. Added to an existing file on first use (the previous file is
  * kept as a backup); the vault and signing keys are never touched.
  */
+/**
+ * Remote control keys, in the same private file: this computer's long-term
+ * P-256 signing key (made on first use) and the revocable credential its hub
+ * account issued. Neither ever leaves this process.
+ */
+export function remoteKeyStore(hubDir) {
+  const file = join(hubDir, HUB_KEYS_FILE);
+  const read = () => {
+    loadOrCreateHubKeys(hubDir);
+    return JSON.parse(readFileSync(file, 'utf8'));
+  };
+  const write = (remote) => writeAtomic(file, JSON.stringify({ ...read(), remote }, null, 2), { fsync: true });
+  let cached = null;
+  return {
+    identity() {
+      const cur = read().remote || {};
+      if (cur.identity?.d && cur.identity.crv === 'P-256') return cur.identity;
+      const { kty, crv, x, y, d } = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.export({ format: 'jwk' });
+      const identity = { kty, crv, x, y, d };
+      write({ ...cur, identity, createdAt: new Date().toISOString() });
+      return identity;
+    },
+    credential: () => (cached ??= String(read().remote?.credential || '')),
+    setCredential(credential) {
+      cached = credential;
+      const cur = read().remote || {};
+      if ((cur.credential || '') !== credential) write({ ...cur, credential });
+    },
+  };
+}
+
 export function loadOrCreateVapidKeys(hubDir) {
   const base = loadOrCreateHubKeys(hubDir);
   const file = join(hubDir, HUB_KEYS_FILE);

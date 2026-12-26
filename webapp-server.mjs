@@ -25,6 +25,8 @@ import { fileURLToPath } from 'node:url';
 import { parseEnv, promisify } from 'node:util';
 import {
   bootstrapServer,
+  CHAT_DIRS,
+  chatOnlyProblem,
   checkCliAuthStatus,
   checkStatus,
   cliConnectionStatus,
@@ -51,7 +53,7 @@ import {
   startCliDeviceLogin,
   testConnection,
 } from './agents.mjs';
-import { clientIp, createAuthStore, createRateLimiter, readSignedToken, signToken } from './auth.mjs';
+import { clientIp, createAuthStore, createRateLimiter, isDirectLocalRequest, readSignedToken, signToken } from './auth.mjs';
 import { connAllowsPrivate, urlOrigin } from './netguard.mjs';
 import { createUpdater } from './updater.mjs';
 import { contextWindowFor, eligibleHistory, foldIntoSummary, historyBudget, historyTokens, planFold } from './context.mjs';
@@ -63,6 +65,8 @@ import { resolveSearchProvider, searchDecision, webSearch as runWebSearch } from
 import { ensureMemberDirs, ensureMemberRoot, isIsolatedHome, memberIsolation, privateDirProblems, setMemberIsolation } from './isolation.mjs';
 import { log } from './log.mjs';
 import { createNotifier } from './notify.mjs';
+import { createRemoteHub, RELAY_LIMITS } from './remote-hub.mjs';
+import { createRemoteComputer } from './remote-computer.mjs';
 import { checkHookUrl, publicHooks } from './notify-hooks.mjs';
 import {
   createCredentialStore,
@@ -83,6 +87,7 @@ import {
   loadOrCreateHubKeys,
   loadOrCreateVapidKeys,
   notifySettings,
+  remoteKeyStore,
   LOCAL_MODEL_PRESETS,
   LOCAL_PROVIDERS,
   PROVIDER_PRESETS,
@@ -676,6 +681,19 @@ export function startWebAppServer(deps) {
   const effectiveAdminId = String(allowedUserId || 'local-admin');
   const auth = createAuthStore({ file: join(hubDir, 'auth-sessions.json'), signingKey: signingSecret });
   const limiter = deps.rateLimiter || createRateLimiter();
+  // Remote control. A hosted server is a hub (device list and blind relay);
+  // any other server is a computer that can be reached through one.
+  let remoteComputer = null;
+  const remoteHub = HOSTED
+    ? createRemoteHub({
+        file: join(hubDir, 'relay-devices.json'),
+        accountOf: (uid) => vault.getUser(uid)?.status === 'active',
+        limiter: createRateLimiter({ freeAttempts: 15 }), // its own, so pairing traffic cannot slow down sign-ins
+        log,
+        ...(deps.relayLimits ? { limits: deps.relayLimits } : {}),
+        ...(deps.relayPingMs ? { pingMs: deps.relayPingMs } : {}),
+      })
+    : null;
   const updater =
     deps.updater ||
     createUpdater({
@@ -914,6 +932,7 @@ export function startWebAppServer(deps) {
     });
   }
   function purgeSessionArtifacts(uid, session) {
+    if (/^[a-f0-9]+$/.test(session.id)) rmSync(join(hubDir, CHAT_DIRS, session.id), { recursive: true, force: true });
     const jobIds = new Set((session.messages || []).map((m) => m.jobId).filter(Boolean).map(String));
     const jobsDir = resolve(join(hubDir, 'jobs'));
     let stateChanged = false;
@@ -986,6 +1005,7 @@ export function startWebAppServer(deps) {
 
   function broadcast(uid, event, data) {
     const target = String(uid);
+    if (remoteComputer && target === effectiveAdminId) remoteComputer.onBroadcast(event, data);
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const [res, meta] of sseClients.entries()) {
       if (meta.uid !== target) continue;
@@ -1091,6 +1111,7 @@ export function startWebAppServer(deps) {
   approvalSweepTimer.unref?.();
 
   function closeStreams(match) {
+    remoteHub?.closeWhere(match);
     for (const [res, meta] of sseClients.entries()) {
       if (!match(meta)) continue;
       sseClients.delete(res);
@@ -1188,6 +1209,8 @@ export function startWebAppServer(deps) {
       lastModel: lastAssistant?.model || lastAssistant?.agent || '',
       running: activeRuns.has(`${uid}:${s.id}`),
       preview: last ? String(last.text || '').slice(0, 110) : '',
+      previewIsShell: Boolean(last?.isShell || last?.agent === 'shell' || last?.blocks?.some?.((b) => b.type === 'approval')),
+      ...(s.remote ? { remote: { shared: Boolean(s.remote.shared), level: s.remote.level || '', name: s.remote.name || '' } } : {}),
     };
   }
 
@@ -1308,6 +1331,16 @@ export function startWebAppServer(deps) {
     return Array.isArray(ids) && ids.length ? enabled.filter((c) => ids.includes(c.id)) : enabled;
   }
 
+  // Text typed on a chat-level remote device (and the replies to it) is never
+  // given to a model that can use tools: a compromised hub or browser must not
+  // be able to plant instructions that the owner's next local turn carries
+  // out. Such turns get their own summary slot without that text.
+  const dropsRemoteText = (session, withTools) => withTools && (session.messages || []).some((m) => m.toolless);
+  function toolSummary(session) {
+    if (session.toolSummary?.text) return session.toolSummary;
+    return session.contextSummary?.untrusted ? null : sessionSummary(session);
+  }
+
   function sessionSummary(session) {
     if (session.contextSummary?.text) return session.contextSummary;
     // Chats compacted by older versions start with a "compactor" message.
@@ -1350,9 +1383,11 @@ export function startWebAppServer(deps) {
    * the API connections that may run it; the budget is the smallest of
    * theirs, so one summary serves every model in the chat.
    */
-  async function prepareHistory(user, session, profile, targets, promptText, signal) {
-    const items = eligibleHistory(session.messages.slice(0, -2));
-    let summary = sessionSummary(session);
+  async function prepareHistory(user, session, profile, targets, promptText, signal, { withTools = false } = {}) {
+    const drop = dropsRemoteText(session, withTools);
+    const remoteIds = new Set(session.messages.filter((m) => m.toolless).map((m) => m.id));
+    const items = eligibleHistory(drop ? session.messages.slice(0, -2).filter((m) => !m.toolless) : session.messages.slice(0, -2));
+    let summary = drop ? toolSummary(session) : sessionSummary(session);
     let live = liveItems(items, summary);
     const apiTargets = targets.filter((c) => c && c.kind !== 'cli' && c.provider !== 'violet');
     const o = profile.orchestrator || {};
@@ -1368,7 +1403,11 @@ export function startWebAppServer(deps) {
       if (plan) {
         const fromModel = (p) => summariseWith(user, session, profile, p, signal, apiTargets);
         const next = await foldIntoSummary(summary?.method === 'legacy' ? { ...summary, fromTurn: plan.fold[0].turn } : summary, plan.fold, { budget, summarise: fromModel });
-        session.contextSummary = next;
+        if (drop) session.toolSummary = next;
+        else {
+          if (session.contextSummary?.untrusted || plan.fold.some((m) => remoteIds.has(m.id))) next.untrusted = true;
+          session.contextSummary = next;
+        }
         summary = next;
         live = plan.keep;
         folded = new Set(plan.fold.map((m) => m.turn)).size;
@@ -1436,6 +1475,7 @@ export function startWebAppServer(deps) {
       id: randomBytes(6).toString('hex'),
       kind,
       title: opts.title?.trim() || (kind === 'chat' ? 'New chat' : 'New session'),
+      ...(opts.remote ? { remote: opts.remote } : remoteComputer?.shareNewChats() && String(user.id) === effectiveAdminId ? { remote: { shared: true } } : {}),
       serverId: srv?.id || 'local',
       cwd,
       mode: typeof opts.mode === 'string' && opts.mode.trim() ? opts.mode.trim() : 'auto',
@@ -1450,6 +1490,15 @@ export function startWebAppServer(deps) {
     persistUserStore(user.id);
     broadcast(user.id, 'session_updated', summarizeSession(user.id, session));
     return session;
+  }
+
+  function deleteSessionForUser(user, s) {
+    activeRuns.get(`${user.id}:${s.id}`)?.abort.abort();
+    const store = getUserStore(user.id);
+    store.sessions = store.sessions.filter((x) => x.id !== s.id);
+    purgeSessionArtifacts(user.id, s);
+    persistUserStore(user.id);
+    broadcast(user.id, 'session_deleted', { id: s.id });
   }
 
   function getSessionForUser(uid, sessionId) {
@@ -1981,7 +2030,7 @@ export function startWebAppServer(deps) {
   // for VIOLET, and for any local model whose connection has "Tools" turned
   // on by its owner. Same approvals and working-directory confinement.
   function usesLocalTools(conn) {
-    if (HOSTED) return false;
+    if (HOSTED || conn?.chatOnly) return false;
     if (conn?.provider === 'violet') return true;
     return Boolean(conn?.localTools) && conn.kind !== 'cli' && (conn.category === 'local' || LOCAL_PROVIDERS.has(conn.provider));
   }
@@ -2396,11 +2445,11 @@ export function startWebAppServer(deps) {
   }
 
   function needsLocalToolApproval(lc, call) {
-    const mode = lc.profile?.orchestrator?.localApprovalMode || 'safe_auto';
+    const mode = lc.isRemoteTurn ? 'strict' : (lc.profile?.orchestrator?.localApprovalMode || 'safe_auto');
     const isWriteLike = call.type === 'bash' || call.type === 'write' || call.type === 'edit';
     if (call.type === 'web' && (lc.state.sawFileContent || lc.webSearch === 'ask')) return true;
     if (!isWriteLike) return false;
-    if (lc.session.readOnly) return true;
+    if (lc.isRemoteTurn || lc.session.readOnly) return true;
     if (call.type === 'bash') {
       if (mode === 'strict') return true;
       if (isSafeReadOnlyCommand(call.command)) return false;
@@ -2784,7 +2833,7 @@ export function startWebAppServer(deps) {
       ? 'waiting_approval'
       : signal.aborted ? 'cancelled' : res.ok ? 'done' : 'error';
     const logFile = saveJobLog(jobId, res.trace || res.output);
-    const mediaPaths = extractMediaPaths(`${res.output}\n${res.trace || ''}`, {
+    const mediaPaths = session.toolless ? [] : extractMediaPaths(`${res.output}\n${res.trace || ''}`, {
       cwd: session.cwd,
       sessionIds: [res.sessionId, session.agentSessions?.grok].filter(Boolean),
       startedAt,
@@ -2851,13 +2900,19 @@ export function startWebAppServer(deps) {
     if (q) throw quotaError(q);
   }
 
-  async function runSessionTurn(user, session, promptText, { isShell = false, attachments = [], forceTier = null, thinking = 'auto', webSearch = 'auto', origin = 'web' } = {}) {
+  async function runSessionTurn(user, session, promptText, { isShell = false, attachments = [], forceTier = null, thinking = 'auto', webSearch = 'auto', origin = 'web', toolless = null, remote = null } = {}) {
     if (activeRuns.has(`${user.id}:${session.id}`)) {
       throw Object.assign(new Error('Session is already running a turn'), { status: 409 });
     }
     if (HOSTED) hostedTurnCheck(user, session, { isShell });
     const profile = runtimeProfile(user);
-    const targetServer = resolveServerForUser(user, session.serverId || 'local');
+    if (toolless) {
+      if (isShell || attachments.length || session.mode === 'team') throw Object.assign(new Error('Not available in a chat without tools.'), { status: 403 });
+      // Only connections that can run with every tool off, each marked so.
+      profile.connections = profile.connections.filter((c) => toolless.ids.includes(c.id)).map((c) => ({ ...c, chatOnly: true, localTools: false, chatDir: join(hubDir, CHAT_DIRS, session.id) }));
+      if (profile.orchestrator?.webSearch === 'off') webSearch = 'off';
+    }
+    const targetServer = resolveServerForUser(user, toolless ? 'local' : session.serverId || 'local');
     const isRemoteServer = targetServer && targetServer.type === 'ssh';
     if (isShell && !isRemoteServer && !mayUseHostShell(user)) {
       const why = user.allowShell
@@ -2867,7 +2922,7 @@ export function startWebAppServer(deps) {
     }
     // An isolated member only works inside their own workspace; a chat whose
     // folder predates isolation moves there.
-    if (!isRemoteServer && isIsolatedHome(user.cliHome) && !isPathAllowedForUser(user, session.cwd)) {
+    if (!toolless && !isRemoteServer && isIsolatedHome(user.cliHome) && !isPathAllowedForUser(user, session.cwd)) {
       session.cwd = user.workspaceDir;
     }
     // Session and daily token caps, counted from real or estimated usage of
@@ -2883,6 +2938,8 @@ export function startWebAppServer(deps) {
     const effectivePromptText = slashTeam ? slashTeam[1].trim() : promptText;
 
     const nowIso = new Date().toISOString();
+    const lastMsgId = session.messages.at(-1)?.id || '';
+    const afterRemoteChat = Boolean(session.messages.at(-1)?.toolless);
     const userMsg = {
       id: randomBytes(5).toString('hex'),
       role: 'user',
@@ -2890,6 +2947,8 @@ export function startWebAppServer(deps) {
       isShell,
       attachments,
       createdAt: nowIso,
+      ...(remote ? { remoteFrom: remote.name, ...(remote.clientId ? { clientId: remote.clientId } : {}) } : {}),
+      ...(toolless ? { toolless: true } : {}),
     };
     session.messages.push(userMsg);
     if (['New session','New chat'].includes(session.title) && promptText.trim()) {
@@ -2953,13 +3012,28 @@ export function startWebAppServer(deps) {
       sessionId: null,
       status: 'running',
       createdAt: new Date().toISOString(),
+      ...(toolless ? { toolless: true } : {}),
     };
     session.messages.push(assistantMsg);
     persistUserStore(user.id);
+    // What the turn below works on: the session itself, or for a turn without
+    // tools a view with an empty folder, no server and its own CLI sessions.
+    const real = session;
+    if (toolless) {
+      // A CLI session is only resumed when nothing was said since; otherwise
+      // the CLI gets the conversation as text.
+      if (real.chatAgentAt !== lastMsgId) real.chatAgentSessions = {};
+      real.chatAgentAt = assistantMsg.id;
+    }
+    const work = toolless ? toollessView(real) : session;
+    const remoteNote =
+      !toolless && !isShell && afterRemoteChat
+        ? [{ type: 'note', text: 'Messages from a device with chat-only access are not passed to models that can use tools. Repeat here what they should know.' }]
+        : [];
 
     const runKey = `${user.id}:${session.id}`;
     const abortCtrl = new AbortController();
-    claimRun(runKey, { abort: abortCtrl, jobId, messageId: assistantMsg.id });
+    claimRun(runKey, { abort: abortCtrl, jobId, messageId: assistantMsg.id, remote: remote?.id || '' });
     broadcast(user.id, 'session_updated', summarizeSession(user.id, session));
     broadcast(user.id, 'message_delta', { sessionId: session.id, message: userMsg });
     broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
@@ -3028,7 +3102,7 @@ export function startWebAppServer(deps) {
         // Provider prompt caches (OpenAI) are keyed per chat.
         const cacheKey = `virelia-${createHmac('sha256', 'virelia-cache').update(`${user.id}:${session.id}`).digest('hex').slice(0, 24)}`;
 
-        if (slashSubagent) {
+        if (slashSubagent && !toolless) {
           const role = slashSubagent[1].toLowerCase();
           const subTask = `${slashSubagent[2].trim()}${attachNote}`;
           const limits = await getSubscriptionLimits(user.cliHome).catch(() => ({}));
@@ -3098,10 +3172,11 @@ export function startWebAppServer(deps) {
             ...(profile.orchestrator || {}),
             ...(session.mode === 'team' || slashTeam ? { strategy: 'team' } : {}),
           };
-          const ctx = await prepareHistory(user, session, profile, chatTargets(profile, { mode: 'auto' }), fullPrompt, abortCtrl.signal);
+          const withTools = !toolless && profile.connections.some((c) => c.enabled && (c.kind === 'cli' || c.provider === 'antigravity'));
+          const ctx = await prepareHistory(user, session, profile, chatTargets(profile, { mode: 'auto' }), fullPrompt, abortCtrl.signal, { withTools });
           const historyForApi = ctx.history;
-          const orchBlocks = ctx.block ? [ctx.block] : [];
-          if (ctx.block) {
+          const orchBlocks = [...(withTools ? remoteNote : []), ...(ctx.block ? [ctx.block] : [])];
+          if (orchBlocks.length) {
             assistantMsg.blocks = orchBlocks.map((b) => ({ ...b }));
             pushDelta(true);
           }
@@ -3127,20 +3202,20 @@ export function startWebAppServer(deps) {
           }
           const limits = !HOSTED && orchCfg.subscriptionAwareRouting !== false ? await getSubscriptionLimits(user.cliHome).catch(() => ({})) : {};
           const usageView = quotaLedger.routingView(user.id, profile.connections || []);
-          const { plan, results, final, sessions, lastWorkerId, skipped = [], overhead = [] } = await orchestrateDynamic(orchPrompt, session.cwd, {
+          const { plan, results, final, sessions, lastWorkerId, skipped = [], overhead = [] } = await orchestrateDynamic(orchPrompt, work.cwd, {
             connections: profile.connections,
             orchestrator: orchCfg,
             history: historyForApi,
-            sessions: session.agentSessions || {},
+            sessions: work.agentSessions || {},
             lastWorkerId: session.lastWorkerId || null,
             forceTier,
             thinking,
             limits,
             usageView,
             skillsPromptFor: (conn, taskPrompt) =>
-              skills.buildSkillPromptContext(user.id, conn, taskPrompt, { supportsLoadTool: usesLocalTools(conn) }).promptBlock,
+              skills.buildSkillPromptContext(user.id, conn, taskPrompt, { supportsLoadTool: !toolless && usesLocalTools(conn) }).promptBlock,
             server: targetServer,
-            readOnly: session.readOnly,
+            readOnly: work.readOnly,
             cliHome: user.cliHome,
             signal: abortCtrl.signal,
             ...hooks,
@@ -3164,7 +3239,8 @@ export function startWebAppServer(deps) {
             },
           });
 
-          session.agentSessions = sessions;
+          // Without tools only the CLI sessions this turn touched are current.
+          work.agentSessions = toolless ? Object.fromEntries(Object.entries(sessions).filter(([, id]) => results.some((r) => r.sessionId === id))) : sessions;
           if (lastWorkerId) session.lastWorkerId = lastWorkerId;
           assistantMsg.plan = plan;
           assistantMsg.tier = results[results.length - 1]?.tier || plan.tier || 'balanced';
@@ -3208,7 +3284,7 @@ export function startWebAppServer(deps) {
           const fullTrace = results.map((r) => `=== ${r.label || r.agent} (${r.ok ? 'ok' : 'err'}, ${r.elapsedSec}s) ===\n${r.trace || r.output}`).join('\n\n');
           const skippedLog = skipped.length ? `\n\nSkipped: ${JSON.stringify(skipped)}` : '';
           const logFile = saveJobLog(jobId, `Plan: ${JSON.stringify(plan)}${skippedLog}\n\n${fullTrace}\n\n=== FINAL ===\n${final}`);
-          const mediaPaths = extractMediaPaths(`${final}\n${fullTrace}`, {
+          const mediaPaths = toolless ? [] : extractMediaPaths(`${final}\n${fullTrace}`, {
             cwd: session.cwd,
             sessionIds: [...results.map((r) => r.sessionId), session.agentSessions?.grok].filter(Boolean),
             startedAt,
@@ -3268,12 +3344,17 @@ export function startWebAppServer(deps) {
           let initialBlocks = [];
           let firstPrompt = fullPrompt;
           let historyForApi = [];
-          if (modeConn.kind !== 'cli') {
-            const ctx = await prepareHistory(user, session, profile, [modeConn], fullPrompt, abortCtrl.signal);
+          const withTools = modeConn.kind === 'cli' ? !toolless : usesLocalTools(modeConn);
+          if (withTools && remoteNote.length) {
+            initialBlocks = [...remoteNote];
+            assistantMsg.blocks = [...remoteNote];
+          }
+          if (modeConn.kind !== 'cli' || toolless) {
+            const ctx = await prepareHistory(user, session, profile, [modeConn], fullPrompt, abortCtrl.signal, { withTools });
             historyForApi = ctx.history;
             if (ctx.block) {
-              initialBlocks = [ctx.block];
-              assistantMsg.blocks = [ctx.block];
+              initialBlocks = [...initialBlocks, ctx.block];
+              assistantMsg.blocks = [...initialBlocks];
               pushDelta(true);
             }
           }
@@ -3285,7 +3366,7 @@ export function startWebAppServer(deps) {
               violetSystemPrompt(user, session, modeConn, targetServer, webTool, {
                 hasSkillCatalog: skillCtx.catalogCount > 0,
                 subagentsEnabled: profile.orchestrator?.subagentsEnabled !== false,
-                approvalMode: profile.orchestrator?.localApprovalMode || 'safe_auto',
+                approvalMode: remote ? 'strict' : (profile.orchestrator?.localApprovalMode || 'safe_auto'),
               }),
             );
           }
@@ -3306,7 +3387,9 @@ export function startWebAppServer(deps) {
             }
           }
           const lc = makeConnContext({
-            user, session, assistantMsg, modeConn, targetServer, profile, progress, jobId, startedAt, grokHome,
+            user, session: work, assistantMsg, modeConn, targetServer, profile, progress, jobId, startedAt, grokHome,
+            isRemoteTurn: Boolean(remote),
+            ...(modeConn.kind === 'cli' && initialBlocks.length ? { priorBlocks: initialBlocks } : {}),
             signal: abortCtrl.signal, webSearch: webTool, thinking, effectiveTier, budgetProfile, sessKey, fullPrompt, hooks, cacheKey,
             historyTokenBudget: profile.orchestrator?.historyTokenBudget || 0,
             state: { history: historyForApi, prompt: firstPrompt, sys: sysParts.join('\n\n'), blocks: [...initialBlocks], step: 0, sawFileContent: false, res: null },
@@ -3339,6 +3422,8 @@ export function startWebAppServer(deps) {
         const elapsedMs = Date.now() - startedAt;
         assistantMsg.elapsedSec = (elapsedMs / 1000).toFixed(1);
         session.updatedAt = new Date().toISOString();
+        // Remembered, so trimming old messages cannot make it look like a plain chat again.
+        if (!toolless && (isShell || attachments.length || (assistantMsg.blocks || []).some((b) => b?.type === 'tool' || b?.type === 'approval'))) session.usedTools = true;
         activeRuns.delete(runKey);
         persistUserStore(user.id);
         broadcast(user.id, 'message_delta', { sessionId: session.id, message: assistantMsg });
@@ -3394,6 +3479,182 @@ export function startWebAppServer(deps) {
     return { sessionId: session.id, message: assistantMsg };
   }
 
+  // A turn without tools (remote control, chat level) sees this instead of the
+  // session: an empty private folder, this machine only, never writable, and
+  // CLI sessions kept apart from the ones that have tools.
+  function toollessView(session) {
+    const own = { cwd: join(hubDir, CHAT_DIRS, session.id), serverId: 'local', readOnly: true, toolless: true, modelOverrides: {} };
+    const alias = { agentSessions: 'chatAgentSessions' };
+    return new Proxy(session, {
+      get: (t, k) => (Object.hasOwn(own, k) ? own[k] : t[alias[k] || k]),
+      set: (t, k, v) => {
+        if (!Object.hasOwn(own, k)) t[alias[k] || k] = v;
+        return true;
+      },
+    });
+  }
+
+  // ---- remote control, computer side (remote-computer.mjs). `remoteOps` is
+  // everything a controller's request can end up calling; which requests get
+  // that far, and what of the results is sent, is decided in remote-policy.mjs.
+  let chatOnlyIds = [];
+  async function remoteConnections({ toolless, all = false }) {
+    const owner = vault.getUser(effectiveAdminId);
+    await warmCliAuth(owner);
+    const list = enrichedConnections(owner).filter((c) => c.enabled && (all || !remoteComputer.hidden(c.id)));
+    const problems = await Promise.all(list.map((c) => chatOnlyProblem(c)));
+    if (!all) chatOnlyIds = list.filter((_, i) => !problems[i]).map((c) => c.id);
+    return list.map((c, i) => {
+      const reason = toolless ? problems[i] : '';
+      return { id: c.id, label: c.label, provider: c.provider, kind: c.kind, category: c.category || '', cliAgent: c.cliAgent || '', model: c.model || '', enabled: true, connected: Boolean(c.connected) && !reason, offered: !reason, hidden: remoteComputer.hidden(c.id), ...(reason ? { reason } : {}) };
+    });
+  }
+  const remoteOwner = () => vault.getUser(effectiveAdminId);
+  const remoteOps = {
+    ownerName: () => remoteOwner()?.firstName || 'Owner',
+    sessions: () => getUserStore(effectiveAdminId).sessions,
+    session: (id) => getSessionForUser(effectiveAdminId, id),
+    summarize: (s) => summarizeSession(effectiveAdminId, s),
+    running: (id) => activeRuns.has(`${effectiveAdminId}:${id}`),
+    workspace: () => remoteOwner().workspaceDir,
+    isDangerous: (cmd) => Boolean(isDangerousCommand(cmd)),
+    recentFolders: () =>
+      getUserStore(effectiveAdminId)
+        .sessions.filter((s) => inferThreadKind(s) === 'session' && (s.serverId || 'local') === 'local' && s.cwd !== remoteOwner().workspaceDir)
+        .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+        .map((s) => s.cwd),
+    isLocal: (s) => resolveServerForUser(remoteOwner(), s.serverId || 'local')?.type !== 'ssh',
+    connections: remoteConnections,
+    create: (opts) => createSessionForUser(remoteOwner(), { ...opts, serverId: 'local' }),
+    update(s, patch) {
+      Object.assign(s, patch, { updatedAt: new Date().toISOString() });
+      persistUserStore(effectiveAdminId);
+      broadcast(effectiveAdminId, 'session_updated', summarizeSession(effectiveAdminId, s));
+    },
+    remove: (s) => deleteSessionForUser(remoteOwner(), s),
+    cancel(id) {
+      const run = activeRuns.get(`${effectiveAdminId}:${id}`);
+      run?.abort.abort();
+      return Boolean(run);
+    },
+    stopRunsOf(controllerId) {
+      for (const run of activeRuns.values()) if (run.remote && run.remote === controllerId) run.abort.abort();
+    },
+    // Awaited before a send, so the send itself starts without a pause.
+    async ready({ toolless }) {
+      if (toolless) await remoteConnections({ toolless });
+    },
+    send: (s, text, { toolless, remote, ...opts }) =>
+      runSessionTurn(remoteOwner(), s, text, { ...opts, remote, origin: 'remote', ...(toolless ? { toolless: { ids: [...chatOnlyIds] } } : {}) }),
+    approvals: () => listApprovalsForUser(remoteOwner()).filter((a) => String(pendingApprovals.get(a.id)?.uid) === effectiveAdminId),
+    approval(id) {
+      const item = pendingApprovals.get(id);
+      return item && String(item.uid) === effectiveAdminId ? item : null;
+    },
+    async resolveApproval(id, approved, controllerId) {
+      const item = pendingApprovals.get(id);
+      if (approved && item?.kind === 'elevated_action') return { ok: false, error: 'Allow this action at the computer.' };
+      const p = resolveApprovalForUser(remoteOwner(), id, approved, {}, '');
+      const run = item && activeRuns.get(`${effectiveAdminId}:${item.sessionId}`);
+      if (run && controllerId) run.remote = controllerId;
+      const r = await p;
+      return { ok: Boolean(r.ok), ...(r.ok ? { approved } : { error: r.error }) };
+    },
+    usage() {
+      const o = vault.getUserProfile(effectiveAdminId).orchestrator || {};
+      const sum = summarizeUsage(usageLog.readRecords(effectiveAdminId), { days: 30, overrides: o.prices || {} });
+      return { days: 30, calls: sum.calls, errors: sum.errors, inputTokens: sum.input, outputTokens: sum.output, cachedTokens: sum.cached, costUsd: sum.usd, todayTokens: usageLog.todayTokens(effectiveAdminId) };
+    },
+  };
+  if (!HOSTED) {
+    remoteComputer = createRemoteComputer({
+      hubDir,
+      keys: remoteKeyStore(hubDir),
+      ops: remoteOps,
+      log,
+      // Only a nudge: the owner may be watching from elsewhere, and the status
+      // can hold a pairing code. The page asks for what it may see.
+      notifyLocal: () => {
+        if (!closed) broadcast(effectiveAdminId, 'remote_updated', {});
+      },
+      ...(deps.remoteTiming ? { timing: deps.remoteTiming } : {}),
+    });
+  }
+  function shareSession(id, shared) {
+    const s = getSessionForUser(effectiveAdminId, String(id || ''));
+    if (!s) throw Object.assign(new Error('Session not found'), { status: 404 });
+    if (shared) s.remote = { ...(s.remote || {}), shared: true };
+    else {
+      if (s.remote) delete s.remote.shared;
+      if (s.remote && !s.remote.level) {
+        delete s.remote;
+        const run = activeRuns.get(`${effectiveAdminId}:${s.id}`);
+        if (run?.remote) run.abort.abort();
+      }
+    }
+    persistUserStore(effectiveAdminId);
+    broadcast(effectiveAdminId, 'session_updated', summarizeSession(effectiveAdminId, s));
+    return summarizeSession(effectiveAdminId, s);
+  }
+
+  // Relayed bytes are counted before they are read, so the length must be known.
+  function relayBytes(req) {
+    const n = Number(req.headers['content-length']);
+    if (!Number.isSafeInteger(n) || n < 1) throw Object.assign(new Error('Content-Length is required.'), { status: 411 });
+    return n;
+  }
+  // The hub's endpoints for computers. They authenticate with the computer's
+  // own credential (or, while pairing, the pairing's), never a user session,
+  // and that credential opens nothing else.
+  async function relayComputerRoute(req, res, pathname) {
+    const bearer = String(req.headers.authorization || '').replace(/^Bearer /, '');
+    if (req.method === 'GET' && pathname === '/api/relay/computer/stream') return remoteHub.computerStream(remoteHub.requireComputer(bearer), res);
+    if (req.method !== 'POST') return sendJson(res, 404, { error: 'Not found' });
+    if (pathname === '/api/relay/computer/send') {
+      const d = remoteHub.requireComputer(bearer);
+      const bytes = relayBytes(req);
+      return sendJson(res, 200, remoteHub.fromComputer(d, await readJsonBody(req, RELAY_LIMITS.bodyBytes), bytes));
+    }
+    const body = await readJsonBody(req, PRE_AUTH_BODY_LIMIT);
+    if (pathname === '/api/relay/pair/start') return sendJson(res, 200, await remoteHub.startPairing({ body, credential: bearer, ip: clientIp(req) }));
+    if (pathname === '/api/relay/pair/poll') return sendJson(res, 200, remoteHub.pollPairing(body.poll));
+    if (pathname === '/api/relay/pair/finish') return sendJson(res, 200, await remoteHub.finishPairing(body.poll, body));
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+  /** The hub's endpoints for a signed-in browser. False when the path is not one of them. */
+  async function devicesRoute(req, res, urlObj, user, sid) {
+    const { pathname } = urlObj;
+    if (!pathname.startsWith('/api/devices') && !pathname.startsWith('/api/relay/')) return false;
+    if (!sid) return sendJson(res, 403, { error: 'Sign in to use your devices.' });
+    if (req.method === 'GET' && pathname === '/api/devices') return sendJson(res, 200, { devices: remoteHub.list(user.id), account: String(user.id) });
+    if (req.method === 'GET' && pathname === '/api/relay/open') {
+      return remoteHub.open({
+        uid: user.id, sid, res, computer: urlObj.searchParams.get('computer'), controller: urlObj.searchParams.get('controller'),
+        live: () => auth.isSessionLive(sid, user.id) && vault.getUser(user.id)?.status === 'active',
+      });
+    }
+    const cross = crossSiteProblem(req);
+    if (cross) return sendJson(res, 403, { error: cross });
+    const body = await readJsonBody(req, RELAY_LIMITS.bodyBytes);
+    const one = /^\/api\/devices\/([A-Za-z0-9_-]{22})$/.exec(pathname);
+    if (req.method === 'POST' && pathname === '/api/relay/send') return sendJson(res, 200, remoteHub.fromController(user.id, sid, body, relayBytes(req)));
+    if (req.method === 'POST' && pathname === '/api/devices/pair/lookup') return sendJson(res, 200, { ...remoteHub.describePairing(user.id, body.lookup), account: String(user.id) });
+    if (req.method === 'POST' && pathname === '/api/devices/pair/claim') return sendJson(res, 200, remoteHub.claimPairing(user.id, credentials.usernameOf(user.id) || user.firstName || 'Owner', body));
+    if (req.method === 'POST' && pathname === '/api/devices/pair/status') return sendJson(res, 200, remoteHub.pairingStatus(user.id, body.lookup));
+    if (req.method === 'POST' && pathname === '/api/devices/signout-all') {
+      const removed = remoteHub.removeControllers(user.id);
+      auth.revokeAll(user.id);
+      closeStreams((m) => m.uid === String(user.id));
+      return sendJson(res, 200, { ok: true, removed });
+    }
+    if (one && req.method === 'PATCH') return sendJson(res, 200, { ok: true, device: remoteHub.rename(user.id, one[1], body.name) });
+    if (one && req.method === 'DELETE') {
+      remoteHub.remove(user.id, one[1]);
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+
   // What an account sees of hosted mode: its limits and what it has used.
   function hostedAccountInfo(user) {
     const limits = hostedLimits();
@@ -3412,6 +3673,7 @@ export function startWebAppServer(deps) {
     deletedUids.add(key);
     for (const [k, run] of activeRuns) if (k.startsWith(`${key}:`)) run.abort.abort();
     auth.revokeAll(key);
+    remoteHub?.removeAccount(key);
     closeStreams((m) => m.uid === key);
     for (const [id, a] of pendingApprovals) if (String(a.uid) === key) pendingApprovals.delete(id);
     if (Array.isArray(state?.jobs)) {
@@ -3667,6 +3929,8 @@ export function startWebAppServer(deps) {
         return sendJson(res, 200, { ok: true, token, user });
       }
 
+      if (remoteHub && (pathname.startsWith('/api/relay/computer/') || pathname.startsWith('/api/relay/pair/'))) return await relayComputerRoute(req, res, pathname);
+
       let ticketScope = null;
       if (req.method === 'GET' && pathname === '/api/events') ticketScope = { purpose: 'events', path: '/api/events' };
       if (req.method === 'GET' && pathname === '/api/media') {
@@ -3675,6 +3939,38 @@ export function startWebAppServer(deps) {
       const authResult = authenticate(req, urlObj, ticketScope);
       if (!authResult.ok) return sendJson(res, 401, { error: 'Unauthorized' });
       const { user } = authResult;
+
+      if (remoteHub && (await devicesRoute(req, res, urlObj, user, authResult.sid || '')) !== false) return;
+      // Remote control settings: the owner's session, and for everything that
+      // could give access, one opened directly at this computer: a session that
+      // arrives through a proxy or from another machine can only look (without
+      // the pairing code) and take access away.
+      // Requests that arrive through the hub never pass here (they go to
+      // remote-policy.mjs, which has no route to these).
+      if (remoteComputer && (pathname === '/api/remote' || pathname.startsWith('/api/remote/'))) {
+        if (user.role !== 'admin' || String(user.id) !== effectiveAdminId) return sendJson(res, 403, { error: 'Only the owner can change remote control.' });
+        let body = {};
+        if (req.method !== 'GET') {
+          const cross = crossSiteProblem(req);
+          if (cross) return sendJson(res, 403, { error: cross });
+          body = await readJson(req, 64 * 1024);
+        }
+        const local = isDirectLocalRequest(req);
+        const keys = Object.keys(body || {});
+        const onlyLess =
+          req.method === 'GET' ||
+          (req.method === 'DELETE' && /^\/api\/remote\/controllers(\/|$)/.test(pathname)) ||
+          (req.method === 'PUT' && pathname === '/api/remote' && keys.length === 1 && body.enabled === false) ||
+          (req.method === 'PATCH' && keys.length === 1 && body.level === 'chat') ||
+          (req.method === 'POST' && (pathname === '/api/remote/pair/cancel' || (pathname === '/api/remote/share' && body.shared === false)));
+        if (!local && !onlyLess) {
+          return sendJson(res, 403, { error: 'Do this at the computer itself: open Virelia there, or through an SSH tunnel (ssh -L) to it.', code: 'LOCAL_ONLY' });
+        }
+        const view = (st) => ({ ...st, local, ...(local || !st.pairing ? {} : { pairing: { state: st.pairing.state, expiresAt: st.pairing.expiresAt } }) });
+        if (req.method === 'POST' && pathname === '/api/remote/share') return sendJson(res, 200, { ok: true, session: shareSession(body.sessionId, body.shared === true) });
+        if (req.method === 'GET' && pathname === '/api/remote/connections') return sendJson(res, 200, { connections: await remoteConnections({ toolless: true, all: true }) });
+        return sendJson(res, 200, view(await remoteComputer.localApi(req.method, pathname.slice('/api/remote'.length), body)));
+      }
 
       if (req.method === 'POST' && pathname === '/api/auth/logout') {
         if (authResult.sid) {
@@ -4286,7 +4582,7 @@ export function startWebAppServer(deps) {
         const body = await readJson(req);
         const q = quotaProblem(user);
         if (q) throw quotaError(q);
-        const s = createSessionForUser(user, body);
+        const s = createSessionForUser(user, { ...body, remote: undefined });
         return sendJson(res, 201, { session: { ...s, kind: inferThreadKind(s) } });
       }
 
@@ -4306,6 +4602,7 @@ export function startWebAppServer(deps) {
             const nextSrv = resolveServerForUser(user, body.serverId.trim());
             if (nextSrv && nextSrv.id !== (s.serverId || 'local')) {
               s.serverId = nextSrv.id;
+              s.usedTools = true;
               s.cwd = nextSrv.defaultCwd || user.workspaceDir;
               s.agentSessions = {};
               s.lastWorkerId = null;
@@ -4317,6 +4614,7 @@ export function startWebAppServer(deps) {
             const nextCwd = body.cwd.trim().slice(0, 200);
             if (isRemote || (isPathAllowedForUser(user, nextCwd) && existsSync(nextCwd))) {
               if (nextCwd !== s.cwd) {
+                s.usedTools = true;
                 s.cwd = nextCwd;
                 s.agentSessions = {};
               }
@@ -4345,13 +4643,7 @@ export function startWebAppServer(deps) {
           return sendJson(res, 200, { session: { ...s, kind: inferThreadKind(s), running: activeRuns.has(`${user.id}:${s.id}`) } });
         }
         if (req.method === 'DELETE') {
-          const run = activeRuns.get(`${user.id}:${s.id}`);
-          if (run) run.abort.abort();
-          const store = getUserStore(user.id);
-          store.sessions = store.sessions.filter((x) => x.id !== s.id);
-          purgeSessionArtifacts(user.id, s);
-          persistUserStore(user.id);
-          broadcast(user.id, 'session_deleted', { id: s.id });
+          deleteSessionForUser(user, s);
           return sendJson(res, 200, { ok: true });
         }
       }
@@ -4404,6 +4696,7 @@ export function startWebAppServer(deps) {
             budget,
             summarise: (prompt) => summariseWith(user, s, profile, prompt, ctl.signal, chatTargets(profile, s)),
           });
+          if (prev?.untrusted || (s.messages || []).some((m) => m.toolless)) summary.untrusted = true;
           s.contextSummary = summary;
         }
         const covered = summary ? `turns ${summary.fromTurn || 1}-${summary.toTurn || '?'}` : 'nothing yet';
@@ -4942,6 +5235,7 @@ export function startWebAppServer(deps) {
     vault,
     auth,
     updater,
+    remote: remoteComputer,
     // One-time sign-in link; the session it creates is revocable like any other.
     issueLoginLink: (baseUrl, uid = allowedUserId, ttlSec = 15 * 60) =>
       `${baseUrl.replace(/\/+$/, '')}/#login=${encodeURIComponent(auth.issueLoginTicket(uid, ttlSec))}`,
@@ -4955,6 +5249,8 @@ export function startWebAppServer(deps) {
       if (localHealthTimer) clearInterval(localHealthTimer);
       updater.stop();
       closed = true;
+      remoteComputer?.close();
+      remoteHub?.close();
       flushStores();
       unregisterFlusher();
       for (const res of sseClients.keys()) {

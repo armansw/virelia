@@ -2,6 +2,7 @@ import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
 import { scoreWorkerHeadroom } from './limits.mjs';
 import { assertOutboundAllowed, connAllowsPrivate, guardedLookup } from './netguard.mjs';
 import { hostedRefusal, isHosted } from './hosted.mjs';
+import { codexChatArgs, codexChatHome, codexChatSupport } from './codex-chat.mjs';
 import {
   ProviderError,
   RETRY_DEFAULTS,
@@ -26,7 +27,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -489,6 +490,9 @@ export function compressHandoff(text, maxChars = 4200) {
   return `${s.slice(0, head)}\n\n[...middle trimmed for token efficiency...]\n\n${s.slice(-tail)}`;
 }
 
+const CHAT_ONLY_SYSTEM =
+  'You are a helpful assistant in a chat. You have no tools here: you cannot read or change files, run commands or browse. ' +
+  'If asked to do such a thing, say it needs to be done at the computer.';
 const RUNNERS = {
   claude: {
     bin: process.env.CLAUDE_BIN || 'claude',
@@ -509,6 +513,36 @@ const RUNNERS = {
       '--include-partial-messages',
     ],
     parser: 'claude',
+    // A turn with no way to reach this computer (remote control's chat level).
+    // `--tools ""` alone is not enough: Claude Code still expands @file
+    // mentions typed in the prompt and runs the user's hooks. --restricted and
+    // --safe-mode stop both, and leave subscription sign-in working (--bare
+    // would not). tests/remote-cli.test.mjs runs the real CLI against a fake API.
+    chatFlags: ['--restricted', '--safe-mode', '--tools', '--strict-mcp-config', '--setting-sources', '--disable-slash-commands', '--no-chrome', '--permission-mode', '--system-prompt'],
+    chatArgs: (prompt, { sessionId, model, effort } = {}) => [
+      ...(model ? ['--model', model] : []),
+      ...(effort ? ['--effort', effort] : []),
+      ...(sessionId ? ['-r', sessionId] : []),
+      '--restricted',
+      '--safe-mode',
+      '--tools',
+      '',
+      '--strict-mcp-config',
+      '--setting-sources',
+      '',
+      '--disable-slash-commands',
+      '--no-chrome',
+      '--permission-mode',
+      'dontAsk',
+      '--system-prompt',
+      CHAT_ONLY_SYSTEM,
+      '-p',
+      prompt,
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+    ],
   },
   codex: {
     bin: process.env.CODEX_BIN || 'codex',
@@ -1072,7 +1106,112 @@ export function extractBlockedActions(res) {
   return out;
 }
 
-function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess } = {}) {
+// ---------------------------------------------------------------- chat only
+// Which CLIs can run a turn with every tool off. Decided from the installed
+// binary's own --help, so an older or changed CLI is not offered rather than
+// run with tools (fail closed). Codex additionally has to pass a self-test
+// (codex-chat.mjs). Grok Build is not offered: with every tool removed it still
+// inserts files named with @path in the prompt.
+const chatOnlyCache = new Map(); // binary identity -> reason ('' = supported)
+/** Why this connection cannot run without tools, or '' when it can. */
+export async function chatOnlyProblem(conn) {
+  const label = conn?.label || 'This connection';
+  if (conn?.provider === 'antigravity') return 'Antigravity can still read files in its plan mode, and has no setting to turn its tools off.';
+  if (conn?.kind !== 'cli') {
+    // A custom connection to the Antigravity bridge is Antigravity.
+    const bridge = String(process.env.AGY_BRIDGE_PORT || 11435);
+    try {
+      const u = new URL(conn?.baseUrl || '');
+      if (u.port === bridge && /^(127\.|localhost$|\[::1\]$)/.test(u.hostname)) return 'This connection points at the Antigravity bridge, whose tools cannot be turned off.';
+    } catch {}
+    return '';
+  }
+  const runner = RUNNERS[conn.cliAgent];
+  if (conn.cliAgent === 'grok') return `${label} still reads files named with @ in a message, even with all its tools off.`;
+  if (conn.cliAgent !== 'codex' && !runner?.chatFlags) return `${label} has no documented way to turn all its tools off (its read-only mode still reads files).`;
+  const bin = resolveExecutable(runner.bin);
+  if (!bin) return `${label} is not installed on this computer.`;
+  let id;
+  try {
+    const st = statSync(bin);
+    id = `${bin}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return `${label} is not installed on this computer.`;
+  }
+  if (conn.cliAgent === 'codex') {
+    // The private home links to this file; a sign-in kept in the system
+    // keyring is not visible there.
+    if (!existsSync(join(codexAuthHome(), 'auth.json'))) return `${label} is not signed in with a sign-in file (${join('.codex', 'auth.json')}), which a chat without tools needs.`;
+    const s = await codexChat(bin, id);
+    return s.problem ? `The installed ${label} ${s.problem}.` : '';
+  }
+  if (!chatOnlyCache.has(id)) {
+    const check = runProcess(bin, ['--help'], { env: buildAgentEnv(process.env, { owner: false }), timeoutMs: 20_000, maxBuffer: 512 * 1024 })
+      .then((r) => {
+        const missing = runner.chatFlags.filter((f) => !new RegExp(`(^|[\\s,])${f}(?![\\w-])`, 'm').test(String(r.stdout || '')));
+        return missing.length ? `The installed ${label} is too old to turn its tools off (missing ${missing.join(', ')}). Update it.` : '';
+      })
+      .catch(() => {
+        chatOnlyCache.delete(id); // try again next time
+        return `${label} could not be checked for a tools-off mode.`;
+      });
+    chatOnlyCache.set(id, check);
+  }
+  return chatOnlyCache.get(id);
+}
+const codexAuthHome = () => AGENT_ENV.CODEX_HOME || join(AGENT_ENV.HOME || homedir(), '.codex');
+function codexChat(bin, id) {
+  if (!chatOnlyCache.has(id)) {
+    const check = codexChatSupport({ bin, run: runProcess, env: buildAgentEnv(process.env, { owner: false }), system: CHAT_ONLY_SYSTEM }).catch(() => {
+      chatOnlyCache.delete(id); // try again next time
+      return { problem: 'could not be checked for a tools-off mode' };
+    });
+    chatOnlyCache.set(id, check);
+  }
+  return chatOnlyCache.get(id);
+}
+/** An existing, empty, private folder for a chat-only run. */
+export const CHAT_DIRS = 'remote-chats';
+function emptyRunDir(dir) {
+  // It deletes what is there, so it only ever touches the hub's own chat folders.
+  if (basename(dirname(dir)) !== CHAT_DIRS) throw new Error('not a chat folder');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+async function spawnAgentOnce(name, prompt, cwd, opts = {}) {
+  if (!opts.chatOnly) return spawnAgent(name, prompt, cwd, opts);
+  const refuse = (output) => ({ ok: false, agent: name, model: name, cwd: '', output, error: output, trace: output, blocks: [], tokens: { input: 0, output: 0, cached: 0 }, elapsedSec: '0.0', sessionId: null, denials: [] });
+  // Never fall back to a run with tools.
+  const problem = await chatOnlyProblem({ kind: 'cli', cliAgent: name, label: name });
+  if (problem) return refuse(problem);
+  if (!cwd || (opts.server && opts.server.type === 'ssh')) return refuse('A chat without tools only runs on this computer.');
+  try {
+    emptyRunDir(cwd);
+  } catch (err) {
+    return refuse(`Could not prepare an empty folder: ${err.code || 'failed'}`);
+  }
+  let chat = null;
+  try {
+    if (name === 'codex') {
+      const bin = resolveExecutable(RUNNERS.codex.bin);
+      const st = statSync(bin);
+      const { features, catalog } = await codexChat(bin, `${bin}:${st.mtimeMs}:${st.size}`);
+      if (!features) return refuse('Codex could not be prepared for a chat without tools.');
+      chat = { features, home: codexChatHome(dirname(cwd), { catalog, auth: codexAuthHome() }) };
+    }
+    const res = await spawnAgent(name, prompt, cwd, { ...opts, chat });
+    // Nothing was runnable, so there is nothing to offer an approval for.
+    // Codex keeps no session of such a run: it gets the conversation each time.
+    return { ...res, denials: [], ...(chat ? { sessionId: null } : {}) };
+  } catch (err) {
+    return refuse(`Could not start ${name}: ${err.code || 'failed'}`);
+  } finally {
+    chat?.home.close();
+  }
+}
+
+function spawnAgent(name, prompt, cwd, { signal, onProgress, sessionId, readOnly, cliHome, model, effort, tier, server, dangerFullAccess, chatOnly, chat } = {}) {
   const runner = RUNNERS[name];
   if (!runner) return Promise.reject(new Error(`Unknown agent: ${name}`));
   if (isHosted()) {
@@ -1093,7 +1232,14 @@ function spawnAgentOnce(name, prompt, cwd, { signal, onProgress, sessionId, read
 
   const resolved = !model && !effort ? resolveTierModel(name, tier || 'balanced', 'eco') : { model, effort, tier: tier || 'balanced' };
   if (resolved.model === 'CLI default') resolved.model = undefined;
-  const cliArgs = runner.args(prompt.startsWith('-') ? ' ' + prompt : prompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort, dangerFullAccess });
+  const safePrompt = prompt.startsWith('-') ? ' ' + prompt : prompt;
+  const cliArgs = chat
+    ? codexChatArgs(prompt, { cwd, home: chat.home.home, model: resolved.model, effort: resolved.effort, features: chat.features })
+    : chatOnly
+    ? runner.chatArgs(safePrompt, { sessionId, model: resolved.model, effort: resolved.effort })
+    : runner.args(safePrompt, cwd, { sessionId, readOnly, model: resolved.model, effort: resolved.effort, dangerFullAccess });
+  // Do not let the CLI report on a git checkout above the empty folder.
+  if (chatOnly) run = { ...run, env: { ...run.env, GIT_CEILING_DIRECTORIES: dirname(cwd), ...(chat ? chat.home.env : {}) } };
 
   if (isRemote) {
     try {
@@ -1291,7 +1437,7 @@ export async function runAgent(name, prompt, cwd = DEFAULT_CWD, optsOrSignal = u
   // failure (rate limit, sign-in, crash) would fail again, cost a second run
   // and throw away the warm session.
   if (!res.ok && opts.sessionId && !opts.signal?.aborted && isStaleSessionError(`${res.output}\n${res.trace}`)) {
-    res = await spawnAgentOnce(name, prompt, cwd, { ...opts, sessionId: null });
+    res = await spawnAgentOnce(name, opts.freshPrompt || prompt, cwd, { ...opts, sessionId: null });
   }
   if (!res.ok) res.errorKind = opts.signal?.aborted ? 'cancelled' : classifyCliFailure(`${res.output}\n${res.trace}`);
   return res;
@@ -2796,20 +2942,36 @@ export async function runConnection(conn, prompt, cwd = DEFAULT_CWD, opts = {}) 
   return res;
 }
 
+function chatTranscript(history = [], maxChars = 24_000) {
+  const lines = (history || []).map((h) => `${h.role === 'user' ? 'User' : h.role === 'summary' ? 'Summary of earlier turns' : 'Assistant'}: ${h.text}`);
+  let out = '';
+  for (let i = lines.length - 1; i >= 0 && out.length + lines[i].length < maxChars; i--) out = `${lines[i]}\n\n${out}`;
+  return out ? `[Conversation so far]\n${out}[New message]\n` : '';
+}
+
 async function runConnectionOnce(conn, prompt, cwd, opts) {
   const tier = opts.tier || 'balanced';
   const budgetProfile = opts.budgetProfile || 'eco';
   if (conn.kind === 'cli') {
-    const fullPrompt = opts.systemPrompt ? `[Instructions]\n${opts.systemPrompt}\n\n[User Request]\n${prompt}` : prompt;
+    const withSystem = (p) => (opts.systemPrompt ? `[Instructions]\n${opts.systemPrompt}\n\n[User Request]\n${p}` : p);
+    // The connection itself can carry the restriction, so planner, fallback
+    // and summary calls made from it are covered too.
+    const chatOnly = Boolean(opts.chatOnly || conn.chatOnly);
+    // A CLI without tools gets the conversation as text when it has no
+    // session of its own to resume.
+    const freshPrompt = withSystem(chatOnly ? `${chatTranscript(opts.history)}${prompt}` : prompt);
+    const fullPrompt = chatOnly && !opts.sessionId ? freshPrompt : withSystem(prompt);
     const spec = resolveTierModel(conn.cliAgent, tier, budgetProfile);
     const cliEffort = ['low', 'medium', 'high'].includes(String(opts.thinking || '').toLowerCase())
       ? String(opts.thinking).toLowerCase()
       : (opts.effort || spec.effort);
     const chosenModel = opts.model || (conn.model && conn.model !== 'CLI default' ? conn.model : null) || spec.model;
-    const res = await runAgent(conn.cliAgent, fullPrompt, cwd, {
+    const res = await runAgent(conn.cliAgent, fullPrompt, chatOnly ? conn.chatDir || opts.chatDir : cwd, {
       signal: opts.signal,
       readOnly: opts.readOnly,
-      dangerFullAccess: Boolean(opts.dangerFullAccess),
+      dangerFullAccess: Boolean(opts.dangerFullAccess) && !chatOnly,
+      chatOnly,
+      ...(chatOnly ? { freshPrompt } : {}),
       sessionId: opts.sessionId,
       cliHome: opts.cliHome,
       server: opts.server,
