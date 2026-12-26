@@ -25,7 +25,7 @@ export function isOrdinaryChat(s, workspace) {
   if ((s.serverId && s.serverId !== 'local') || (s.cwd && s.cwd !== workspace)) return false;
   // Antigravity reads files without reporting it.
   if (s.mode === 'antigravity-local') return false;
-  return !(s.messages || []).some((m) => m.isShell || /antigravity/i.test(m.agent || '') || m.agent === 'shell' || m.attachments?.length || m.media?.length || (m.blocks || []).some((b) => b?.type === 'tool' || b?.type === 'approval'));
+  return !(s.messages || []).some((m) => m.isShell || /antigravity/i.test(m.agent || '') || m.agent === 'shell' || m.attachments?.length || m.media?.length || (m.blocks || []).some((b) => b?.type === 'tool' || b?.type === 'approval' || b?.type === 'subagent'));
 }
 /**
  * Whether a device may see a chat. `scope` is the owner's setting ('all' or
@@ -92,7 +92,7 @@ export function projectSummary(x, { tools }) {
 export function approvalAction(item) {
   if (item.kind === 'local_tool') {
     const c = item.call || {};
-    return { kind: 'tool', type: String(c.type), target: String(c.type === 'bash' ? c.command : c.type === 'web' ? c.query : c.path), content: String(c.content || ''), cwd: String(item.cwd || '') };
+    return { kind: 'tool', type: String(c.type), target: String(c.type === 'bash' ? c.command : c.type === 'web' ? c.query : c.path), content: String(c.content || (c.oldText ? `${c.oldText} => ${c.newText || ''}` : '')), cwd: String(item.cwd || '') };
   }
   return { kind: 'shell', type: 'bash', target: String(item.cmd || ''), content: '', cwd: String(item.cwd || '') };
 }

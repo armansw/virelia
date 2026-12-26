@@ -1,4 +1,5 @@
 import { VIOLET_URL, violetCatalog, withViolet } from './violet.mjs';
+import { scoreWorkerHeadroom } from './limits.mjs';
 import { assertOutboundAllowed, connAllowsPrivate, guardedLookup } from './netguard.mjs';
 import { hostedRefusal, isHosted } from './hosted.mjs';
 import { codexChatArgs, codexChatHome, codexChatSupport } from './codex-chat.mjs';
@@ -1051,26 +1052,31 @@ function ensureRunDir(dir, run) {
 
 export function hasRepetitionLoop(text) {
   const s = String(text || '');
-  if (s.length < 260) return false;
-  const tail = s.slice(-1400).replace(/\s+/g, ' ').trim();
-  if (tail.length < 220) return false;
+  if (s.length < 320) return false;
+  const tail = s.slice(-1600).replace(/\s+/g, ' ').trim();
+  if (tail.length < 260) return false;
 
-  // Catch repeated exact or alternating loops (e.g. A/B/C cycles sharing a core phrase).
+  // Catch genuine degenerate exact or alternating loops without false-positiving
+  // on code imports, JSON keys, markdown tables, or deep math.
   const win = 32;
   const counts = new Map();
   for (let i = 0; i <= tail.length - win; i += 1) {
     const chunk = tail.slice(i, i + win);
     if (/^[\s\-=_#*`|.:,;(){}\[\]]+$/.test(chunk)) continue;
+    if (/^\s*(?:import |export |const |let |var |from |return |\|[^|]+\|)/.test(chunk)) continue;
     const n = (counts.get(chunk) || 0) + 1;
     if (n >= 5) return true;
     counts.set(chunk, n);
   }
 
-  // Catch identical repeated lines/sentences in the tail.
-  const parts = s.slice(-1800).split(/[\n]+/).map((p) => p.trim()).filter((p) => p.length >= 22);
+  const parts = s
+    .slice(-2200)
+    .split(/[\n]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 24 && !/^[\s\-=_#*`|.:,;(){}\[\]\/]+$/.test(p));
   if (parts.length >= 5) {
     const lineCounts = new Map();
-    for (const p of parts.slice(-20)) {
+    for (const p of parts.slice(-24)) {
       const n = (lineCounts.get(p) || 0) + 1;
       if (n >= 5) return true;
       lineCounts.set(p, n);
@@ -2202,7 +2208,7 @@ export function usesOllamaNative(conn) {
   return conn?.provider === 'ollama';
 }
 
-async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [], probe = false, maxRetries, historyTokenBudget = 0, historyShare = 1, cacheKey = '' } = {}) {
+async function streamProvider(conn, prompt, { signal, onProgress, history = [], systemPrompt = '', thinking = '', initialBlocks = [], probe = false, maxRetries, historyTokenBudget = 0, historyShare = 1, cacheKey = '', maxTokens = 0, orchestrator = null } = {}) {
   const startedAt = Date.now();
   const baseUrl = String(conn.baseUrl || '').replace(/\/+$/, '');
   const model = conn.model || 'gpt-4.1';
@@ -2287,19 +2293,29 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       headers['X-Title'] = 'Virelia';
     }
     if (violet) headers['X-Violet-Model'] = model;
+    const tLower = String(thinking || 'auto').toLowerCase();
     const violetEffort = (() => {
       if (!violet) return undefined;
-      const t = String(thinking || 'auto').toLowerCase();
       if (model.startsWith('deepseek')) {
-        const map = { auto: 35, '': 35, none: 0, off: 0, low: 20, medium: 60, high: 100 };
-        return t in map ? map[t] : 35;
+        // Never throttle auto to 35; allow full reasoning on auto/high/max while keeping explicit levels exact
+        const map = { none: 0, off: 0, low: 25, medium: 60, high: 95, xhigh: 100, max: 100 };
+        return tLower in map ? map[tLower] : undefined;
       }
-      if (t === 'auto' || t === '') return undefined;
-      return t === 'off' ? 'none' : ['none', 'low', 'medium', 'high'].includes(t) ? t : undefined;
+      if (tLower === 'auto' || tLower === '') return undefined;
+      if (tLower === 'off') return 'none';
+      if (['xhigh', 'max'].includes(tLower)) return 'high';
+      return ['none', 'low', 'medium', 'high'].includes(tLower) ? tLower : undefined;
     })();
+    const configuredLocalMax = Number(maxTokens || orchestrator?.localMaxTokens || 32768);
+    const effectiveVioletMax =
+      tLower === 'none' || tLower === 'off'
+        ? Math.min(configuredLocalMax, 16384)
+        : ['high', 'xhigh', 'max'].includes(tLower)
+          ? Math.max(configuredLocalMax, 49152)
+          : configuredLocalMax;
     const isAgy = conn.provider === 'antigravity';
-    const agyEffort = isAgy && ['low', 'medium', 'high', 'xhigh', 'max'].includes(String(thinking || '').toLowerCase())
-      ? String(thinking).toLowerCase()
+    const agyEffort = isAgy && ['low', 'medium', 'high', 'xhigh', 'max'].includes(tLower)
+      ? tLower
       : undefined;
     const think = probe || violet || isAgy ? {} : thinkingParams(conn, model, thinking);
     const probeLimit = probe
@@ -2314,7 +2330,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
         ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
         ...(violet
           ? {
-              max_tokens: 32768,
+              max_tokens: effectiveVioletMax,
               violet_compact: true,
               ...(violetEffort !== undefined ? { reasoning_effort: violetEffort } : {}),
             }
@@ -2363,6 +2379,9 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
   let sawEvent = false;
   let garbage = 0;
   let toolCalls = 0;
+  const tcByIndex = new Map();
+  let inInlineThink = false;
+  let inlinePending = '';
   let loopStopped = false;
   let lastLoopCheckLen = 0;
 
@@ -2377,6 +2396,9 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     sawEvent = false;
     garbage = 0;
     toolCalls = 0;
+    tcByIndex.clear();
+    inInlineThink = false;
+    inlinePending = '';
   };
 
   const pushSnap = (extra = null) => {
@@ -2470,18 +2492,78 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     }
     const delta = choice?.delta;
     if (!delta) return;
-    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) toolCalls++;
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+      toolCalls++;
+      for (const tc of delta.tool_calls) {
+        const idx = Number.isInteger(tc?.index) ? tc.index : 0;
+        const entry = tcByIndex.get(idx) || { id: tc?.id || `tc-${idx}`, name: '', arguments: '' };
+        if (tc?.id) entry.id = tc.id;
+        const fn = tc?.function || {};
+        if (fn.name) entry.name += fn.name;
+        if (fn.arguments) entry.arguments += fn.arguments;
+        tcByIndex.set(idx, entry);
+      }
+    }
     const reasoning = delta.reasoning_content || delta.reasoning;
     if (reasoning && typeof reasoning === 'string') addThinking(reasoning);
-    if (delta.content) addText(delta.content);
+    if (delta.content) {
+      if (!localRuntime && !violet) {
+        addText(delta.content);
+      } else {
+        // Parse inline <think>...</think> or <thought>...</thought> emitted by local runtimes
+        inlinePending += delta.content;
+        while (inlinePending.length) {
+          if (!inInlineThink) {
+            const openIdx = inlinePending.search(/<(?:think|thought)>/i);
+            if (openIdx >= 0) {
+              const before = inlinePending.slice(0, openIdx);
+              if (before) addText(before);
+              const tagLen = inlinePending.slice(openIdx).match(/^<(?:think|thought)>/i)[0].length;
+              inlinePending = inlinePending.slice(openIdx + tagLen);
+              inInlineThink = true;
+              continue;
+            }
+            const partialIdx = inlinePending.lastIndexOf('<');
+            if (partialIdx >= 0 && inlinePending.length - partialIdx < 10 && '<thought>'.startsWith(inlinePending.slice(partialIdx).toLowerCase())) {
+              const safe = inlinePending.slice(0, partialIdx);
+              if (safe) addText(safe);
+              inlinePending = inlinePending.slice(partialIdx);
+              break;
+            }
+            addText(inlinePending);
+            inlinePending = '';
+          } else {
+            const closeIdx = inlinePending.search(/<\/(?:think|thought)>/i);
+            if (closeIdx >= 0) {
+              const thinkPart = inlinePending.slice(0, closeIdx);
+              if (thinkPart) addThinking(thinkPart);
+              const tagLen = inlinePending.slice(closeIdx).match(/^<\/(?:think|thought)>/i)[0].length;
+              inlinePending = inlinePending.slice(closeIdx + tagLen);
+              inInlineThink = false;
+              closeThinking();
+              continue;
+            }
+            const partialIdx = inlinePending.lastIndexOf('<');
+            if (partialIdx >= 0 && inlinePending.length - partialIdx < 11 && '</thought>'.startsWith(inlinePending.slice(partialIdx).toLowerCase())) {
+              const safe = inlinePending.slice(0, partialIdx);
+              if (safe) addThinking(safe);
+              inlinePending = inlinePending.slice(partialIdx);
+              break;
+            }
+            addThinking(inlinePending);
+            inlinePending = '';
+          }
+        }
+      }
+    }
     const curLen = fullText.length + (thinkingIdx >= 0 ? blocks[thinkingIdx].text.length : 0);
-    if (violet && curLen - lastLoopCheckLen >= 80) {
+    if ((violet || localRuntime) && curLen - lastLoopCheckLen >= 160) {
       lastLoopCheckLen = curLen;
       const thinkLoop = thinkingIdx >= 0 && hasRepetitionLoop(blocks[thinkingIdx].text);
       const textLoop = hasRepetitionLoop(fullText);
       if (thinkLoop || textLoop) {
         loopStopped = true;
-        const note = '\n\n[Loop guard stopped this turn because the model began repeating itself. Start a fresh chat or rephrase for a clean answer.]';
+        const note = '\n\n[Loop guard paused degenerate repetition so you can continue cleanly.]';
         fullText = (fullText.trimEnd() + note).trimStart();
         if (textIdx >= 0) blocks[textIdx].text = fullText;
         else textIdx = blocks.push({ type: 'text', text: fullText }) - 1;
@@ -2748,6 +2830,15 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     }
   }
 
+  if (inlinePending) {
+    if (inInlineThink) addThinking(inlinePending);
+    else addText(inlinePending);
+    inlinePending = '';
+  }
+  const nativeToolCalls = [...tcByIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map((x) => x[1])
+    .filter((x) => x.name);
   closeThinking();
   if (loopStopped) {
     estimateUsage();
@@ -2762,6 +2853,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       trace: fullText,
       blocks,
       tokens,
+      toolCalls: nativeToolCalls,
       elapsedSec: ((Date.now() - startedAt) / 1000).toFixed(1),
       sessionId: null,
     };
@@ -2776,7 +2868,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
       retries,
     });
   }
-  if (!probe && !finished && localRuntime && fullText.trim()) {
+  if (!probe && !finished && localRuntime && (fullText.trim() || nativeToolCalls.length)) {
     // Local runtimes (older llama.cpp, some proxies) may close the stream
     // cleanly without [DONE] or a finish_reason. Text arrived and nothing
     // failed, so take it as complete, but leave a trace. Cloud APIs stay strict.
@@ -2792,7 +2884,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     return failedResult(conn, model, 'network', 'The stream ended before the reply finished', { startedAt, blocks, tokens, partial: fullText.trim(), retries });
   }
   estimateUsage();
-  const output = fullText.trim() || '(no output)';
+  const output = fullText.trim() || (nativeToolCalls.length ? '' : '(no output)');
   return {
     ok: true,
     agent: conn.id,
@@ -2803,6 +2895,7 @@ async function streamProvider(conn, prompt, { signal, onProgress, history = [], 
     trace: output,
     blocks,
     tokens,
+    toolCalls: nativeToolCalls,
     elapsedSec: ((Date.now() - startedAt) / 1000).toFixed(1),
     sessionId: null,
     ...(stopReason ? { stopReason } : {}),
@@ -3264,19 +3357,49 @@ export function parseDynamicPlan(raw, validIds) {
   }
 }
 
-function pickBestWorkerForDomain(activeWorkers, domain) {
-  const matchers = {
-    media: [(w) => w.cliAgent === 'grok', (w) => w.provider === 'xai'],
-    research: [(w) => w.role === 'research', (w) => w.cliAgent === 'grok'],
-    ops: [(w) => w.cliAgent === 'codex', (w) => w.role === 'coding', (w) => w.cliAgent === 'grok'],
-    code: [(w) => w.cliAgent === 'codex', (w) => w.role === 'coding', (w) => w.role === 'architecture', (w) => w.cliAgent === 'claude'],
-    general: [(w) => w.cliAgent === 'grok', (w) => w.role === 'general', (w) => w.role === 'research'],
-  };
-  for (const fn of matchers[domain] || matchers.general) {
-    const hit = activeWorkers.find(fn);
-    if (hit) return hit;
+function pickBestWorkerForDomain(activeWorkers, domain, { limits = {}, usageView = {}, subscriptionAware = true, tier = 'balanced' } = {}) {
+  const hasQuotaSignal =
+    subscriptionAware &&
+    activeWorkers.some((w) => {
+      const u = usageView[w.id];
+      const q = w.kind === 'cli' && w.cliAgent ? limits[w.cliAgent] : null;
+      return Boolean(u?.cooldown || u?.pct != null || (u?.recentFails || 0) > 0 || q?.maxPct != null);
+    });
+  if (!hasQuotaSignal) {
+    const matchers = {
+      media: [(w) => w.cliAgent === 'grok', (w) => w.provider === 'xai'],
+      research: [(w) => w.role === 'research', (w) => w.cliAgent === 'grok'],
+      ops: [(w) => w.cliAgent === 'codex', (w) => w.role === 'coding', (w) => w.cliAgent === 'grok'],
+      code: [(w) => w.cliAgent === 'codex', (w) => w.role === 'coding', (w) => w.role === 'architecture', (w) => w.cliAgent === 'claude'],
+      general: [(w) => w.cliAgent === 'grok', (w) => w.role === 'general', (w) => w.role === 'research'],
+    };
+    for (const fn of matchers[domain] || matchers.general) {
+      const hit = activeWorkers.find(fn);
+      if (hit) return hit;
+    }
+    return activeWorkers[0];
   }
-  return activeWorkers[0];
+  const affinity = (w) => {
+    const model = String(w.model || '').toLowerCase();
+    let s = 0;
+    if (domain === 'media' && (w.cliAgent === 'grok' || w.provider === 'xai')) s += 40;
+    else if (domain === 'research' && (w.role === 'research' || w.cliAgent === 'grok')) s += 38;
+    else if (domain === 'ops' && (w.cliAgent === 'codex' || w.role === 'coding')) s += 34;
+    else if (domain === 'code') {
+      if (w.cliAgent === 'codex' || w.role === 'coding') s += 38;
+      if (w.cliAgent === 'claude' || w.role === 'architecture') s += 34;
+      if (model.includes('qwen') || model.includes('deepseek')) s += 28;
+    } else if (w.cliAgent === 'grok' || w.role === 'general' || w.role === 'research') {
+      s += 28;
+    }
+    if (tier === 'deep' && (w.cliAgent === 'claude' || w.provider === 'antigravity' || model.includes('deepseek'))) s += 14;
+    return s;
+  };
+  return (
+    activeWorkers
+      .map((w) => ({ w, score: scoreWorkerHeadroom(w, { limits, usageView }) + affinity(w) }))
+      .sort((a, b) => b.score - a.score)[0]?.w || activeWorkers[0]
+  );
 }
 
 // The session summary (if any) and the last user/assistant exchange: enough
@@ -3356,6 +3479,9 @@ export async function orchestrateDynamic(
     onStep,
     onUsage,
     beforeCall,
+    limits = {},
+    usageView = {},
+    skillsPromptFor = null,
     cacheKey = '',
     healthScope = '',
     health = connectionHealth,
@@ -3423,17 +3549,20 @@ export async function orchestrateDynamic(
   const call = async (conn, taskPrompt, tier, ctx, share, historyCap = 0) => {
     health.begin(healthScope, conn.id);
     const sessKey = conn.kind === 'cli' ? conn.cliAgent : conn.id;
+    const skillText = typeof skillsPromptFor === 'function' ? skillsPromptFor(conn, taskPrompt) : '';
+    const effectiveSys = [systemPrompt, skillText].filter(Boolean).join('\n\n');
     const res = await runConnection(conn, taskPrompt, cwd, {
       ...accounting('worker'),
       ...(historyCap ? { historyTokenBudget: historyCap } : {}),
       historyShare: share,
       cacheKey,
       signal,
-      readOnly,
+      readOnly: typeof ctx.readOnly === 'boolean' ? ctx.readOnly : readOnly,
       cliHome,
       server,
       history: ctx.history || history,
-      systemPrompt,
+      systemPrompt: effectiveSys,
+      orchestrator,
       tier,
       budgetProfile,
       thinking,
@@ -3542,10 +3671,16 @@ export async function orchestrateDynamic(
   // ---- plan
   let plan;
   const stickyConn = lastWorkerId ? workerById.get(lastWorkerId) : null;
+  const subscriptionAware = orchestrator.subscriptionAwareRouting !== false;
   const deterministic = (why = '', avoidId = '') => {
     // Healthy workers first, and not the planner that just failed.
     const pool = routable.filter((c) => usable(c) && c.id !== avoidId);
-    const chosen = pickBestWorkerForDomain(pool.length ? pool : routable, classification.domain);
+    const chosen = pickBestWorkerForDomain(pool.length ? pool : routable, classification.domain, {
+      limits,
+      usageView,
+      subscriptionAware,
+      tier: classification.tier,
+    });
     return {
       strategy: 'single',
       tier: classification.tier,
@@ -3554,7 +3689,41 @@ export async function orchestrateDynamic(
     };
   };
 
-  if (orchestrator.strategy === 'parallel' && routable.length > 1) {
+  if (orchestrator.strategy === 'team' && routable.length >= 2) {
+    const researcher = pickBestWorkerForDomain(routable, 'research', { limits, usageView, subscriptionAware, tier: 'fast' });
+    const builder = pickBestWorkerForDomain(routable, 'code', { limits, usageView, subscriptionAware, tier: classification.tier });
+    const revPool = routable.filter((w) => w.id !== builder.id);
+    const reviewer = pickBestWorkerForDomain(revPool.length ? revPool : routable, 'general', { limits, usageView, subscriptionAware, tier: 'balanced' });
+    plan = {
+      strategy: 'pipeline',
+      teamMode: true,
+      tier: classification.tier,
+      reason: `Multi-agent subscription team: ${researcher.label} (research) -> ${builder.label} (build) -> ${reviewer.label} (review)`,
+      steps: [
+        {
+          agent: researcher.id,
+          label: `${researcher.label} · Research`,
+          tier: 'fast',
+          readOnly: true,
+          task: `Gather concise technical context, key files, constraints, and edge cases for this goal (bullet points, no file edits):\n\n${goal}`,
+        },
+        {
+          agent: builder.id,
+          label: `${builder.label} · Build`,
+          tier: classification.tier,
+          readOnly,
+          task: `Implement or solve this goal completely and cleanly in ${cwd}:\n\n${goal}`,
+        },
+        {
+          agent: reviewer.id,
+          label: `${reviewer.label} · Review`,
+          tier: 'balanced',
+          readOnly: true,
+          task: `Review the previous step's work for bugs, edge cases, or gaps and produce the verified final answer for this goal:\n\n${goal}`,
+        },
+      ],
+    };
+  } else if (orchestrator.strategy === 'parallel' && routable.length > 1) {
     const members = routable.slice(0, stepCap);
     skipped.push(...cooling);
     plan = {

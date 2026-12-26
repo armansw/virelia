@@ -3238,3 +3238,114 @@ select.v-select-native {
 .panel-header .seg-tabs { overflow-x: auto; scrollbar-width: none; }
 .panel-header .seg-tabs::-webkit-scrollbar { display: none; }
 .panel-header .seg-tab { flex: none; white-space: nowrap; }
+
+/* ---- Subagent Cards, Compaction Banners, Context Meter, Quotas & Skills ---- */
+.context-meter-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  cursor: pointer;
+  color: var(--muted);
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.context-meter-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--surface-2);
+}
+.context-meter-btn.is-warn {
+  border-color: #d97706;
+  color: #f59e0b;
+}
+.subagent-block {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 12px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.subagent-block.is-running { border-left-color: #a855f7; }
+.subagent-block.is-error { border-left-color: var(--danger); }
+.subagent-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  cursor: pointer;
+  font-size: 0.84rem;
+  list-style: none;
+}
+.subagent-summary::-webkit-details-marker { display: none; }
+.subagent-role-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(168, 85, 247, 0.16);
+  color: var(--accent);
+}
+.subagent-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+.subagent-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border);
+  font-size: 0.84rem;
+}
+.subagent-task-line {
+  font-size: 0.8rem;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
+.compaction-banner {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  padding: 8px 12px;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+.compaction-banner summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+  color: var(--text);
+}
+.quota-bar-wrap {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  margin-top: 6px;
+}
+.quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+.quota-bar-fill.is-warn { background: #f59e0b; }
+.quota-bar-fill.is-crit { background: var(--danger); }
+.skill-scope-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.skill-scope-pill.is-local {
+  border-color: rgba(168, 85, 247, 0.45);
+  color: var(--accent);
+}
